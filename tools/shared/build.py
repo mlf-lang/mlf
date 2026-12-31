@@ -427,7 +427,7 @@ def source_header(path, text, *, entry=False, allow_prelude=False):
 
 
 def load_manifest():
-    manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+    manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
     if manifest['format'] != 1 or manifest['source_syntax'] != 'shared-haskell-v1':
         raise RuntimeError('unsupported shared source manifest')
     modules = manifest['modules']
@@ -1127,7 +1127,7 @@ def main():
                'cc': identified(cc), 'toolchain': toolchain, 'ghc_info_sha256': sha(output / 'ghc-info.txt'),
                'ghc_settings': identified(settings), 'installed_dependencies': installed_inputs,
                'package_database_sha256': sha(output / 'packages.txt'),
-               'manifest_sha256': sha(ROOT / 'shared-sources.json'), 'optimization': options.optimization,
+               'manifest_sha256': sha(ROOT / 'shared-sources.toml'), 'optimization': options.optimization,
                'shared_inputs': inputs, 'ghc_jobs': options.ghc_jobs,
                'configuration_inputs': {str(p.relative_to(ROOT)): identified(p) for p in configuration_paths},
                'host_inputs': {str(p.relative_to(ROOT)): identified(p) for p in host_paths},
@@ -1234,7 +1234,7 @@ def main():
             output / 'bin/builtin-prelude', output / 'builtin-verification')
         receipt['builtin_verification'] = identified(verification)
         save()
-    if sha(ROOT / 'shared-sources.json') != receipt['manifest_sha256']:
+    if sha(ROOT / 'shared-sources.toml') != receipt['manifest_sha256']:
         raise RuntimeError('shared manifest changed during build')
     for item in inputs.values():
         if sha(item['path']) != item['sha256']:

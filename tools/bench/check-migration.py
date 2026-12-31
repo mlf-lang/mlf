@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Static provenance checks only; this does not compile or run benchmarks."""
 import hashlib
-import json
 from pathlib import Path
 import tomllib
 
@@ -13,7 +12,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-manifest = json.loads((ROOT / 'benchmarks/manifest.json').read_text())
+manifest = tomllib.loads((ROOT / 'benchmarks/manifest.toml').read_text(encoding='utf-8'))
 expected = {
     'binary-trees': (16, [0, 7, 10]),
     'pidigits': (10000, [1, 10, 27, 30]),

@@ -44,7 +44,7 @@ package cache behavior. It uses the same Figure 12 registry as native unit.
 The local `mlf-tests` package preserves the original assertions, input corpora,
 runtime event traces, generated graph properties, and harness fault injections.
 Root `mlfpkg test` builds these executables through the MLF package manager.
-The [test catalog](test-catalog.json) assigns each selectable case or family one
+The [test catalog](test-catalog.toml) assigns each selectable case or family one
 primary contract group, with separate test-level, input, oracle and purpose
 metadata. The six root commands remain full-qualification campaigns. Selected
 families share their execution unit's setup. Core uses four independent
@@ -55,7 +55,7 @@ the real package manager through `--manager`, keeps the existing six root groups
 and report paths, and fingerprints the manager and runner separately.
 The shared source tree supplies both the GHC-hosted compiler and the native
 self-built compiler. Python dispatches specialized producers through the
-[external test catalog](external-suites.json). C fixtures live in `tests/native/`.
+[external test catalog](external-suites.toml). C fixtures live in `tests/native/`.
 See [comparing suite migrations](#comparing-suite-migrations) for the evidence
 needed when changing a campaign or sharing its setup.
 

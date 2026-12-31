@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from developer import process
+from shared import manifest_toml
 
 
 SCRIPT = Path(__file__).resolve()
@@ -67,14 +68,14 @@ def check_tools_fixture(root, script):
     for module in ('run.py', 'receipt_adapter.py'):
         shutil.copyfile(SCRIPT.parents[1] / 'testing' / module, framework / module)
     (root / 'tests').mkdir()
-    (root / 'tests/test-catalog.json').write_text(json.dumps({
-        'external_adapters': ['tools/developer/fixture-suites.json'],
+    (root / 'tests/test-catalog.toml').write_text(manifest_toml.dumps({
+        'external_adapters': ['tools/developer/fixture-suites.toml'],
     }))
     entries = (
         ('python-developer', 'commands'),
         ('compiler-shapes-contract', 'process'),
     )
-    (suite / 'fixture-suites.json').write_text(json.dumps({
+    (suite / 'fixture-suites.toml').write_text(manifest_toml.dumps({
         suite_name: {
             'command': ['python3', '-B', f'tools/developer/test_{name}.py'],
             'kind': 'exit',
@@ -120,7 +121,7 @@ class BuildProcessTests(unittest.TestCase):
                     script += 'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                 check_tools_fixture(root, script + 'fixture("leader", Path.cwd())\n')
                 if phase != 'run':
-                    (root / 'tools/developer/fixture-suites.json').write_text(json.dumps({
+                    (root / 'tools/developer/fixture-suites.toml').write_text(manifest_toml.dumps({
                         'python-developer': {
                             'command': ['python3', 'tools/developer/test_commands.py'],
                             'kind': 'receipt', 'prefix': 'fixture/', 'list_args': ['--list'],
@@ -157,7 +158,7 @@ class BuildProcessTests(unittest.TestCase):
                             'out = Path(p.parse_args().output)\nout.mkdir()\n'
                             f'out.joinpath("receipt.json").write_text({json.dumps({"complete": True, "cases": ["one"]})!r})')
                 check_tools_fixture(root, producer)
-                (root / 'tools/developer/fixture-suites.json').write_text(json.dumps({
+                (root / 'tools/developer/fixture-suites.toml').write_text(manifest_toml.dumps({
                     'fixture': {'command': ['python3', 'tools/developer/test_commands.py'],
                                 'kind': 'receipt', 'prefix': 'sample/',
                                 'receipt': {'output': '--output', 'inventory': ['one'], 'cases': 'cases'}}}))

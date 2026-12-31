@@ -17,6 +17,7 @@ import runpy
 import shutil
 import subprocess
 import time
+import tomllib
 
 DATA = 'bootstrap/MLF/PreparedNativeData.hs'
 REPLAY_HELPER = 'tools/experimental/prepared-libraries/regenerate.py'
@@ -185,7 +186,7 @@ def output_names(metadata):
     return names
 
 def producer_closure(root, request=None):
-    sources = {row['module']: row['path'] for row in read(root / 'shared-sources.json')['modules']}
+    sources = {row['module']: row['path'] for row in tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))['modules']}
     pending = [root / 'tools/experimental/prepared-libraries' / producer_name(request or {})]; found = {}
     while pending:
         path = pending.pop()
@@ -272,7 +273,7 @@ def manifest_for(root, native, request):
         check_object(runtime_path, target=direct_target)
     runtime = recorded(runtime_path)
     result.update(target_triple=request['target_triple'], data_layout=request['data_layout'],
-                  primitive_abi=read(root / 'shared-sources.json')['primitive_abi'],
+                  primitive_abi=tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))['primitive_abi'],
                   source_roots=[read(root.parent / 'request.json')['source_root']],
                   clang=request['clang'], link_args=request['link_args'],
                   link_inputs=[recorded(Path(p).resolve()) for p in request['link_args'] if Path(p).is_absolute()],
@@ -353,7 +354,7 @@ def install(job, config, module_tools=None, backend=None):
                'request_sha256': sha(native / 'request.json'), 'source_inputs': producer_closure(root, request),
                'commands': [], 'first_outputs': {}, 'comparisons': [],
                'helper_sha256': sha(root / 'tools/shared/native_install.py')}
-    inputs = {str(root / row['path']): sha(root / row['path']) for row in read(root / 'shared-sources.json')['modules']}
+    inputs = {str(root / row['path']): sha(root / row['path']) for row in tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))['modules']}
     inputs.update({str(p): sha(p) for p in (root / 'runtime').rglob('*') if p.is_file()})
     inputs.update(generation['tools']); inputs[str(clang)] = sha(clang)
     inputs[str(root / REPLAY_HELPER)] = replay_hash
@@ -485,7 +486,7 @@ def verify(root):
     for row in receipt['comparisons']:
         require(row['bytes_equal'] and row['sha256'] == sha(row['path']), 'regeneration comparison mismatch')
     require(receipt['native_tool_inputs'] == native_tool_inputs(request['clang']['path']), 'native toolchain inventory changed')
-    expected_inputs = {str(root / row['path']): sha(root / row['path']) for row in read(root / 'shared-sources.json')['modules']}
+    expected_inputs = {str(root / row['path']): sha(root / row['path']) for row in tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))['modules']}
     expected_inputs[str(data)] = EMPTY_SHA256
     expected_inputs[str(root / REPLAY_HELPER)] = sha(root / REPLAY_HELPER)
     expected_inputs.update({str(p): sha(p) for p in (root / 'runtime').rglob('*') if p.is_file()})

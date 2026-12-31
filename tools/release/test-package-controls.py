@@ -11,10 +11,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/shared'))
+import manifest_toml
+
 VERIFY_BACKENDS = ROOT / "tools/release/verify-backends-evidence.sh"
 PACKAGE_SH = ROOT / "tools/release/package.sh"
 VERIFY_ARCHIVES = ROOT / "tools/release/verify-release-archives.py"
@@ -118,7 +122,7 @@ def make_driver_receipts(cache_dir, backend):
 
 class PackageControlsTests(unittest.TestCase):
     def _build_sharded_backends(self, base, backend):
-        catalog = json.loads((ROOT / "tests/test-catalog.json").read_text(encoding="utf-8"))
+        catalog = tomllib.loads((ROOT / "tests/test-catalog.toml").read_text(encoding='utf-8'))
         fams = [f for f in catalog["families"] if f["unit"] == "backends"]
         self.assertEqual(len(fams), 53)
         chunks = [fams[0:14], fams[14:27], fams[27:40], fams[40:53]]
@@ -188,14 +192,14 @@ class PackageControlsTests(unittest.TestCase):
             base = Path(tmp)
             self._build_sharded_backends(base, "mlf-ncg")
             ok = subprocess.run(
-                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.json")],
+                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.toml")],
                 env=clean_env(), capture_output=True, text=True,
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
             # Reject when caller requires llvm
             wrong = subprocess.run(
-                ["bash", str(VERIFY_BACKENDS), "--backend=llvm", str(base), str(ROOT / "tests/test-catalog.json")],
+                ["bash", str(VERIFY_BACKENDS), "--backend=llvm", str(base), str(ROOT / "tests/test-catalog.toml")],
                 env=clean_env(), capture_output=True, text=True,
             )
             self.assertNotEqual(wrong.returncode, 0)
@@ -207,7 +211,7 @@ class PackageControlsTests(unittest.TestCase):
             del data["backend"]
             s2_verif.write_text(json.dumps(data))
             miss = subprocess.run(
-                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.json")],
+                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.toml")],
                 env=clean_env(), capture_output=True, text=True,
             )
             self.assertNotEqual(miss.returncode, 0)
@@ -227,7 +231,7 @@ class PackageControlsTests(unittest.TestCase):
             v3["matrices"]["compact-gc"]["row_report_sha256"] = sha_file(s3_rows)
             s3_verif.write_text(json.dumps(v3))
             bad_row = subprocess.run(
-                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.json")],
+                ["bash", str(VERIFY_BACKENDS), "--backend=mlf-ncg", str(base), str(ROOT / "tests/test-catalog.toml")],
                 env=clean_env(), capture_output=True, text=True,
             )
             self.assertNotEqual(bad_row.returncode, 0)
@@ -262,7 +266,7 @@ class PackageControlsTests(unittest.TestCase):
             (repo / "tests/golden/parity").mkdir(parents=True)
             (repo / "tests/golden/unit-inventory.json").write_text("{}\n")
             (repo / "tests/golden/parity/manifest.jsonl").write_text('{"id":"sample"}\n')
-            shutil.copy2(ROOT / "tests/test-catalog.json", repo / "tests/test-catalog.json")
+            shutil.copy2(ROOT / "tests/test-catalog.toml", repo / "tests/test-catalog.toml")
             (repo / "runtime").mkdir()
             (repo / "runtime/khash.h").write_text("k\n")
             (repo / "runtime/mlf_runtime.c").write_text("c\n")
@@ -887,7 +891,8 @@ class PackageControlsTests(unittest.TestCase):
             (repo / "examples/io-hello.emlf").write_text("main = 0\n")
             (repo / ".github/macos-dependencies.env").write_text("")
             (repo / ".mlf-build/shared-candidate/manifest.json").write_text("{}\n")
-            write_json(repo / "benchmarks/manifest.json", {"workloads": [{"name": "regex-redux", "pkg_config_versions": {"libpcre2-8": "10.0"}}]})
+            (repo / "benchmarks").mkdir(exist_ok=True)
+            manifest_toml.write(repo / "benchmarks/manifest.toml", {"workloads": [{"name": "regex-redux", "pkg_config_versions": {"libpcre2-8": "10.0"}}]})
             (repo / "tools/bench/configure-backend.cjs").write_text("")
             (repo / "tools/release/verify-benchmarks.mjs").write_text("")
             (repo / "tools/release/time-command.sh").write_text('#!/bin/sh\nshift 2\n"$@"\n')

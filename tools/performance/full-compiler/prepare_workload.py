@@ -2,11 +2,13 @@
 """Freeze the complete emlf shared import closure, without building or timing."""
 from pathlib import Path
 import argparse,hashlib,json,re
+from crate_workload import read_manifest, shared_sources_name
 
 
 def freeze(source,label,*,entry='MLF.Entry.Emlf'):
     source=source.resolve()
-    manifest=json.loads((source/'shared-sources.json').read_text(encoding='utf-8'))
+    workload = {'baseline_ref': label}
+    manifest = read_manifest(source / shared_sources_name(workload), workload)
     known={x['module']:x for x in manifest['modules']}
     if len(known)!=len(manifest['modules']):raise ValueError('duplicate shared module')
     active=set();seen=set();outside=set();order=[]

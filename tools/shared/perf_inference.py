@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 from test_direct import CommandRunner
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = Path(__file__).with_suffix('')
@@ -173,8 +174,8 @@ def main():
               '-Werror=incomplete-patterns', '-Werror=incomplete-uni-patterns']
     record['flags'] = flags
     record['toolchain'] = {name: receipt[name] for name in ['ghc', 'cc']}
-    require('shared-sources.json' in baseline_sources, 'missing authenticated source-root manifest')
-    manifest = json.loads(baseline_sources['shared-sources.json'])
+    require('shared-sources.toml' in baseline_sources, 'missing authenticated source-root manifest')
+    manifest = tomllib.loads(baseline_sources['shared-sources.toml'].decode('utf-8'))
     for source_root_name in manifest['source_roots']:
         relative = Path(source_root_name)
         require(not relative.is_absolute() and '..' not in relative.parts,

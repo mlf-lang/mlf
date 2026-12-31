@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import zipfile
 import zlib
 
@@ -321,8 +322,8 @@ def verify_job_upload(log, artifact):
 
 
 def module_key():
-    manifest = json.loads((ROOT / 'shared-sources.json').read_text())
-    names = {'shared-sources.json', 'mlf-shared.cabal', 'cabal.project',
+    manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
+    names = {'shared-sources.toml', 'mlf-shared.cabal', 'cabal.project',
              *(row['path'] for row in manifest['modules']), *manifest['host_only']}
     content = hashlib.sha256()
     for name in sorted(names):

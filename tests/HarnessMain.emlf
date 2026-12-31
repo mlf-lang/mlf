@@ -3,6 +3,7 @@ import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Tests.Selection as Selection
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
 import qualified Tests.Basic as H
@@ -164,7 +165,7 @@ runSelected options selected full = do
  configured <- reportOptions options
  Coverage.begin "harness" full
  Selection.begin "harness" full selected
- manifest <- if S.any (\name -> S.elem eqString name manifestFamilies) selected then J.read "benchmarks/manifest.json" else return J.empty
+ manifest <- if S.any (\name -> S.elem eqString name manifestFamilies) selected then Toml.read "benchmarks/manifest.toml" else return J.empty
  evidence <- if S.any (\name -> S.elem eqString name releaseFamilies) selected then J.read "tests/golden/release-evidence.json" else return J.empty
  let cases = registry manifest evidence
  let entries = S.filter (\entry -> S.elem eqString (Case.id entry) selected) cases

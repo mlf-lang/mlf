@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from builtin_mutation import add_unit_constructor
+import tomllib
 
 if not __debug__:
     raise RuntimeError('mutation assertions require a normal Python invocation')
@@ -15,7 +16,7 @@ out = Path(sys.argv[1]).resolve()
 out.mkdir(parents=True,exist_ok=False)
 cache = out/'cache'
 cache.mkdir()
-roots = json.loads((root/'shared-sources.json').read_text())['source_roots']
+roots = tomllib.loads((root/'shared-sources.toml').read_text(encoding='utf-8'))['source_roots']
 source = (root/'libraries/mlf-language-core/Bootstrap/Data.hs').read_text()
 mutated = add_unit_constructor(source)
 overlay = out/'changed/Bootstrap/Data.hs'

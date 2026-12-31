@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import re
+import tomllib
 import unittest
 
 from core_registry_contract import verify_contract
@@ -15,7 +16,7 @@ class CoreRegistryContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.contract = json.loads((ROOT / "tests/golden/core-registry-contract.json").read_text())
-        cls.catalog = json.loads((ROOT / "tests/test-catalog.json").read_text())
+        cls.catalog = tomllib.loads((ROOT / "tests/test-catalog.toml").read_text(encoding='utf-8'))
 
     def test_current_public_descriptors_match_catalog(self):
         self.assertEqual(verify_contract(self.contract, self.catalog), self.contract['cases'])

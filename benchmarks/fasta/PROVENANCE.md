@@ -1,7 +1,7 @@
 # fasta
 
 All three baselines are copied unchanged from Benchmarks Game revision
-`40296663ed350d5fe4a6ab5e367bab61cb77c219`. The [manifest](../manifest.json)
+`40296663ed350d5fe4a6ab5e367bab61cb77c219`. The [manifest](../manifest.toml)
 records Git blob IDs, source URLs and SHA256 hashes. The shared
 [BSD license](../LICENSE.BenchmarksGame) applies.
 

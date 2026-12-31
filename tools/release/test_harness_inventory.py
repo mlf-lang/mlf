@@ -2,12 +2,13 @@
 """Static consistency checks for harness/NativeABI test registrations and unit inventories.
 
 Runs in <1s without compiling MLF/GHC so missing registrations in
-tests/test-catalog.json or tests/golden/unit-inventory.json fail immediately
+tests/test-catalog.toml or tests/golden/unit-inventory.json fail immediately
 in fast PR CI rather than only during heavy native qualification
 (tests/Tests/Selection.hs).
 """
 import json
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -82,28 +83,28 @@ def check_consistency(catalog: dict, inventory: dict, expected_harness_families,
         dups = sorted({x for x in expected_harness_executions if expected_harness_executions.count(x) > 1})
         errors.append(f"Duplicate harness execution labels in source: {dups}")
 
-    # 1. Harness family IDs vs test-catalog.json
+    # 1. Harness family IDs vs test-catalog.toml
     cat_harness_families = [
         f["id"] for f in catalog.get("families", [])
         if f.get("unit") == "harness"
     ]
     if len(cat_harness_families) != len(set(cat_harness_families)):
         dups = sorted({x for x in cat_harness_families if cat_harness_families.count(x) > 1})
-        errors.append(f"Duplicate harness family IDs in test-catalog.json: {dups}")
+        errors.append(f"Duplicate harness family IDs in test-catalog.toml: {dups}")
 
     src_fam_set = set(expected_harness_families)
     cat_fam_set = set(cat_harness_families)
     if src_fam_set != cat_fam_set:
         missing = sorted(src_fam_set - cat_fam_set)
         extra = sorted(cat_fam_set - src_fam_set)
-        errors.append(f"Harness family drift vs test-catalog.json (missing={missing}, extra={extra})")
+        errors.append(f"Harness family drift vs test-catalog.toml (missing={missing}, extra={extra})")
     elif len(expected_harness_families) == len(cat_harness_families) and expected_harness_families != cat_harness_families:
         first_diff = next(
             i for i, (exp, got) in enumerate(zip(expected_harness_families, cat_harness_families))
             if exp != got
         )
         errors.append(
-            "Harness family order drift vs test-catalog.json "
+            "Harness family order drift vs test-catalog.toml "
             "(tests/Tests/Selection.hs requires exact registry order; "
             f"first mismatch at index {first_diff}: "
             f"expected={expected_harness_families[first_diff]!r}, "
@@ -123,7 +124,7 @@ def check_consistency(catalog: dict, inventory: dict, expected_harness_families,
         extra = sorted(inv_exec_set - src_exec_set)
         errors.append(f"Harness execution drift vs unit-inventory.json (missing={missing}, extra={extra})")
 
-    # 3. Cross-file parity between test-catalog.json and unit-inventory.json for all coverage suites
+    # 3. Cross-file parity between test-catalog.toml and unit-inventory.json for all coverage suites
     suites = inventory.get("suites", {})
     unexpected_suites = sorted(set(suites.keys()) - set(COVERAGE_SUITE_UNITS.keys()))
     if unexpected_suites:
@@ -162,22 +163,22 @@ def check_consistency(catalog: dict, inventory: dict, expected_harness_families,
 
         if len(cat_exec_list) != len(set(cat_exec_list)):
             dups = sorted({x for x in cat_exec_list if cat_exec_list.count(x) > 1})
-            errors.append(f"Duplicate executions across families in test-catalog.json for suite {suite_name!r}: {dups}")
+            errors.append(f"Duplicate executions across families in test-catalog.toml for suite {suite_name!r}: {dups}")
         if dup_alias_keys:
-            errors.append(f"Duplicate alias keys across families in test-catalog.json for suite {suite_name!r}: {sorted(dup_alias_keys)}")
+            errors.append(f"Duplicate alias keys across families in test-catalog.toml for suite {suite_name!r}: {sorted(dup_alias_keys)}")
         if dup_metric_keys:
-            errors.append(f"Duplicate metric keys across families in test-catalog.json for suite {suite_name!r}: {sorted(dup_metric_keys)}")
+            errors.append(f"Duplicate metric keys across families in test-catalog.toml for suite {suite_name!r}: {sorted(dup_metric_keys)}")
 
         cat_execs = set(cat_exec_list)
         if inv_execs != cat_execs:
             errors.append(
-                f"Suite {suite_name!r} executions drift between unit-inventory.json and test-catalog.json "
+                f"Suite {suite_name!r} executions drift between unit-inventory.json and test-catalog.toml "
                 f"(only_in_inventory={sorted(inv_execs - cat_execs)}, only_in_catalog={sorted(cat_execs - inv_execs)})"
             )
         if inv_aliases != cat_aliases:
-            errors.append(f"Suite {suite_name!r} aliases drift between unit-inventory.json and test-catalog.json")
+            errors.append(f"Suite {suite_name!r} aliases drift between unit-inventory.json and test-catalog.toml")
         if inv_metrics != cat_metrics:
-            errors.append(f"Suite {suite_name!r} metrics drift between unit-inventory.json and test-catalog.json")
+            errors.append(f"Suite {suite_name!r} metrics drift between unit-inventory.json and test-catalog.toml")
 
     return errors
 
@@ -185,7 +186,7 @@ def check_consistency(catalog: dict, inventory: dict, expected_harness_families,
 class HarnessInventoryConsistencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.catalog = json.loads((ROOT / "tests/test-catalog.json").read_text(encoding="utf-8"))
+        cls.catalog = tomllib.loads((ROOT / "tests/test-catalog.toml").read_text(encoding='utf-8'))
         cls.inventory = json.loads((ROOT / "tests/golden/unit-inventory.json").read_text(encoding="utf-8"))
         cls.families, cls.executions = extract_harness_sources(ROOT)
 
@@ -238,8 +239,8 @@ class HarnessInventoryConsistencyTests(unittest.TestCase):
         errors = check_consistency(broken_catalog, broken_inventory, self.families, self.executions)
         joined = "\n".join(errors)
         self.assertIn("Duplicate executions in unit-inventory.json for suite 'core'", joined)
-        self.assertIn("Duplicate executions across families in test-catalog.json for suite 'core'", joined)
-        self.assertIn("Duplicate metric keys across families in test-catalog.json for suite 'core'", joined)
+        self.assertIn("Duplicate executions across families in test-catalog.toml for suite 'core'", joined)
+        self.assertIn("Duplicate metric keys across families in test-catalog.toml for suite 'core'", joined)
 
     def test_reordered_harness_families_are_rejected(self):
         broken_catalog = json.loads(json.dumps(self.catalog))
@@ -255,7 +256,7 @@ class HarnessInventoryConsistencyTests(unittest.TestCase):
         )
         errors = check_consistency(broken_catalog, self.inventory, self.families, self.executions)
         joined = "\n".join(errors)
-        self.assertIn("Harness family order drift vs test-catalog.json", joined)
+        self.assertIn("Harness family order drift vs test-catalog.toml", joined)
         self.assertIn(f"first mismatch at index {len(harness_indices) - 2}", joined)
 
 

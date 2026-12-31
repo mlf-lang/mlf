@@ -244,7 +244,7 @@ baseline submissions with their license and original source; document any
 necessary adaptations and retain patches. Implement the same work in MLF,
 prove all four outputs agree at several small/boundary and intended inputs,
 and audit any risk of reducing or sharing work. Then add sources/flags,
-input bounds, provenance and checksums to `manifest.json`; add an independent
+input bounds, provenance and checksums to `manifest.toml`; add an independent
 oracle/normalizer in the driver (with a specified tolerance for floats),
 positive and deliberately wrong-output tests, both-backend MLF cases, and
 Cabal source-distribution entries. Pin hashes must only be updated after

@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import tomllib
 import uuid
 
 import receipt_adapter
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from developer.process import wait_for_group
 
-CATALOG = ROOT / "tests/test-catalog.json"
+CATALOG = ROOT / "tests/test-catalog.toml"
 STATUSES = {"pass", "fail", "skip", "unsupported", "timeout", "crash", "cancelled"}
 BACKENDS = {"llvm", "mlf-ncg"}
 
@@ -105,12 +106,14 @@ def ids_in(value, prefix=None):
 
 def read_catalog():
     catalog = {}
-    manifests = ids_in(decode(CATALOG.read_text(encoding="utf-8"))["external_adapters"])
+    manifests = ids_in(tomllib.loads(CATALOG.read_text(encoding="utf-8"))["external_adapters"])
     for name in manifests:
         path = (ROOT / name).resolve()
         if ROOT not in path.parents:
             raise ValueError(f"catalog escapes checkout: {name}")
-        for suite, spec in decode(path.read_text(encoding="utf-8")).items():
+        text = path.read_text(encoding="utf-8")
+        suites = decode(text) if name == "tools/performance/phase1-test-suites.json" else tomllib.loads(text)
+        for suite, spec in suites.items():
             if suite in catalog:
                 raise ValueError(f"duplicate suite: {suite}")
             if not suite or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in suite):

@@ -7,8 +7,8 @@ framework-reconciliation receipts are preserved in Git at
 
 See [historical infrastructure retirement](../testing-history-retirement.md)
 for the archived record and current qualification boundaries. Maintained source
-inputs are in [shared-sources.json](../../shared-sources.json); current framework
+inputs are in [shared-sources.toml](../../shared-sources.toml); current framework
 checks use [the direct gate](../../tools/shared/test_framework_direct.py),
-[the test catalog](../../tests/test-catalog.json), and the execution commands in
+[the test catalog](../../tests/test-catalog.toml), and the execution commands in
 [the test guide](../../tests/README.md). The old reconciliation is not a build
 prerequisite or evidence for a new run.

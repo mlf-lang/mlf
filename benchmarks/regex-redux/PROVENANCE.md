@@ -2,7 +2,7 @@
 
 The upstream programs and n=1000 input/output are extracted from Benchmarks
 Game revision `40296663ed350d5fe4a6ab5e367bab61cb77c219`. The
-[manifest](../manifest.json) records original HTML Git blob IDs, immutable URLs,
+[manifest](../manifest.toml) records original HTML Git blob IDs, immutable URLs,
 extracted-source SHA-256 pins and patches that reconstruct every build source.
 The shared [BSD license](../LICENSE.BenchmarksGame) applies to these programs.
 The [official specification](https://benchmarksgame-team.pages.debian.net/benchmarksgame/description/regexredux.html)

@@ -9,6 +9,8 @@ const digest = 'a'.repeat(64);
 const metric = {wall_seconds:1,cpu_seconds:1,peak_rss_bytes:1024,exit_code:0,timed_out:false,interrupted:false,termination_signal:0};
 const summary = {median_wall_seconds:1,min_wall_seconds:1,max_wall_seconds:1,median_absolute_deviation_seconds:0,samples:Array.from({length:7},()=>({...metric}))};
 const manifest = {workloads:workloads.map(name=>({name,default_input:100}))};
+const manifestToml = manifest.workloads.map(({name, default_input}) =>
+  `[[workloads]]\nname = "${name}"\ndefault_input = ${default_input}\n`).join('\n');
 const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-bench-gate-')));
 process.on('exit', () => fs.rmSync(directory, {recursive:true, force:true}));
 const runtimes = {}, fingerprints = {};
@@ -291,14 +293,14 @@ checks.push(['benchmark-gate-controls/cli-output', () => {
  fs.mkdirSync(folder);
  const script = path.join(folder, 'verify-benchmarks.mjs');
  fs.copyFileSync(verifier, script);
- fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest));
+ fs.writeFileSync(path.join(directory, 'manifest.toml'), manifestToml);
  const backend = path.join(directory, 'config', 'backend');
  fs.mkdirSync(backend, {recursive:true});
  fs.writeFileSync(path.join(backend, 'toolchain.json'), JSON.stringify({sha256:fingerprints}));
  function run(entry, report, flags = []) {
    fs.writeFileSync(path.join(directory, 'results.json'), JSON.stringify(report));
    // Stand in for the candidate and Clang with two fingerprinted files.
-   const args = [entry, 'results.json', 'manifest.json', runtimes.mlf, clangStandin, backend];
+   const args = [entry, 'results.json', 'manifest.toml', runtimes.mlf, clangStandin, backend];
    return spawnSync(process.execPath, [...flags, ...args], {cwd:directory, encoding:'utf8'});
  }
  const good = run(script, fixture);
@@ -329,11 +331,11 @@ checks.push(['benchmark-gate-controls/cli-archive-manifest-binding', () => {
  const backend = path.join(directory, 'config', 'backend');
  fs.mkdirSync(backend, {recursive:true});
  fs.writeFileSync(path.join(backend, 'toolchain.json'), JSON.stringify({sha256:fingerprints}));
- fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest));
+ fs.writeFileSync(path.join(directory, 'manifest.toml'), manifestToml);
  const script = fs.realpathSync(verifier);
  function runArchive(report, clangArg = clangStandin) {
    fs.writeFileSync(path.join(directory, 'results-archive.json'), JSON.stringify(report));
-   const args = [script, 'results-archive.json', 'manifest.json', runtimes.mlf, clangArg, backend];
+   const args = [script, 'results-archive.json', 'manifest.toml', runtimes.mlf, clangArg, backend];
    return spawnSync(process.execPath, args, {cwd:directory, encoding:'utf8'});
  }
  const ok = runArchive(archiveFixture);

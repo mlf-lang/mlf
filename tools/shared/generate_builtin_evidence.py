@@ -185,7 +185,7 @@ def authenticate_build(verifier, root, path, snapshot):
     builder = load_source(driver)
     require(builder.ROOT == root, 'build driver source root differs')
     manifest = builder.load_manifest()
-    require(receipt.get('manifest_sha256') == verifier.sha(root / 'shared-sources.json'), 'build manifest changed')
+    require(receipt.get('manifest_sha256') == verifier.sha(root / 'shared-sources.toml'), 'build manifest changed')
     for key in ('source_syntax', 'primitive_abi', 'builtin_interface', 'frontend_semantics'):
         require(receipt.get(key) == manifest.get(key), 'build semantic manifest differs: ' + key)
     expected_shared = {row['module']: root / row['path'] for row in manifest['modules']}

@@ -76,7 +76,7 @@ if [ -n "${MLF_SOURCE_SMOKE_RUNNER:-}" ]; then
   printf '%s\n' 'The direct GHC source-smoke route is separate from native CI; invoke tools/release/source-smoke.sh directly.' >&2
   exit 2
 fi
-if [ -f shared-sources.json ] && [ -n "${MLF_COMPILER:-}" ]; then
+if [ -f shared-sources.toml ] && [ -n "${MLF_COMPILER:-}" ]; then
   identity=$("$MLF_COMPILER" --implementation-identity 2>/dev/null) || identity=
   if [ "$identity" = 'MLF/shared-haskell-v1 GHC' ]; then
     printf '%s\n' 'Native CI requires a native MLF compiler; the GHC source-smoke route is separately labeled.' >&2
@@ -152,7 +152,7 @@ if [[ "$group" = port || "$group" = port-prepare-* || "$group" = backends || "$g
 fi
 # Semantic smoke authenticates its direct GHC producer before exercising the CLI.
 if [[ "$group" = pr-smoke || "$group" = extended-pr-smoke || "$group" = source-smoke ]] &&
-   [ -f shared-sources.json ] &&
+   [ -f shared-sources.toml ] &&
    [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
   if [ "$group" = pr-smoke ]; then
     exec "tools/release/$group.sh" ${backend_args[@]+"${backend_args[@]}"}

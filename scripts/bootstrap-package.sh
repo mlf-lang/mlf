@@ -8,7 +8,7 @@ build=${MLF_PACKAGE_BOOTSTRAP_DIR:-"$root/.mlf-build/package-manager"}
 mkdir -p "$build"
 compiler=${MLF_COMPILER:-emlf}
 entry=package/Main.emlf
-if [ -f "$root/shared-sources.json" ]; then
+if [ -f "$root/shared-sources.toml" ]; then
   identity=$("$compiler" --implementation-identity 2>/dev/null) || identity=
   case "$identity" in
     'MLF/shared-haskell-v1 native-MLF'|'MLF/shared-haskell-v1 GHC') ;;

@@ -3,7 +3,7 @@
 Sources are extracted from Benchmarks Game revision
 `40296663ed350d5fe4a6ab5e367bab61cb77c219`. Exact upstream files, adaptation
 patches, HTML Git blob IDs, URLs and SHA-256 hashes are retained in the
-[manifest](../manifest.json). The shared [BSD license](../LICENSE.BenchmarksGame)
+[manifest](../manifest.toml). The shared [BSD license](../LICENSE.BenchmarksGame)
 applies to the baseline sources. The workload is specified in the
 [official description](https://benchmarksgame-team.pages.debian.net/benchmarksgame/description/revcomp.html).
 

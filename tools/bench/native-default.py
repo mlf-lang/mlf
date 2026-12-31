@@ -3,8 +3,9 @@
 import argparse, hashlib, json, math, os, shlex, statistics, subprocess, sys, time
 from pathlib import Path
 from framework_inventory import identities
+import tomllib
 ROOT=Path(__file__).resolve().parents[2]
-MANIFEST=ROOT/'benchmarks/manifest.json'
+MANIFEST=ROOT/'benchmarks/manifest.toml'
 sys.path.insert(0, str(ROOT/'tools/testing'))
 import events
 
@@ -37,7 +38,7 @@ def main():
  p.add_argument('--framework-list',action='store_true')
  for x in ['compiler','install-receipt','install-timing','oracle','baseline-dir','check-dir','clang','output']: p.add_argument('--'+x,required=not listing,type=Path)
  a=p.parse_args()
- manifest=json.loads(MANIFEST.read_text())
+ manifest=tomllib.loads(MANIFEST.read_text(encoding='utf-8'))
  registered=os.environ.get('MLF_TEST_SUITE')=='application-benchmarks-installed'
  exact=os.environ.get('MLF_TEST_EXACT') if registered else None
  ids=identities(manifest['workloads'],prefix='benchmark-installed')

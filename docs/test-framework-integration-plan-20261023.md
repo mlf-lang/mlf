@@ -20,7 +20,7 @@
 当前存在三个不同层次：
 
 1. `testing/Test/{Case,Assert,Runner}.emlf` 的 Case/Assertion/Runner，`testing/tools/Test/Process.emlf` 的进程协议；`Tests.IntSetUnions` 等真正使用这一层。
-2. `tests/Tests/{Catalog,Selection,CompilerTests,Coverage}.emlf` 和 `tests/test-catalog.json` 已实现 family 选择、六组完整 campaign、独立证据和 Core 物理分区。Core 的传统 `(label, IO Unit)` action 仍会通过旧失败机制终止进程，不等于每项均为可恢复 Case。
+2. `tests/Tests/{Catalog,Selection,CompilerTests,Coverage}.emlf` 和 `tests/test-catalog.toml` 已实现 family 选择、六组完整 campaign、独立证据和 Core 物理分区。Core 的传统 `(label, IO Unit)` action 仍会通过旧失败机制终止进程，不等于每项均为可恢复 Case。
 3. native/runtime、async、source smoke、CI policy、Windows、SDK 和性能脚本还有独立入口。部分是 campaign 依赖，部分由 workflow 直接运行；JSON 报告存在不等于框架已拥有其执行语义。
 
 附件必须提供完整 tracked 文件资产表和所有发现的入口矩阵，而不是代表性例子。每个入口有当前层、源码位置、调用方、目标类别/adapter、迁移阶段、预期 inventory 来源、状态与未知项。每个 fixture/reference/helper/archive 都有归属，不能把任意 `.c` 或 `.emlf` 文件自动算成一条测试，也不能把历史 report 自动算成当前 oracle。
@@ -65,7 +65,7 @@
 
 - `testing/mlf.toml`：注册新增通用 `Test.*` 模块，保持库不依赖 compiler；`testing/README.md` 说明协议和兼容承诺。
 - `tests/mlf.toml`：每个 adapter 的 private modules/direct dependencies 和对应 suite binary；根 `mlf.toml` 保留八个现有测试目标并让兼容命令转发同一计划。
-- `tests/Tests/{Catalog,Selection,CompilerTests,Coverage}.emlf`、`tests/test-catalog.json`：统一描述符/选择/派发/集合验证。`Catalog.validate` 当前固定 11 个 unit IDs、六 campaigns 和部分单-family约束，不能只向 JSON 填入 native/async/SDK/perf 名称。
+- `tests/Tests/{Catalog,Selection,CompilerTests,Coverage}.emlf`、`tests/test-catalog.toml`：统一描述符/选择/派发/集合验证。`Catalog.validate` 当前固定 11 个 unit IDs、六 campaigns 和部分单-family约束，不能只向目录填入 native/async/SDK/perf 名称。
 - `tests/Tests/{TestCatalog,FamilySelectionChecks,CoverageChecks}.emlf`：增加 schema/selector/full-vs-partial/重复与未知 ID 的故障控制，现有 controls 全保留。
 - `tests/Tests/CoreRunner.emlf`、四个 Core partition registration、`tests/Tests/{BackendSuite,PortSuite,Corpus,Packages,PackageResolver,PackageReleases}.emlf`：按阶段把 action/matrix/scenario 的叶子定义接到正式 adapters，oracle 算法不移进通用测试库。
 - `tools/release/*`、`.github/workflows/*`、`.github/actions/posix-qualification/action.yml`：依外部逐入口表迁移 selector/assertion/lifecycle；最终只保留 framework dispatch、平台 provision/上传和显式发布 wrapper。`tools/bench/`、`tools/profile/` 保留必要测量引擎，由 framework 明确管理 recipes/样本/判定。
@@ -120,7 +120,7 @@ ID 规则：稳定 semantic TestId 与 source digest 分离；参数实例 ID �
 
 ## 6. 发现、选择与单一权威清单
 
-沿用 `tests/test-catalog.json` / `Tests.Catalog`，选定一个权威数据源后生成另一种表示；不得让 JSON、MLF 和 workflow 维护互不校验的独立列表。现有分类轴（group/family/level/input/oracle/purpose 等）保持兼容，新类型与 capability/cost/profile 分开建模。
+沿用 `tests/test-catalog.toml` / `Tests.Catalog`，选定一个权威数据源后生成另一种表示；不得让 TOML、MLF 和 workflow 维护互不校验的独立列表。现有分类轴（group/family/level/input/oracle/purpose 等）保持兼容，新类型与 capability/cost/profile 分开建模。
 
 统一 discovery 输出包含：logical case、variant、dependency/prepare node、fixture/reference owner、script driver、archive 的区别。只有 case/variant 会贡献相应 coverage；helper 文件和构建 node 不增测试数。注册表引用 manifest target 的身份，不复制一份 build target 定义。
 

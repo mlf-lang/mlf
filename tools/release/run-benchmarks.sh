@@ -39,13 +39,13 @@ done > "$output/candidate-runtime.sha256"
 llvm=$(brew --prefix llvm)
 lld=$(brew --prefix lld)
 clang=$llvm/bin/clang
-test "$(pkg-config --modversion libpcre2-8)" = "$(jq -er '.workloads[] | select(.name == "regex-redux") | .pkg_config_versions["libpcre2-8"]' benchmarks/manifest.json)"
+python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < benchmarks/manifest.toml > "$output/workloads.json"
+test "$(pkg-config --modversion libpcre2-8)" = "$(jq -er '.workloads[] | select(.name == "regex-redux") | .pkg_config_versions["libpcre2-8"]' "$output/workloads.json")"
 # Exercise compact-GC support before spending time on the benchmark driver.
 "$candidate" --emit-llvm-gc examples/io-hello.emlf > "$output/candidate-smoke.ll"
 test -s "$output/candidate-smoke.ll"
 cp .mlf-build/shared-candidate/manifest.json "$output/candidate-manifest.json"
 cp .github/macos-dependencies.env "$output/toolchain.env"
-cp benchmarks/manifest.json "$output/workloads.json"
 sw_vers > "$output/os.txt"
 uname -a >> "$output/os.txt"
 sysctl -n hw.model hw.ncpu hw.memsize > "$output/hardware.txt"
@@ -85,7 +85,7 @@ cat "$output/benchmark.log"
 # Even a failed benchmark must not mutate any selected tool or source input.
 tools/release/shared-candidate.sh verify --backend="$candidate_backend"
 shasum -a 256 -c "$output/candidate-runtime.sha256"
-node tools/release/verify-benchmarks.mjs "$output/results/results.json" benchmarks/manifest.json \
+node tools/release/verify-benchmarks.mjs "$output/results/results.json" benchmarks/manifest.toml \
   "$candidate" "$clang" "$output/backend" "$output/llvm-backend" "$output/linker-helper"
 test "$status" -eq 0
 runtime_mode=$(jq -r '.runtime_mode // "fresh-source-compile"' "$output/results/results.json")

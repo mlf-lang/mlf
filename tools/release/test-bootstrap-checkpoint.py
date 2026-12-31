@@ -18,6 +18,9 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/shared'))
+import manifest_toml
+
 SCRIPT = ROOT / 'tools/release/bootstrap-checkpoint.py'
 BUDGET = 5_500_000_000
 CASES = ['bootstrap/macos/' + phase for phase in (
@@ -85,7 +88,7 @@ class CheckpointTests(unittest.TestCase):
         write(self.repo / '.gitignore', '.mlf-build/\n')
         self.suite = 'bootstrap-macos-native'
         self.spec = {'kind': 'events', 'command': ['bash', 'tools/release/timed-bootstrap.sh'], 'ids': CASES}
-        save(self.repo / 'tools/release/test-suites.json', {self.suite: self.spec})
+        write(self.repo / 'tools/release/test-suites.toml', manifest_toml.dumps({self.suite: self.spec}))
         self.git('add', '.')
         self.git('commit', '-qm', 'checkpoint test fixture')
         self.head = self.git('rev-parse', 'HEAD')
@@ -1052,7 +1055,7 @@ class BridgeVerifyTests(unittest.TestCase):
         manifest = write(repo / 'mlf.toml', f'[executables.mlfpkg]\nmain = "{entry}"\n')
         entry_file = write(repo / entry, 'module Main where\n')
         shared_file = write(repo / 'src/Shared.hs', 'module Shared where\n')
-        save(repo / 'shared-sources.json', {'modules': [{'module': 'Shared', 'path': 'src/Shared.hs'}]})
+        manifest_toml.write(repo / 'shared-sources.toml', {'modules': [{'module': 'Shared', 'path': 'src/Shared.hs'}]})
         write(repo / 'tools/shared/build.py', '# build.py\n')
         write(repo / 'tools/shared/build_native_seed.py', '# build_native_seed.py\n')
         write(repo / 'tools/shared/arm64_audit.py', '# arm64_audit.py\n')
@@ -1162,7 +1165,7 @@ class BridgeVerifyTests(unittest.TestCase):
             'complete': True, 'typecheck_only': False, 'producer_host': 'GHC',
             'ghc': {'version': '9.14.1'}, 'implementation_identity': self.verify['GHC'],
             'build_driver': identify(repo / 'tools/shared/build.py'),
-            'manifest_sha256': identify(repo / 'shared-sources.json')['sha256'],
+            'manifest_sha256': identify(repo / 'shared-sources.toml')['sha256'],
             'shared_inputs': {'Shared': identify(shared_file)},
             'outputs': ghc_outputs,
         }

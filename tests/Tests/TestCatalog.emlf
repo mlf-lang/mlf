@@ -4,6 +4,7 @@ import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
 import qualified Package.OS as O
+import qualified Package.Toml as Toml
 import qualified Test.Assert as A
 import qualified Tests.Catalog as C
 import qualified Tests.Coverage as Coverage
@@ -279,9 +280,9 @@ checks :: A.Test ()
 checks = do
  -- The framework's CLI probe also runs from tests/, so retain both cwd forms.
  directory <- A.liftIO (canonicalPath ".")
- nested <- A.liftIO (fileExists (directory ++ "/tests/test-catalog.json"))
+ nested <- A.liftIO (fileExists (directory ++ "/tests/test-catalog.toml"))
  let root = if nested then directory else O.parent directory
- catalog <- A.liftIO (J.read (root ++ "/tests/test-catalog.json"))
+ catalog <- A.liftIO (Toml.read (root ++ "/tests/test-catalog.toml"))
  inventory <- A.liftIO (J.read (root ++ "/tests/golden/unit-inventory.json"))
  A.right (\message -> message) (C.validate catalog)
  A.assert (C.sameSet (J.getStrings "groups" catalog) (O.words "language code-generation runtime-library packages-build distribution bootstrap test-infrastructure")) "seven primary groups changed"

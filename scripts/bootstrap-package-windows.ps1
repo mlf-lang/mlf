@@ -13,7 +13,7 @@ if (!$Clang) { $Clang = (Get-Command clang -ErrorAction Stop).Source }
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $sourceExtension = '*.emlf'
 $managerEntry = 'package/Main.emlf'
-if (Test-Path -LiteralPath "$root/shared-sources.json") {
+if (Test-Path -LiteralPath "$root/shared-sources.toml") {
     $sourceIdentity = (& $Compiler --implementation-identity 2>$null | Out-String).Trim()
     if ($LASTEXITCODE -or $sourceIdentity -notin @('MLF/shared-haskell-v1 native-MLF','MLF/shared-haskell-v1 GHC')) {
         throw 'Select a current shared-aware Windows compiler. Use tools/release/bootstrap-windows-release.ps1 with the checked portable LLVM pair to build native Windows tools.'

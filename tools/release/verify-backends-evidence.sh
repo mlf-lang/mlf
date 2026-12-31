@@ -17,12 +17,12 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --) shift; break ;;
-    -*) printf 'Usage: %s [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_JSON]\n' "$0" >&2; exit 2 ;;
+    -*) printf 'Usage: %s [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_TOML]\n' "$0" >&2; exit 2 ;;
     *) break ;;
   esac
 done
-dir=${1:?usage: verify-backends-evidence.sh [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_JSON]}
-catalog=${2:-tests/test-catalog.json}
+dir=${1:?usage: verify-backends-evidence.sh [--backend=llvm|mlf-ncg] COMPILER_TESTS_DIR [CATALOG_TOML]}
+catalog=${2:-tests/test-catalog.toml}
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
 test -d "$dir"
@@ -134,9 +134,10 @@ for s in $shards; do
   row_files+=("$rows")
 done
 
-# Cross-shard union and pairwise disjointness against tests/test-catalog.json.
-jq -nse \
-  --slurpfile cat "$catalog" \
+# Cross-shard union and pairwise disjointness against tests/test-catalog.toml.
+python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < "$catalog" |
+  jq -nse \
+  --slurpfile cat /dev/stdin \
   --slurpfile reports <(cat "${report_files[@]}") \
   --slurpfile fams <(cat "${family_files[@]}") \
   --slurpfile cases <(cat "${case_files[@]}") \

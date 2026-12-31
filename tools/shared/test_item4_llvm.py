@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_NAMES = {'ordinary': 'EmitIO.hs', 'stack': 'EmitStack.hs', 'unit': 'EmitUnit.hs',
@@ -41,7 +42,7 @@ def emission_plan(suite, emitter, llvm):
 
 
 def compiled_closure(fixture, before, build_log, suite):
-    closure = {input_key(__file__), input_key(fixture), 'shared-sources.json',
+    closure = {input_key(__file__), input_key(fixture), 'shared-sources.toml',
                'host/ghc/cbits/host.c', 'runtime/mlf_runtime.c', 'runtime/mlf_process_supervisor.c'}
     if suite == 'source-unit':
         closure.add(input_key(SOURCE_UNIT))
@@ -61,7 +62,7 @@ def sha(path):
 
 
 def sources():
-    paths = {Path(__file__).resolve(), SOURCE_UNIT, ROOT / 'shared-sources.json'}
+    paths = {Path(__file__).resolve(), SOURCE_UNIT, ROOT / 'shared-sources.toml'}
     paths.update(fixture_for_suite(suite) for suite in FIXTURE_NAMES)
     for folder in ['libraries', 'host/ghc', 'runtime']:
         paths.update(p for p in (ROOT / folder).rglob('*')
@@ -167,7 +168,7 @@ def main():
         actual = libdir.parent / 'bin' / ('ghc-' + version)
         receipt['tools'][str(actual)] = sha(actual)
         receipt['tools'][str(libdir / 'settings')] = sha(libdir / 'settings')
-        manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+        manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
         objects = out / 'objects'
         objects.mkdir()
         c_objects = []

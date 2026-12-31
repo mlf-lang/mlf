@@ -11,11 +11,12 @@ import tempfile
 
 from build_native_seed import GHC, NATIVE, ROOT, build, identified, verify_file
 from prepare_async_ghc import COMPLETION, PROCESS
+import tomllib
 
 
 def source_inventory():
-    manifest = ROOT / 'shared-sources.json'
-    paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
+    manifest = ROOT / 'shared-sources.toml'
+    paths = {ROOT / row['path'] for row in tomllib.loads(manifest.read_text(encoding='utf-8'))['modules']}
     paths.update(ROOT.glob('libraries/*/mlf.toml'))
     paths.update(ROOT.glob('runtime/*.[ch]'))
     paths.update([manifest, ROOT / 'mlf.toml', ROOT / 'bootstrap/MLF/mlf.toml',

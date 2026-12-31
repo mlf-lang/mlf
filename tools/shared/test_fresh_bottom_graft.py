@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from build import DEMAND_FLAGS, EXHAUSTIVENESS_FLAGS, PACKAGES
 from test_direct import CommandRunner, sha
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/FreshBottomGraftAudit.hs'
@@ -78,8 +79,8 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     objects = output / 'objects'
     objects.mkdir()
-    manifest = ROOT / 'shared-sources.json'
-    roots = [ROOT / name for name in json.loads(manifest.read_text())['source_roots']]
+    manifest = ROOT / 'shared-sources.toml'
+    roots = [ROOT / name for name in tomllib.loads(manifest.read_text(encoding='utf-8'))['source_roots']]
     ghc, cc = args.ghc.resolve(strict=True), args.cc.resolve(strict=True)
     sources = {FIXTURE, Path(__file__), manifest, ROOT / 'tools/shared/build.py',
                ROOT / 'tools/shared/test_direct.py', ROOT / 'host/ghc/cbits/host.c',

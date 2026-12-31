@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'tools/testing'))
 sys.path.insert(0, str(ROOT / 'tools/performance/full-compiler'))
 import events
 import fused_plan
+from crate_workload import shared_sources_name
 from qualify import DEFAULT_WALL_SECONDS
 
 CASE_ID = 'full-compiler/native-comparison'
@@ -55,6 +56,24 @@ def check_pins(pins):
         require(sha(path) == digest, f'frozen input changed: {path}')
 
 
+def producer_manifest(source, receipt):
+    # A current producer may compile an archived target (or vice versa).
+    root, revision = subprocess.check_output(
+        ['git', '-C', source, 'rev-parse', '--show-toplevel', '--verify', 'HEAD^{commit}'], text=True
+    ).splitlines()
+    require(Path(root).resolve() == source, 'producer source must be the checkout root')
+    name = shared_sources_name({'baseline_ref': revision})
+    path = source / name
+    digest = sha(path)
+    require(isinstance(receipt, dict), 'invalid producer receipt')
+    config = receipt.get('configuration_inputs')
+    require(receipt.get('complete') is True and receipt.get('manifest_sha256') == digest
+            and isinstance(config, dict) and {k for k in config if k.startswith('shared-sources.')} == {name}
+            and config[name] == {'path': str(path), 'sha256': digest},
+            f'producer receipt does not match {path}')
+    return path
+
+
 def oracle_setup_inputs(path, frozen, compiler_setup):
     target = load(path)
     require(target['complete'] and Path(target['source']).resolve() == frozen,
@@ -78,8 +97,12 @@ def compare(args):
             and Path(setup['producer']).resolve() == args.producer.resolve()
             and setup['identity']['producer_receipt_sha256'] == sha(producer_receipt),
             'fixed setup must match the selected producer and source')
+    manifest = producer_manifest(source, load(producer_receipt))
+    entry = next((row for row in workload['modules'] if row['module'] == workload['entry']), None)
+    require(entry is not None, 'missing frozen workload entry')
+    frozen = Path(entry['source']).resolve().parents[3]
     inputs = [Path(__file__), qualifier, worker, oracle, args.workload, args.setup,
-              producer_receipt, source / 'shared-sources.json',
+              producer_receipt, manifest, frozen / shared_sources_name(workload),
               source / 'host/ghc/app/emlf/Main.hs', source / 'host/ghc/MLF/Host/Base.hs',
               Path(setup['runtime']), Path(setup['clang']),
               ROOT / 'tools/performance/a1-private-index/helper.py',
@@ -94,13 +117,11 @@ def compare(args):
         require(hasattr(os, 'sched_getaffinity'), 'fused comparisons require Linux CPU affinity')
         require(setup['endpoint'] == 'crate-plan-v1', 'prepare fixed dependencies for crate-plan-v1')
         require(args.reference_prefix is None, 'a staged raw reference does not match multiple package crates')
-        entry = next(row for row in workload['modules'] if row['module'] == workload['entry'])
-        frozen = Path(entry['source']).resolve().parents[3]
         if args.oracle_setup:
             inputs.extend(oracle_setup_inputs(oracle_setup, frozen, setup))
         _, manifests = fused_plan.partition(frozen, workload)
         drivers.append(qualifier.with_name('fused_plan.py'))
-        inputs.extend([*manifests, drivers[-1], frozen/'shared-sources.json', frozen/'host/ghc/app/emlf/Main.hs',
+        inputs.extend([*manifests, drivers[-1], frozen / 'host/ghc/app/emlf/Main.hs',
                        Path(setup['ghc']).resolve()])
     if args.reference_prefix:
         inputs.extend(Path(str(args.reference_prefix) + suffix)

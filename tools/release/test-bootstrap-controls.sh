@@ -62,7 +62,7 @@ if release_group_selected "release/bootstrap-controls/dispatch/"; then
     project="$work/project with spaces"
     mkdir -p "$project/scripts" "$project/tools/shared" "$work/bin"
     cp "$root/scripts/bootstrap-async.sh" "$root/scripts/bootstrap-package.sh" "$project/scripts/"
-    printf '{}\n' > "$project/shared-sources.json"
+    : > "$project/shared-sources.toml"
     cat > "$project/tools/shared/prepare_current_async.py" <<'CURRENT'
 import os
 from pathlib import Path
@@ -180,7 +180,7 @@ TOOL
       release_begin "release/bootstrap-controls/dispatch/source-change-and-retry"
       (
         cp "$root/tools/shared/"{prepare_current_async,prepare_async_ghc,build_native_seed,arm64_audit,test_direct}.py "$project/tools/shared/"
-        printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
+        printf 'modules = [{ path = "fixture.hs" }]\n' > "$project/shared-sources.toml"
         printf 'module Fixture where\n' > "$project/fixture.hs"
         printf '\n' > "$project/mlf.toml"
         mkdir -p "$project/bootstrap/MLF" "$project/libraries/mlf-artifacts" "$project/libraries/mlf-sessions"
@@ -219,7 +219,7 @@ TOOL
 
     if release_selected "release/bootstrap-controls/dispatch/released-seed"; then
       release_begin "release/bootstrap-controls/dispatch/released-seed"
-      printf '{}\n' > "$project/shared-sources.json"
+      : > "$project/shared-sources.toml"
       export TEST_MODE=legacy
       rm -f "$TEST_EMISSION"
       status=0
@@ -233,7 +233,7 @@ TOOL
     for TEST_MODE in native-MLF GHC; do
       if release_selected "release/bootstrap-controls/dispatch/producer/$TEST_MODE"; then
         release_begin "release/bootstrap-controls/dispatch/producer/$TEST_MODE"
-        printf '{}\n' > "$project/shared-sources.json"
+        : > "$project/shared-sources.toml"
         export TEST_MODE
         MLF_PACKAGE_BOOTSTRAP_DIR="$work/package-$TEST_MODE" "$project/scripts/bootstrap-package.sh" > "$work/package-$TEST_MODE.out"
         grep -F -- '--emit-llvm-gc package/MLF/Entry/Mlfpkg.hs' "$TEST_EMISSION" >/dev/null
@@ -244,7 +244,7 @@ TOOL
 
     if release_selected "release/bootstrap-controls/dispatch/legacy-dispatch"; then
       release_begin "release/bootstrap-controls/dispatch/legacy-dispatch"
-      rm -f "$project/shared-sources.json"
+      rm -f "$project/shared-sources.toml"
       export TEST_MODE=legacy
       MLF_PACKAGE_BOOTSTRAP_DIR="$work/package-legacy" "$project/scripts/bootstrap-package.sh" > "$work/package-legacy.out"
       grep -F -- '--emit-llvm-gc package/Main.emlf' "$TEST_EMISSION" >/dev/null
@@ -385,7 +385,7 @@ SH
     done
 
     if release_group_selected "release/bootstrap-controls/timed/shared/"; then
-      printf '{}\n' > "$project/shared-sources.json"
+      : > "$project/shared-sources.toml"
       cat > "$project/tools/release/bootstrap-manager.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -464,7 +464,7 @@ if release_selected "release/bootstrap-controls/seed/reject-obsolete-explicit-se
     mkdir -p "$project/tools/release" "$project/scripts" "$work/bin"
     cp "$root/tools/release/timed-bootstrap.sh" "$root/tools/release/bootstrap-manager.sh" "$project/tools/release/"
     printf '\n' > "$project/mlf.toml"
-    printf '{}\n' > "$project/shared-sources.json"
+    : > "$project/shared-sources.toml"
     cat > "$work/bin/uname" <<'STUB'
 #!/bin/sh
 case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo 'Darwin control fixture' ;; esac
@@ -510,7 +510,7 @@ if release_group_selected "release/bootstrap-controls/manager/"; then
     project="$work/project"
     mkdir -p "$project/tools/release" "$project/runtime"
     cp "$root/tools/release/bootstrap-manager.sh" "$project/tools/release/"
-    printf '{}\n' > "$project/shared-sources.json"
+    : > "$project/shared-sources.toml"
     printf '\n' > "$project/mlf.toml"
     cat > "$work/compiler" <<'STUB'
 #!/bin/sh
@@ -614,7 +614,7 @@ if release_group_selected "release/bootstrap-controls/timed/backend/" ||
     cp "$root/tools/testing/native-events.sh" "$project/tools/testing/"
     cp "$root/tools/shared/arm64_audit.py" "$project/tools/shared/"
     printf '[executables.emlf]\n' > "$project/mlf.toml"
-    printf '{}\n' > "$project/shared-sources.json"
+    : > "$project/shared-sources.toml"
     printf 'runtime fixture\n' > "$project/runtime/mlf_runtime.c"
     cat > "$work/bin/uname" <<'SH'
 #!/bin/sh
@@ -753,12 +753,12 @@ PY
         (cd "$project"; tools/release/timed-bootstrap.sh $args) > "$work/cli.log" 2>&1 || status=$?
         test "$status" -eq 2 || { printf 'expected exit 2 for: %s (got %s)\n' "$args" "$status" >&2; cat "$work/cli.log" >&2; exit 1; }
       done
-      rm "$project/shared-sources.json"
+      rm "$project/shared-sources.toml"
       status=0
       (cd "$project"; tools/release/timed-bootstrap.sh --backend=mlf-ncg "$work/no-shared") > "$work/no-shared.log" 2>&1 || status=$?
       test "$status" -eq 2
       grep -F 'shared-source checkout is required for --backend=mlf-ncg' "$work/no-shared.log" >/dev/null
-      printf '{}\n' > "$project/shared-sources.json"
+      : > "$project/shared-sources.toml"
       release_pass
     fi
 
@@ -1078,7 +1078,7 @@ if release_selected "release/bootstrap-controls/backend/native-ci-and-pr-smoke";
     mkdir -p "$project/tools/release" "$project/tools/testing" "$project/.mlf-build/bin" "$project/runtime" "$work/bin"
     cp "$root/tools/release/native-ci.sh" "$root/tools/release/pr-smoke.sh" "$project/tools/release/"
     chmod +x "$project/tools/release/native-ci.sh" "$project/tools/release/pr-smoke.sh"
-    printf '{}\n' > "$project/shared-sources.json"
+    : > "$project/shared-sources.toml"
     printf ':\n' > "$project/tools/release/native-environment.sh"
     printf ':\n' > "$project/tools/release/qualification-jobs.sh"
     printf '// runtime\n' > "$project/runtime/mlf_runtime.c"

@@ -5,6 +5,7 @@ import argparse
 import os
 import signal
 import sys
+import tomllib
 import types
 
 ROOT=Path(__file__).resolve().parents[3]
@@ -75,10 +76,10 @@ def main():
     H=types.ModuleType('unchanged_guard');H.__file__=str(path);exec(compile(path.read_bytes(),str(path),'exec'),H.__dict__)
     reference=a.reference_producer.resolve();reference_source=a.reference_source.resolve()
     auth=H.authenticate(reference,reference_source)
-    manifest=H.load(ROOT/'shared-sources.json')
+    manifest=tomllib.loads((ROOT/'shared-sources.toml').read_text(encoding='utf-8'))
     paths=[ROOT/row['path'] for row in manifest['modules']]
     paths += list((ROOT/'host/ghc').rglob('*.hs'))+list(HERE.glob('*'))
-    paths += [ROOT/'tools/performance/int64/CompilerControls.hs',ROOT/'shared-sources.json',ROOT/'mlf-shared.cabal',path,
+    paths += [ROOT/'tools/performance/int64/CompilerControls.hs',ROOT/'shared-sources.toml',ROOT/'mlf-shared.cabal',path,
               ROOT/'tools/testing/receipt_selection.py']
     pins={str(f):H.sha(f) for f in paths if f.is_file()}
     for rel in ['host/ghc/cbits/host.c','runtime/mlf_process_supervisor.c']:

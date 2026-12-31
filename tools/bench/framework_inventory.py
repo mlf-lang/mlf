@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,7 +21,7 @@ def main():
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--prefix", default="benchmark-game")
     args, _setup = parser.parse_known_args()
-    workloads = json.loads((ROOT / "benchmarks/manifest.json").read_text())["workloads"]
+    workloads = tomllib.loads((ROOT / "benchmarks/manifest.toml").read_text(encoding='utf-8'))["workloads"]
     if args.workload:
         known = {workload["name"] for workload in workloads}
         if len(args.workload) != len(set(args.workload)) or not set(args.workload) <= known:

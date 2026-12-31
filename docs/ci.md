@@ -1,7 +1,7 @@
 # CI: pull requests, main and releases
 
 Test classification is recorded separately in
-[`tests/test-catalog.json`](../tests/test-catalog.json). Its seven primary groups
+[`tests/test-catalog.toml`](../tests/test-catalog.toml). Its seven primary groups
 are `language`, `code-generation`, `runtime-library`, `packages-build`,
 `distribution`, `bootstrap` and `test-infrastructure`. Test level, inputs,
 oracles and purposes are separate discovery/selection axes. The catalog selects
@@ -451,7 +451,7 @@ call [the complete graph](../.github/workflows/native-qualification.yml) with
 qualification runs independently of the [PR gate](#reading-the-pr-gate).
 
 - Linux x64, Linux ARM64 and macOS ARM64 each execute all six full campaigns: `unit`,
-  `packages`, `parity`, `backends` (executed as four disjoint shards `backends-shard-1` through `backends-shard-4` whose exact union over all 53 families / 541 cases / 599 rows is verified against `tests/test-catalog.json` before packaging), `port` and `self-host`.
+  `packages`, `parity`, `backends` (executed as four disjoint shards `backends-shard-1` through `backends-shard-4` whose exact union over all 53 families / 541 cases / 599 rows is verified against `tests/test-catalog.toml` before packaging), `port` and `self-host`.
 - The four checked port-preparation shards remain prerequisites of each port
   campaign. Native candidates, producer reports and original dependency receipts
   keep the existing source/platform/toolchain authentication and release gates.
@@ -498,7 +498,7 @@ check and Windows source/dependency check stays in place. Publication depends on
 the whole qualification graph, including the benchmark and package results.
 Only the release wrapper grants `contents:write`.
 
-Changing `.github/release-request.json` no longer publishes from a main push.
+Changing `.github/release-request.toml` no longer publishes from a main push.
 Dispatch **Native release** or **Cross-platform release** at the existing immutable
 version tag and pass that same tag. The tag must resolve to the workflow's exact
 SHA so artifact provenance cannot silently refer to a different source. A manual

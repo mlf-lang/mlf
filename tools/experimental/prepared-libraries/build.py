@@ -15,6 +15,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import time
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 
@@ -44,7 +45,7 @@ def main() -> None:
     ghc, cc = args.ghc.resolve(strict=True), args.cc.resolve(strict=True)
     build = job / "build"
     build.mkdir(exist_ok=False)
-    description = json.loads((snapshot / "shared-sources.json").read_text())
+    description = tomllib.loads((snapshot / "shared-sources.toml").read_text(encoding='utf-8'))
     source_roots = [snapshot / value for value in description["source_roots"]]
     tool = snapshot / "tools/experimental/prepared-libraries"
     receipt = {"format": "MLF-PREPARED-LIBRARY-BUILD-1", "complete": False,

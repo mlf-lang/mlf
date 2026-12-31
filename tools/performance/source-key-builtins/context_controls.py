@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -120,8 +121,8 @@ def run(script, suite, banner, description):
             return guard.authenticate(producer, source)
         return direct.authenticate_build(producer / 'receipt.json', producer / 'bin', root=source)
 
-    manifest = ROOT / 'shared-sources.json'
-    roots = [HERE, *(ROOT / name for name in guard.load(manifest)['source_roots'])]
+    manifest = ROOT / 'shared-sources.toml'
+    roots = [HERE, *(ROOT / name for name in tomllib.loads(manifest.read_text(encoding='utf-8'))['source_roots'])]
     # Only Main is private to each program. Pass it explicitly and keep the
     # module search path identical for every build at a given optimization.
     flags = ['-fpedantic-bottoms', '-fno-state-hack', '-Werror=incomplete-patterns',

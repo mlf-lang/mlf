@@ -2,7 +2,7 @@
 
 The baseline revision is `40296663ed350d5fe4a6ab5e367bab61cb77c219` of the
 Benchmarks Game repository. Original sources, exact adaptation patches, Git blob
-identities, URLs and SHA256 hashes are pinned in [the manifest](../manifest.json).
+identities, URLs and SHA256 hashes are pinned in [the manifest](../manifest.toml).
 The shared [BSD license](../LICENSE.BenchmarksGame) applies.
 
 - C: `fannkuchredux-gcc-1`, Joseph Piché's C version of Oleg Mazurov and Isaac

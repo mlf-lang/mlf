@@ -137,8 +137,13 @@ if release_group_selected "release/source-smoke-controls/direct/"; then
       host/Adapter.hs tools/shared/build.py; do
       printf 'test source fixture\n' > "$project/$file"
     done
-    cat > "$project/shared-sources.json" <<'MANIFEST'
-{"source_syntax":"shared-haskell-v1","frontend_semantics":"test/2","builtin_interface":"test/3","primitive_abi":"test/95","modules":[{"module":"Example","path":"libraries/example/Main.hs"}],"host_only":["host/Adapter.hs"]}
+    cat > "$project/shared-sources.toml" <<'MANIFEST'
+source_syntax = "shared-haskell-v1"
+frontend_semantics = "test/2"
+builtin_interface = "test/3"
+primitive_abi = "test/95"
+modules = [{ module = "Example", path = "libraries/example/Main.hs" }]
+host_only = ["host/Adapter.hs"]
 MANIFEST
     cat > "$work/bin/git" <<'GIT'
 #!/bin/sh
@@ -159,7 +164,7 @@ RUNNER
     export MLF_SOURCE_SMOKE_RUNNER="$work/runner" MLF_SOURCE_SMOKE_RECEIPT="$work/receipt.json"
     sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
     jq -n --arg runner "$work/runner" --arg binary "$(sha256 "$work/runner")" \
-      --arg manifest "$(sha256 "$project/shared-sources.json")" \
+      --arg manifest "$(sha256 "$project/shared-sources.toml")" \
       --arg source "$project/libraries/example/Main.hs" --arg source_hash "$(sha256 "$project/libraries/example/Main.hs")" \
       --arg host "$project/host/Adapter.hs" --arg host_hash "$(sha256 "$project/host/Adapter.hs")" \
       '{complete:true,typecheck_only:false,producer_host:"GHC",implementation_identity:"MLF/shared-haskell-v1 GHC",ghc:{version:"9.14.1"},optimization:"0",flags:["-fpedantic-bottoms","-fno-state-hack"],source_syntax:"shared-haskell-v1",frontend_semantics:"test/2",builtin_interface:"test/3",primitive_abi:"test/95",manifest_sha256:$manifest,

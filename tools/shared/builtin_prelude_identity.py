@@ -4,11 +4,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import tomllib
 
 
 def source_identity(root):
     root = Path(root).resolve()
-    manifest = json.loads((root / 'shared-sources.json').read_text())
+    manifest = tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))
     sources = {row['module']: row['path'] for row in manifest['modules']}
     pending, closure = ['MLF.Entry.BuiltinPrelude'], {}
     while pending:

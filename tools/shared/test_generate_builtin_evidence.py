@@ -17,6 +17,8 @@ import types
 import unittest
 from unittest import mock
 
+import manifest_toml
+
 # Source loading also avoids creating pyc in a constrained source workspace.
 HELPER = Path(__file__).with_name('generate_builtin_evidence.py').resolve()
 g = types.ModuleType('generate_builtin_evidence')
@@ -89,20 +91,20 @@ class MemoryBuild:
                         {'module': 'MLF.BuiltinPreludeData', 'path': 'bootstrap/MLF/BuiltinPreludeData.hs'}],
             'executables': [{'name': name, 'wrapper': 'host/ghc/app/' + name + '/Main.hs'}
                             for name in ['emlf', 'builtin-prelude']]}
-        config = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml']
+        config = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.toml', 'mlf.toml']
         self.v.configuration_paths = lambda root: [root / p for p in config]
         host = [*g.HOST_MODULES.values(), 'host/ghc/cbits/host.c',
                 'runtime/mlf_process_supervisor.c', 'runtime/host.h',
                 *[row['wrapper'] for row in self.manifest['executables']]]
         for p in config + host + list(self.v.HELPERS) + [row['path'] for row in self.manifest['modules']]:
             add(self.root / p)
-        add(self.root / 'shared-sources.json', json.dumps(self.manifest).encode())
+        add(self.root / 'shared-sources.toml', manifest_toml.dumps(self.manifest).encode())
         self.receipt = r = {'format': 1, 'complete': False, 'typecheck_only': False, 'producer_host': 'GHC',
             'implementation_language': 'MLF/shared-haskell-v1', 'builtin_verification': None, 'optimization': '0',
             'build_driver': add(self.root / 'tools/shared/build.py'),
             'orchestrator': {**add(Path(sys.executable)), 'version': sys.version},
             'cabal_manifest': self.v.identified(self.root / 'mlf-shared.cabal'),
-            'manifest_sha256': self.v.sha(self.root / 'shared-sources.json'),
+            'manifest_sha256': self.v.sha(self.root / 'shared-sources.toml'),
             'shared_inputs': {row['module']: {**row, **self.v.identified(self.root / row['path'])} for row in self.manifest['modules']},
             'resolved_modules': {row['module']: self.v.identified(self.root / row['path']) for row in self.manifest['modules']},
             'resolved_host_modules': {name: self.v.identified(self.root / p) for name, p in g.HOST_MODULES.items()},

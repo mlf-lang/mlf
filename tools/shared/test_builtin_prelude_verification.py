@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import manifest_toml
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -49,7 +51,7 @@ class BuiltinFixture:
             'host_only': [], 'executables': [
                 {'name': 'emlf', 'module': 'Example'},
                 {'name': 'builtin-prelude', 'module': 'MLF.Entry.BuiltinPrelude'}]}
-        self.file('shared-sources.json', json.dumps(self.manifest))
+        self.file('shared-sources.toml', manifest_toml.dumps(self.manifest))
         self.file('source/Example.hs', 'module Example where\nvalue = ()\n')
         self.file('bootstrap/MLF/Entry/BuiltinPrelude.hs',
                   'module MLF.Entry.BuiltinPrelude where\nimport Example\n')
@@ -186,7 +188,7 @@ class BuiltinPreludeVerification(unittest.TestCase):
             (lambda m: m['modules'].append(m['modules'][0]), 'duplicate canonical')]:
             manifest = copy.deepcopy(original)
             mutation(manifest)
-            self.fixture.file('shared-sources.json', json.dumps(manifest))
+            self.fixture.file('shared-sources.toml', manifest_toml.dumps(manifest))
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 self.fixture.verify()
             self.assert_incomplete()
@@ -194,7 +196,7 @@ class BuiltinPreludeVerification(unittest.TestCase):
     def test_saved_evidence_rejects_changed_sources_configs_helpers_and_binaries(self):
         self.fixture.verify()
         for path in [self.fixture.root / 'source/Example.hs',
-                     self.fixture.root / 'shared-sources.json',
+                     self.fixture.root / 'shared-sources.toml',
                      self.fixture.root / 'mlf.toml',
                      self.fixture.root / verifier.CANONICAL,
                      *(self.fixture.root / name for name in verifier.HELPERS),

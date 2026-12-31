@@ -65,7 +65,7 @@ both rendered values. `A.right display result` unwraps an `Either`, and
 It preserves the case's ID, name, action and existing tags, removing duplicates.
 The generic library does not prescribe a vocabulary. The compiler repository
 reviews its seven primary groups and metadata axes in
-[`tests/test-catalog.json`](../tests/test-catalog.json).
+[`tests/test-catalog.toml`](../tests/test-catalog.toml).
 
 `C.classified categories techniques entry` remains available for existing
 `category:NAME` and `technique:NAME` tags. It preserves the same case identity

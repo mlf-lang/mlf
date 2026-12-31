@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,7 +13,7 @@ import events
 
 
 def main():
-    manifest = json.loads((ROOT / "benchmarks/manifest.json").read_text())
+    manifest = tomllib.loads((ROOT / "benchmarks/manifest.toml").read_text(encoding='utf-8'))
     names = ["manifest", "pinned-inputs", "adaptation-inventory"]
     names.extend("adaptation/" + source["build_source"]
                  for work in manifest["workloads"] for source in work["provenance"].values()

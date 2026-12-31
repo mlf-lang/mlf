@@ -3,6 +3,7 @@
 from pathlib import Path
 import argparse
 import sys
+import tomllib
 import types
 import legacy_programs as legacy
 
@@ -90,7 +91,7 @@ def main():
         return H.Runner(out, limits).run(argv, ROOT, out / name, timed=False, expected_exit=expected_exit)
     def build_haskell(name, source, opt, shared=False, extras=()):
         work = out / (name + '-objects')
-        roots = H.load(source_root / 'shared-sources.json')['source_roots'] if shared else ['host/ghc']
+        roots = tomllib.loads((source_root / 'shared-sources.toml').read_text(encoding='utf-8'))['source_roots'] if shared else ['host/ghc']
         binary = out / name
         run(name + '-build', [ghc, '--make', '-j1', '-'+opt, '-fpedantic-bottoms', '-fno-state-hack',
             '-package-env', '-', '-i', *['-i'+str(source_root / path) for path in roots],

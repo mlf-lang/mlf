@@ -11,6 +11,7 @@ import re
 import runpy
 import stat
 from pathlib import Path
+import tomllib
 
 DATA = 'bootstrap/MLF/PreparedLibraryData.hs'
 NATIVE_DATA = 'bootstrap/MLF/PreparedNativeData.hs'
@@ -107,7 +108,7 @@ def verify(root):
     require(request['library_identity'] == 'mlf:prepared-library:' + key, 'library identity mismatch')
     for field in ['format', 'roots', 'source_root', 'source_package', 'mode', 'primitive_abi', 'frontend_semantics']:
         require(request[field] == identity[field], 'request field mismatch: ' + field)
-    manifest = read(root / 'shared-sources.json')
+    manifest = tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))
     for field in ['primitive_abi', 'frontend_semantics']:
         require(request[field] == manifest[field], 'source manifest identity mismatch')
     require([{k: v for k, v in row.items() if k != 'buffer_path'} for row in request['library_inventory']] == identity['library_inventory'], 'library inventory mismatch')

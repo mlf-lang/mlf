@@ -8,8 +8,11 @@ import tempfile
 import os
 import runpy
 from unittest.mock import patch
+import tomllib
 import types
 import unittest
+
+import manifest_toml
 
 HERE = Path(__file__).resolve().parent
 
@@ -40,7 +43,7 @@ class VerificationTests(unittest.TestCase):
         pool_helper = self.root / 'tools/shared/pool_generated_strings.py'
         pool_helper.parent.mkdir(parents=True)
         pool_helper.write_bytes((HERE / 'pool_generated_strings.py').read_bytes())
-        dump(self.root / 'shared-sources.json', {'primitive_abi': 'mlf-primitive-108-v5', 'frontend_semantics': 'semantics', 'builtin_interface': 'builtin', 'source_roots': ['libraries']})
+        manifest_toml.write(self.root / 'shared-sources.toml', {'primitive_abi': 'mlf-primitive-108-v5', 'frontend_semantics': 'semantics', 'builtin_interface': 'builtin', 'source_roots': ['libraries']})
         (self.root / 'library.hs').write_bytes(b'raw\r\nsource')
         pins = {}
         for path in sorted(self.root.rglob('*')):
@@ -92,7 +95,7 @@ class VerificationTests(unittest.TestCase):
             tool.write_bytes(tool.name.encode())
             first['tools'][str(tool)] = V.sha(tool)
             second['inputs'][str(tool)] = V.sha(tool)
-        commands = V.producer_commands(self.root, self.job, V.read(self.root / 'shared-sources.json'), str(ghc), str(cc))
+        commands = V.producer_commands(self.root, self.job, tomllib.loads((self.root / 'shared-sources.toml').read_text(encoding='utf-8')), str(ghc), str(cc))
         first['commands'] = [{'label': label, 'argv': argv, 'exit_code': 0} for label, argv in commands.items()]
         second['commands'] = [{'label': label, 'argv': argv, 'exit_code': 0} for label, argv in V.regeneration_commands(self.job, commands).items()]
         for name, value in [('source-pins.json', pins), ('owned-source.json', {'format': 1, 'inventory': sorted(pins), 'input_identity': key}), ('identity-input.json', identity), ('request.json', request), ('build/receipt.json', first), ('artifacts/generation.json', product), ('regeneration/receipt.json', second)]:
@@ -447,7 +450,7 @@ class FreshLeg(unittest.TestCase):
         job, first = self.job()
         source, native = job / 'sources', job / 'native'
         (job / 'build/receipt.json').write_text(json.dumps(first))
-        (source / 'shared-sources.json').write_text('{"modules":[]}')
+        (source / 'shared-sources.toml').write_text('modules = []')
         (source / 'tools/shared').mkdir(parents=True)
         (source / 'tools/shared/native_install.py').write_bytes(b'fixture')
         helper = 'tools/experimental/prepared-libraries/regenerate.py'
@@ -486,7 +489,7 @@ class FreshLeg(unittest.TestCase):
                     return types.SimpleNamespace(returncode=0)
                 outputs = {dest.name:dest.name}
                 if '-MF' in argv:
-                    outputs['runtime.d'] = 'runtime.o: shared-sources.json'
+                    outputs['runtime.d'] = 'runtime.o: shared-sources.toml'
             for name, data in outputs.items():
                 if len(seen)!=2 or omit not in ('all',name):
                     (native / name).write_text(data)

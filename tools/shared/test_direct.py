@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import types
 import uuid
 
@@ -282,8 +283,8 @@ def authenticate_build_products(receipt_path, binaries, root=None):
     """
     root = (ROOT if root is None else Path(root)).resolve()
     binaries = Path(binaries).resolve()
-    manifest_path = root / 'shared-sources.json'
-    manifest = json.loads(manifest_path.read_text())
+    manifest_path = root / 'shared-sources.toml'
+    manifest = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
     producer = json.loads(Path(receipt_path).read_text())
     if producer.get('complete') is not True or producer.get('typecheck_only') is not False:
         raise ValueError('complete executable-producing build receipt required')
@@ -324,7 +325,7 @@ def authenticate_build_products(receipt_path, binaries, root=None):
     for path in manifest['host_only']:
         if path not in expected_hosts:
             raise ValueError('manifest host input omitted by producer: ' + path)
-    configurations = [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.json',
+    configurations = [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.toml',
         *sorted(root.glob('libraries/*/mlf.toml')), root / 'mlf.toml',
         root / 'bootstrap/MLF/mlf.toml',
         root / 'tests/mlf.toml', root / 'tests/shared/mlf.toml',

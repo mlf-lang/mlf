@@ -5,6 +5,7 @@ import argparse
 import re
 import shutil
 import sys
+import tomllib
 import types
 
 ROOT=Path(__file__).resolve().parents[3]
@@ -59,7 +60,7 @@ def main():
     try:
         with H.SerialLock(ROOT/'.mlf-build'):
             auth=authenticate()
-            manifest=H.load(ROOT/'shared-sources.json')
+            manifest=tomllib.loads((ROOT/'shared-sources.toml').read_text(encoding='utf-8'))
             for row in manifest['modules']:
                 if row['path']!=OWNER:
                     H.require(H.sha(ROOT/row['path'])==auth['shared_inputs'][row['module']]['sha256'],

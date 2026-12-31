@@ -16,6 +16,7 @@ import Bootstrap.Types
 import MLF.Primitive
 import qualified Package.Json as J
 import qualified Package.OS as O
+import qualified Package.Toml as Toml
 
 groups =
   O.words
@@ -727,7 +728,7 @@ selection catalog selected =
 
 load root =
   do
-    catalog <- J.read (root ++ "/tests/test-catalog.json")
+    catalog <- Toml.read (root ++ "/tests/test-catalog.toml")
     inventory <- J.read (root ++ "/tests/golden/unit-inventory.json")
     case validateInventory catalog inventory of
       Left error -> O.fatal error

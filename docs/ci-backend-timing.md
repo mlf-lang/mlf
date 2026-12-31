@@ -77,7 +77,7 @@ printf 'Series: %s\n' "$series"
 seed="$series/prepared-cache"
 git rev-parse HEAD > "$series/checkout"
 seed_hash "$cache" > "$series/seed.sha256"
-sha256sum tests/test-catalog.json .mlf-build/shared-ghc/receipt.json \
+sha256sum tests/test-catalog.toml .mlf-build/shared-ghc/receipt.json \
   "$toolset"/{emlf,mlfpkg,compiler-tests,mlf-build-runner} > "$series/inputs.sha256"
 restore_seed() {
   test -d "$seed" || return 0

@@ -36,7 +36,7 @@ a measured prebuilt-runtime result.
 
 ## Fixed correctness and measurement protocol
 
-Use unchanged sources, fixtures, algorithms and flags in `benchmarks/manifest.json`
+Use unchanged sources, fixtures, algorithms and flags in `benchmarks/manifest.toml`
 and each workload's `PROVENANCE.md`. First build C/ordinary/installed once per
 workload and run existing checks: n-body `[0,1,1000]`, binary-trees `[0,7,10]`,
 pidigits `[1,10,27,30]`. All nine builds and 30 executions passed. Then use new
