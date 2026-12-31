@@ -1615,11 +1615,34 @@ rAsyncLookupCell (RAsyncStore _ _ _ _ cells _) identity =
 rAsyncLookupTicket (RAsyncStore _ _ _ _ _ tickets) identity =
   IM.lookup identity tickets
 
+-- IntMap values are lazy. Finish queue edits before inserting a new state,
+-- or a long-lived waiter or timer can retain every cancelled subscription.
+-- Std.length walks only the spine, using a strict tail-recursive count.
+-- Keep rAsyncSetScope and rAsyncSetCell lazy for direct IntMap callers;
+-- runtime queue transitions write through the strict helpers below.
+rAsyncInsertScope :: Int -> RAsyncScopeState -> IntMap RAsyncScopeState -> IntMap RAsyncScopeState
+rAsyncInsertScope identity scope scopes =
+  case scope of
+    RAsyncScopeState _ _ _ _ _ owned ready timers ->
+      seq (length owned) (seq (length ready) (seq (length timers) (IM.insert identity scope scopes)))
+
+rAsyncInsertCell :: Int -> RAsyncCellState -> IntMap RAsyncCellState -> IntMap RAsyncCellState
+rAsyncInsertCell identity cell cells =
+  case cell of
+    RAsyncCellState _ _ waiters ->
+      seq (length waiters) (IM.insert identity cell cells)
+
 rAsyncSetScope (RAsyncStore ns nc nt scopes cells tickets) identity scope =
   rAsyncStore ns nc nt (IM.insert identity scope scopes) cells tickets
 
+rAsyncSetScopeStrict (RAsyncStore ns nc nt scopes cells tickets) identity scope =
+  rAsyncStore ns nc nt (rAsyncInsertScope identity scope scopes) cells tickets
+
 rAsyncSetCell (RAsyncStore ns nc nt scopes cells tickets) identity cell =
   rAsyncStore ns nc nt scopes (IM.insert identity cell cells) tickets
+
+rAsyncSetCellStrict (RAsyncStore ns nc nt scopes cells tickets) identity cell =
+  rAsyncStore ns nc nt scopes (rAsyncInsertCell identity cell cells) tickets
 
 rAsyncSetTicket (RAsyncStore ns nc nt scopes cells tickets) identity ticket =
   rAsyncStore ns nc nt scopes cells (IM.insert identity ticket tickets)
@@ -1641,7 +1664,7 @@ rAsyncSetBusy store identity busy =
             ( if closed
                 then store
                 else
-                  rAsyncSetScope
+                  rAsyncSetScopeStrict
                     store
                     identity
                     ( RAsyncScopeState
@@ -1690,7 +1713,7 @@ rAsyncFinished store value = ioReturn (Right (store, RIOSuccess (Right value)))
 
 rAsyncNewScope (RAsyncStore ns nc nt scopes cells tickets) cellLimit callbackLimit =
   let scope = RAsyncScopeState False False cellLimit callbackLimit [] [] [] []
-   in (rAsyncStore (ns + 1) nc nt (IM.insert ns scope scopes) cells tickets, RAsyncScopeHandle ns)
+   in (rAsyncStore (ns + 1) nc nt (rAsyncInsertScope ns scope scopes) cells tickets, RAsyncScopeHandle ns)
 
 rAsyncClose :: RAsyncStore -> Int -> Either String RAsyncStore
 rAsyncClose store identity =
@@ -1746,7 +1769,7 @@ rAsyncNewCell store owner =
                             ns
                             (nc + 1)
                             nt
-                            (IM.insert owner scope scopes)
+                            (rAsyncInsertScope owner scope scopes)
                             (IM.insert nc (RAsyncCellState owner Nothing []) cells)
                             tickets
                      in Right (updated, Just (RCompletionHandle owner nc))
@@ -1800,8 +1823,8 @@ rAsyncResolve store owner identity payload =
                                 (append ready waiters)
                                 timers
                          in Right
-                              ( rAsyncSetCell
-                                  (rAsyncSetScope updated owner readyScope)
+                              ( rAsyncSetCellStrict
+                                  (rAsyncSetScopeStrict updated owner readyScope)
                                   identity
                                   (RAsyncCellState owner (Just payload) []),
                                 0
@@ -1887,7 +1910,7 @@ rAsyncSubscribeTimer store owner cellId callback deadline =
                                               ns
                                               nc
                                               (nt + 1)
-                                              (IM.insert owner scope scopes)
+                                              (rAsyncInsertScope owner scope scopes)
                                               cells
                                               ( IM.insert
                                                   nt
@@ -1910,7 +1933,7 @@ rAsyncSubscribeTimer store owner cellId callback deadline =
                                                     RAsyncCellState cellOwner result waiters ->
                                                       do
                                                         Right
-                                                          ( rAsyncSetCell
+                                                          ( rAsyncSetCellStrict
                                                               updated
                                                               identity
                                                               ( RAsyncCellState
@@ -1957,7 +1980,7 @@ rAsyncRemoveTicket store owner identity =
                           RAsyncCellState cellOwner result waiters ->
                             do
                               Right
-                                ( rAsyncSetCell
+                                ( rAsyncSetCellStrict
                                     store
                                     key
                                     ( RAsyncCellState
@@ -1983,7 +2006,7 @@ rAsyncRemoveTicket store owner identity =
                               ns
                               nc
                               nt
-                              (IM.insert owner scope scopes)
+                              (rAsyncInsertScope owner scope scopes)
                               cells
                               (IM.delete identity tickets)
                           )
@@ -2019,7 +2042,7 @@ rAsyncMature store owner now =
             else case rAsyncDue now timers of
               (due, later) ->
                 Right
-                  ( rAsyncSetScope
+                  ( rAsyncSetScopeStrict
                       store
                       owner
                       ( RAsyncScopeState

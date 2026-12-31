@@ -275,6 +275,155 @@ rootCancellation =
       _ -> exitWith 1
     putStrLn "PASS cancelled-root-signals-and-joins-sibling"
 
+-- Force both sides of the snapshot boundary. A specific await preserves
+-- the event for waitNext. The file gate makes the other exit strictly later.
+eventBoundary scope helper work late = do
+  let tag = if late then "/later" else "/early"
+  let gate = work ++ "/open"
+  let arguments = if late then ["hold", work ++ "/ready", gate] else ["exit", "0"]
+  let name = work ++ tag
+  submitted <- P.submit scope (P.command helper arguments (name ++ ".out") (name ++ ".err"))
+  case submitted of
+    Left error -> ioReturn (Left error)
+    Right handle -> do
+      queue <- asyncScopeNew 7 4
+      if late
+        then ioReturn ()
+        else do
+          result <- P.awaitProcess scope handle
+          case result of
+            Right (P.Exited 0 0) -> ioReturn ()
+            _ -> exitWith 1
+      delay <- asyncNextDelay queue
+      asyncScopeClose queue
+      if late then writeFile gate "open" else ioReturn ()
+      event <- P.waitNext scope P.Forever
+      case event of
+        Right (P.ProcessEvent actual (P.Exited 0 0)) ->
+          if ((delay == (0 - 1)) && P.sameHandle handle actual) then ioReturn (Right actual) else exitWith 1
+        _ -> exitWith 1
+
+-- Real handles share slot zero, but their scope and generation differ.
+-- Removing one must reject both a foreign event and a replay.
+identityProbe first second =
+  I.Task
+    ( \context complete -> case context of
+        I.Context (I.Scope _ _ _ _ _ drained _ _) _ _ -> do
+          ticket <- asyncSubscribeCompletion drained (\_ -> ioReturn ())
+          let client = I.Client context ticket complete
+          let entries = [I.Active first client False]
+          case I.takeActive second [] entries of
+            Just _ -> exitWith 1
+            Nothing -> case I.takeActive first [] entries of
+              Nothing -> exitWith 1
+              Just (_, rest) -> case I.takeActive first [] rest of
+                Just _ -> exitWith 1
+                Nothing -> do
+                  asyncCancelSubscription ticket
+                  complete (I.Succeeded (P.Exited 0 0))
+    )
+
+-- A stale handle paired with an empty supervisor or a foreign event
+-- breaks the private stream. Both must fail and retain invalid-handle cleanup.
+brokenStream stale helper work foreignEvent =
+  I.Task
+    ( \context complete -> case context of
+        I.Context scope _ _ -> case scope of
+          I.Scope _ _ _ _ _ drained processes _ -> do
+            ticket <- asyncSubscribeCompletion drained (\_ -> ioReturn ())
+            let client = I.Client context ticket complete
+            let book = I.Book 1 [I.Active stale client False] I.emptyQueue
+            let spec = P.command helper ["exit", "0"] (work ++ "/other.out") (work ++ "/other.err")
+            if foreignEvent then ioBind (P.submit processes spec) (\_ -> ioReturn ()) else ioReturn ()
+            after <- I.events scope book 1 P.Forever
+            case after of
+              I.Book 0 [] (I.Queue 0 Nothing [] []) -> ioReturn ()
+              _ -> exitWith 1
+    )
+
+checkBroken stale helper work foreignEvent = do
+  outcome <- I.run I.defaultOptions (brokenStream stale helper work foreignEvent)
+  case outcome of
+    I.Failed (P.CleanupFailed (P.AsyncError 112 _) (P.AsyncError 4 _)) -> ioReturn ()
+    _ -> exitWith 1
+
+-- The terminal event has already returned its reservation to the ready
+-- queue when stop is published. The callback must see stop and cleanup.
+terminalStop broken calls =
+  I.Task
+    ( \context complete -> case context of
+        I.Context scope _ stop -> case scope of
+          I.Scope _ _ _ _ _ drained _ _ -> do
+            ticket <- asyncSubscribeCompletion drained (\_ -> ioReturn ())
+            if broken then ioBind (asyncCancelSubscription ticket) (\_ -> ioReturn ()) else ioReturn ()
+            let client =
+                  I.Client
+                    context
+                    ticket
+                    ( \value -> do
+                        count <- readIntArray calls 0
+                        writeIntArray calls 0 (count + 1)
+                        complete value
+                    )
+            I.wake scope client Nothing (I.Succeeded (P.Exited 0 55))
+            asyncResolveCompletion stop (I.CancelReason 725 "same turn")
+            ioReturn ()
+    )
+
+-- Occupy all four callback slots, with no extra completion cells. Rejection
+-- must precede submit; even a quick child must leave no output file.
+reservationFull specification =
+  I.Task
+    ( \context complete -> case context of
+        I.Context (I.Scope _ _ _ _ _ drained _ _) _ _ -> do
+          let reserve = asyncSubscribeCompletion drained (\_ -> ioReturn ())
+          a <- reserve
+          b <- reserve
+          c <- reserve
+          d <- reserve
+          I.admitProcess
+            context
+            specification
+            Nothing
+            ( \value -> do
+                I.dropSubscriptions [a, b, c, d]
+                complete value
+            )
+    )
+
+coordinatorChecks = do
+  helper <- getEnv "MLF_ASYNC_FIXTURE"
+  work <- getEnv "MLF_ASYNC_WORK"
+  early <- P.withProcessScope P.defaultOptions (\scope -> eventBoundary scope helper work False)
+  late <- P.withProcessScope P.defaultOptions (\scope -> eventBoundary scope helper work True)
+  case (early, late) of
+    (Right first, Right second) -> do
+      checkBroken first helper work False
+      checkBroken first helper work True
+      exact <- I.run I.defaultOptions (identityProbe first second)
+      case exact of
+        I.Succeeded (P.Exited 0 0) -> ioReturn ()
+        _ -> exitWith 1
+    _ -> exitWith 1
+  let options = I.Options 7 4 1 (P.ScopeOptions 1 0 1)
+  let forbidden = work ++ "/forbidden.out"
+  full <- I.run options (reservationFull (P.command helper ["exit", "0"] forbidden (work ++ "/forbidden.err")))
+  launched <- fileExists forbidden
+  case full of
+    I.Failed (P.AsyncError 104 _) -> if launched then exitWith 1 else ioReturn ()
+    _ -> exitWith 1
+  calls <- newIntArray 1 0
+  race <- I.run options (terminalStop False calls)
+  once <- readIntArray calls 0
+  case race of
+    I.Failed (P.CleanupFailed (P.AsyncError 122 _) (P.AsyncError 55 _)) -> if (once == 1) then ioReturn () else exitWith 1
+    _ -> exitWith 1
+  lost <- I.run options (terminalStop True calls)
+  twice <- readIntArray calls 0
+  case lost of
+    I.Failed (P.AsyncError 106 _) -> if (twice == 2) then ioReturn () else exitWith 1
+    _ -> exitWith 1
+
 cleanupErrors =
   do
     let failed = I.processStopped (I.Failed (P.AsyncError 600 "primary")) (P.Exited 0 5)
@@ -291,6 +440,7 @@ cleanupErrors =
           then ioReturn ()
           else exitWith 1
       _ -> exitWith 1
+    coordinatorChecks
     putStrLn "PASS primary-and-cleanup-errors-retained"
 
 main =

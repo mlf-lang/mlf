@@ -47,11 +47,36 @@ data Scope
       P.ProcessScope
       Limits
 
--- Shared counters: 0 live fibers, 1 admitted processes, 2 pending processes.
--- The cleanup cell is group-local and retains the first cleanup diagnostic.
-data Limits = Limits Int Int Int IntArray (Completion AsyncError) (Maybe Context)
+-- Counts and process ownership are shared by all groups of one run.
+-- IntArray: 0 live fibers, 1 a stop was published since the last sweep.
+-- Cleanup, on the other hand, belongs to the particular group.
+data Limits = Limits Int Int Int IntArray (Completion AsyncError) (Maybe Context) (STArray IOWorld Book)
 
 data Context = Context Scope Int (Completion CancelReason)
+
+-- Only process continuations have a common type. No lookup of fiber values.
+data Client = Client Context AsyncSubscription (Outcome P.ProcessOutcome -> IO ())
+
+data Active = Active P.ProcessHandle Client Bool
+
+data Pending = Pending Client P.ProcessSpec (Maybe Int)
+
+data Book = Book Int [Active] Queue
+
+-- Count, earliest rear deadline, front with per-suffix minima, rear in
+-- reverse order. Even equal deadlines take amortized constant time to pop.
+data Queue = Queue Int (Maybe Int) [(Pending, Maybe Int)] [Pending]
+
+emptyQueue :: Queue
+emptyQueue = Queue 0 Nothing [] []
+
+emptyBook :: Book
+emptyBook = Book 0 [] emptyQueue
+
+signalStop :: forall a. IntArray -> Completion a -> a -> IO ()
+signalStop shared cell value = do
+  accepted <- asyncResolveCompletion cell value
+  if (accepted == 0) then writeIntArray shared 1 1 else unit
 
 defaultOptions :: Options
 defaultOptions = Options 65536 8192 4096 P.defaultOptions
@@ -78,7 +103,7 @@ sameScope (Scope _ first _ _ _ _ _ _) (Scope _ second _ _ _ _ _ _) =
     ioReturn (value == 1)
 
 stopped :: Context -> IO (Maybe (Outcome ()))
-stopped (Context (Scope _ metadata _ failure stoppedScope _ _ (Limits _ _ _ _ _ parent)) _ stoppedFiber) =
+stopped (Context (Scope _ metadata _ failure stoppedScope _ _ (Limits _ _ _ _ _ parent _)) _ stoppedFiber) =
   do
     closed <- readIntArray metadata 2
     if (closed == 1)
@@ -184,7 +209,7 @@ preserveCleanup external original =
     _ -> stopAs external
 
 finish :: forall a. Context -> Completion (Outcome a) -> Outcome a -> IO ()
-finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ _ shared cleanup _)) identity _) cell outcome =
+finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ _ shared cleanup _ _)) identity _) cell outcome =
   do
     accepted <- asyncResolveCompletion cell outcome
     if (accepted == 0)
@@ -202,10 +227,10 @@ finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ 
           then ioBind (asyncResolveCompletion drained ()) (\_ -> unit)
           else unit
         case outcome of
-          Failed error -> ioBind (asyncResolveCompletion failure error) (\_ -> unit)
+          Failed error -> signalStop shared failure error
           Cancelled reason ->
             if (identity == 0)
-              then ioBind (asyncResolveCompletion scopeStop reason) (\_ -> unit)
+              then signalStop shared scopeStop reason
               else unit
           _ -> unit
       else unit
@@ -213,7 +238,7 @@ finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ 
 launch :: forall a. Scope -> Task a -> (Either AsyncError (Fiber a) -> IO ()) -> IO ()
 launch scope task complete =
   case scope of
-    Scope queue metadata _ _ _ _ _ (Limits maximum _ _ shared _ _) ->
+    Scope queue metadata _ _ _ _ _ (Limits maximum _ _ shared _ _ _) ->
       do
         closed <- readIntArray metadata 2
         active <- readIntArray metadata 1
@@ -465,7 +490,8 @@ cancel (Fiber owner _ result stoppedFiber) reason =
                     result
                     (\_ -> complete (Succeeded ()))
                     ( do
-                        asyncResolveCompletion stoppedFiber reason
+                        case scope of
+                          Scope _ _ _ _ _ _ _ (Limits _ _ _ shared _ _ _) -> signalStop shared stoppedFiber reason
                         complete (Succeeded ())
                     )
     )
@@ -475,9 +501,9 @@ cancelScope reason =
   Task
     ( \context complete ->
         case context of
-          Context (Scope _ _ _ _ stoppedScope _ _ _) _ _ ->
+          Context (Scope _ _ _ _ stoppedScope _ _ (Limits _ _ _ shared _ _ _)) _ _ ->
             do
-              asyncResolveCompletion stoppedScope reason
+              signalStop shared stoppedScope reason
               complete (Cancelled reason)
     )
 
@@ -570,41 +596,6 @@ processStopped stoppedOutcome processOutcome =
                 (AsyncError (P.cleanupError processOutcome) "process cleanup failed")
             )
 
-pollProcess :: Context -> P.ProcessHandle -> (Outcome P.ProcessOutcome -> IO ()) -> IO ()
-pollProcess context handle complete =
-  case context of
-    Context (Scope queue _ _ _ _ _ processes _) _ _ ->
-      do
-        stop <- stopped context
-        requested <-
-          case stop of
-            Nothing -> ioReturn (Right ())
-            Just _ -> P.requestCancel processes handle 0
-        case requested of
-          Left error -> failProcess processes handle error complete
-          Right _ ->
-            do
-              result <- P.awaitWithin processes handle (P.ForMilliseconds 0)
-              case result of
-                Right outcome ->
-                  case stop of
-                    Nothing -> complete (Succeeded outcome)
-                    Just external -> complete (processStopped external outcome)
-                Left error ->
-                  if ((P.errorCode error == 8) || (P.errorCode error == 10))
-                    then do
-                      queued <- asyncDelay queue 2 (pollProcess context handle complete)
-                      status <- asyncSubscriptionStatus queued
-                      if (status == 0)
-                        then unit
-                        else
-                          failProcess
-                            processes
-                            handle
-                            (runtimeError status "cannot enqueue process poll")
-                            complete
-                    else failProcess processes handle error complete
-
 clockMilliseconds :: IO (Either AsyncError Int)
 clockMilliseconds =
   do
@@ -615,25 +606,6 @@ clockMilliseconds =
           Left (code, message) -> Left (AsyncError code message)
           _ -> Left (runtimeError 12 "invalid monotonic clock response")
       )
-
-releasePending :: IntArray -> Bool -> IO ()
-releasePending shared waiting =
-  if L.not waiting
-    then unit
-    else do
-      pending <- readIntArray shared 2
-      writeIntArray shared 2 (pending - 1)
-
-finishProcess ::
-  IntArray ->
-  (Outcome P.ProcessOutcome -> IO ()) ->
-  Outcome P.ProcessOutcome ->
-  IO ()
-finishProcess shared complete outcome =
-  do
-    active <- readIntArray shared 1
-    writeIntArray shared 1 (active - 1)
-    complete outcome
 
 remainingSpec :: P.ProcessSpec -> Maybe Int -> Int -> P.ProcessSpec
 remainingSpec specification deadline now =
@@ -653,89 +625,317 @@ remainingSpec specification deadline now =
             Just at -> (at - now)
         )
 
-queueProcess ::
-  Context ->
-  P.ProcessSpec ->
-  Maybe Int ->
-  (Outcome P.ProcessOutcome -> IO ()) ->
-  IO ()
-queueProcess context specification deadline complete =
-  case context of
-    Context (Scope queue _ _ _ _ _ _ (Limits _ _ _ shared _ _)) _ _ ->
-      do
-        reserved <-
-          asyncDelay queue 2 (admitProcess context specification deadline True complete)
-        status <- asyncSubscriptionStatus reserved
-        if (status == 0)
-          then unit
-          else do
-            releasePending shared True
-            complete (Failed (runtimeError status "cannot reserve process admission"))
+sooner :: Maybe Int -> Maybe Int -> Maybe Int
+sooner left right =
+  case left of
+    Nothing -> right
+    Just a -> case right of
+      Nothing -> left
+      Just b -> if (a < b) then left else right
 
--- Keep waiting work in the Task coordinator, never in the native launch queue.
--- A stopped waiter therefore cannot be launched by another fiber's native pump.
--- Shared active/pending counters also apply to every nested task group.
-admitProcess ::
-  Context ->
-  P.ProcessSpec ->
-  Maybe Int ->
-  Bool ->
-  (Outcome P.ProcessOutcome -> IO ()) ->
-  IO ()
-admitProcess context specification deadline waiting complete =
+pushPending :: Queue -> Pending -> Queue
+pushPending (Queue count first front rear) item =
+  case item of
+    Pending _ _ deadline ->
+      let size = count + 1
+          next = sooner first deadline
+       in seq size (seq next (Queue size next front (item : rear)))
+
+frontDeadline :: [(Pending, Maybe Int)] -> Maybe Int
+frontDeadline front =
+  case front of
+    [] -> Nothing
+    (_, first) : _ -> first
+
+prependPending :: [(Pending, Maybe Int)] -> Pending -> [(Pending, Maybe Int)]
+prependPending front item =
+  case item of
+    Pending _ _ deadline ->
+      let first = sooner deadline (frontDeadline front)
+       in seq first ((item, first) : front)
+
+popPending :: Queue -> Maybe (Pending, Queue)
+popPending (Queue count earliestRear front rear) =
+  case front of
+    [] -> case rear of
+      [] -> Nothing
+      _ -> popPending (Queue count Nothing (L.foldlStrict prependPending [] rear) [])
+    (item, _) : rest ->
+      let size = count - 1
+       in seq size (Just (item, Queue size earliestRear rest rear))
+
+-- Read the clock again at actual admission. A total budget includes both
+-- queues; the running budget starts only when the supervisor launches.
+prepareProcess :: Context -> Maybe Int -> IO (Either (Outcome P.ProcessOutcome) Int)
+prepareProcess context deadline = do
+  stop <- stopped context
+  case stop of
+    Just external -> ioReturn (Left (stopAs external))
+    Nothing -> case deadline of
+      Nothing -> ioReturn (Right 0)
+      Just at -> do
+        clock <- clockMilliseconds
+        ioReturn
+          ( case clock of
+              Left error -> Left (Failed error)
+              Right now -> if (now >= at) then Left (Succeeded (P.TimedOut 0)) else Right now
+          )
+
+-- The owning fiber is still live, so its group's drained cell cannot fire.
+-- Reserve one callback before submitting, even when the process exits inline.
+admitProcess :: Context -> P.ProcessSpec -> Maybe Int -> (Outcome P.ProcessOutcome -> IO ()) -> IO ()
+admitProcess context specification deadline complete =
   case context of
-    Context (Scope _ _ _ _ _ _ processes (Limits _ jobs pendingLimit shared _ _)) _ _ ->
-      do
-        stop <- stopped context
-        case stop of
-          Just external ->
-            do
-              releasePending shared waiting
-              complete (stopAs external)
-          Nothing ->
-            do
-              clock <-
-                case deadline of
-                  Nothing -> ioReturn (Right 0)
-                  Just _ -> clockMilliseconds
-              case clock of
-                Left error ->
-                  do
-                    releasePending shared waiting
-                    complete (Failed error)
-                Right now ->
-                  if case deadline of
-                    Nothing -> False
-                    Just at -> (now >= at)
-                    then do
-                      releasePending shared waiting
-                      complete (Succeeded (P.TimedOut 0))
-                    else do
-                      active <- readIntArray shared 1
-                      if (active < jobs)
-                        then do
-                          releasePending shared waiting
-                          writeIntArray shared 1 (active + 1)
-                          submitted <-
-                            P.submit processes (remainingSpec specification deadline now)
-                          case submitted of
-                            Left error -> finishProcess shared complete (Failed error)
-                            Right handle ->
-                              pollProcess context handle (finishProcess shared complete)
-                        else
-                          if waiting
-                            then queueProcess context specification deadline complete
-                            else do
-                              pending <- readIntArray shared 2
-                              if (pending >= pendingLimit)
-                                then
-                                  complete
-                                    ( Failed
-                                        (AsyncError 6 "pending process queue is full")
-                                    )
-                                else do
-                                  writeIntArray shared 2 (pending + 1)
-                                  queueProcess context specification deadline complete
+    Context (Scope _ _ _ _ _ drained processes (Limits _ jobs limit _ _ _ state)) _ _ -> do
+      ready <- prepareProcess context deadline
+      case ready of
+        Left outcome -> complete outcome
+        Right now -> do
+          book <- stToIO (readSTArray state 0)
+          case book of
+            Book count active waiting -> case waiting of
+              Queue pending _ _ _ ->
+                if ((count >= jobs) && (pending >= limit))
+                  then complete (Failed (AsyncError 6 "pending process queue is full"))
+                  else do
+                    reserved <- asyncSubscribeCompletion drained (\_ -> unit)
+                    status <- asyncSubscriptionStatus reserved
+                    if (status /= 0)
+                      then complete (Failed (runtimeError status "cannot reserve process admission"))
+                      else do
+                        let client = Client context reserved complete
+                        if (count >= jobs)
+                          then do
+                            let more = pushPending waiting (Pending client specification deadline)
+                            seq more (stToIO (writeSTArray state 0 (Book count active more)))
+                          else do
+                            submitted <- P.submit processes (remainingSpec specification deadline now)
+                            case submitted of
+                              Left error -> do
+                                asyncCancelSubscription reserved
+                                complete (Failed error)
+                              Right handle -> stToIO (writeSTArray state 0 (addActive book handle client))
+
+addActive :: Book -> P.ProcessHandle -> Client -> Book
+addActive (Book count active waiting) handle client =
+  let size = count + 1
+   in seq size (Book size (Active handle client False : active) waiting)
+
+-- A terminal event can race a stop already in the ready queue. Recheck at
+-- dispatch, including ancestors, and retain any cleanup error from the event.
+deliver :: Client -> Outcome P.ProcessOutcome -> IO ()
+deliver (Client context _ complete) outcome = do
+  stop <- stopped context
+  case stop of
+    Nothing -> complete outcome
+    Just external -> case outcome of
+      Succeeded result -> complete (processStopped external result)
+      Failed error -> complete (preserveCleanup external error)
+      Cancelled _ -> complete (stopAs external)
+
+-- No user code runs between returning the reservation and acquiring the
+-- ready slot. A broken queue is fatal; join the affected child synchronously.
+wake :: Scope -> Client -> Maybe P.ProcessHandle -> Outcome P.ProcessOutcome -> IO ()
+wake (Scope queue _ _ failure _ _ processes (Limits _ _ _ shared _ _ _)) client handle outcome =
+  case client of
+    Client _ reserved complete -> do
+      released <- asyncCancelSubscription reserved
+      status <-
+        if (released == 0)
+          then ioBind (asyncEnqueue queue (deliver client outcome)) asyncSubscriptionStatus
+          else ioReturn released
+      if (status == 0)
+        then unit
+        else do
+          let error = runtimeError status "cannot resume process"
+          signalStop shared failure error
+          case handle of
+            Nothing -> complete (Failed error)
+            Just child -> failProcess processes child error complete
+
+-- Fill the free slot before returning to user code. Stopped, late and
+-- rejected requests never occupy it and cannot block a later FIFO entry.
+fillPermit :: Scope -> Book -> IO Book
+fillPermit scope book =
+  case scope of
+    Scope _ _ _ _ _ _ processes _ -> case book of
+      Book count active waiting -> case popPending waiting of
+        Nothing -> ioReturn book
+        Just (Pending client specification deadline, rest) -> case client of
+          Client context _ _ -> do
+            let next = Book count active rest
+            ready <- prepareProcess context deadline
+            case ready of
+              Left outcome -> do
+                wake scope client Nothing outcome
+                fillPermit scope next
+              Right now -> do
+                result <- P.submit processes (remainingSpec specification deadline now)
+                case result of
+                  Left error -> do
+                    wake scope client Nothing (Failed error)
+                    fillPermit scope next
+                  Right handle -> ioReturn (addActive next handle client)
+
+-- Unlink before returning a permit. Search only live handles, never the
+-- supervisor's retained history. Reversing the prefix is harmless here.
+takeActive :: P.ProcessHandle -> [Active] -> [Active] -> Maybe (Client, [Active])
+takeActive wanted seen active =
+  case active of
+    [] -> Nothing
+    item : rest -> case item of
+      Active handle client _ ->
+        if P.sameHandle wanted handle
+          then
+            let kept = L.foldlStrict (\xs x -> x : xs) rest seen
+             in seq kept (Just (client, kept))
+          else takeActive wanted (item : seen) rest
+
+-- Protocol failure invalidates the event stream. Stop the run, detach all
+-- reservations and join each outstanding handle, retaining cleanup errors.
+abortProcesses :: Scope -> Book -> AsyncError -> IO Book
+abortProcesses scope (Book _ active waiting) error =
+  case scope of
+    Scope _ _ _ failure _ _ processes (Limits _ _ _ shared _ _ _) -> do
+      signalStop shared failure error
+      L.mapM_
+        ( \(Active handle (Client _ reserved complete) _) -> do
+            asyncCancelSubscription reserved
+            failProcess processes handle error complete
+        )
+        active
+      failPending waiting error
+      ioReturn emptyBook
+
+failPending :: Queue -> AsyncError -> IO ()
+failPending waiting error =
+  case popPending waiting of
+    Nothing -> unit
+    Just (Pending (Client _ reserved complete) _ _, rest) -> do
+      asyncCancelSubscription reserved
+      complete (Failed error)
+      failPending rest error
+
+-- requestCancel does not return a permit. Leave the entry in place until
+-- its unique terminal event, even when another stop arrives in the meantime.
+cancelActive :: P.ProcessScope -> [Active] -> [Active] -> IO (Either AsyncError [Active])
+cancelActive processes seen active =
+  case active of
+    [] -> ioReturn (Right seen)
+    item : rest -> case item of
+      Active handle client requested -> case client of
+        Client context _ _ -> do
+          stop <- if requested then ioReturn Nothing else stopped context
+          case stop of
+            Nothing -> cancelActive processes (item : seen) rest
+            Just _ -> do
+              result <- P.requestCancel processes handle 0
+              case result of
+                Left error -> ioReturn (Left error)
+                Right _ -> cancelActive processes (Active handle client True : seen) rest
+
+-- Scan the FIFO only on stop or expiry, not on every callback. In particular
+-- a short deadline at the tail must wake even if the head has no deadline.
+sweepPending :: Scope -> Queue -> Queue -> IO Queue
+sweepPending scope kept waiting =
+  case popPending waiting of
+    Nothing -> ioReturn kept
+    Just (item, rest) -> case item of
+      Pending client _ deadline -> case client of
+        Client context _ _ -> do
+          ready <- prepareProcess context deadline
+          case ready of
+            Left outcome -> do
+              wake scope client Nothing outcome
+              sweepPending scope kept rest
+            Right _ ->
+              let next = pushPending kept item
+               in seq next (sweepPending scope next rest)
+
+expired :: Maybe Int -> Bool
+expired delay = case delay of
+  Just 0 -> True
+  _ -> False
+
+timeLeft :: Maybe Int -> IO (Either AsyncError (Maybe Int))
+timeLeft deadline =
+  case deadline of
+    Nothing -> ioReturn (Right Nothing)
+    Just at -> do
+      clock <- clockMilliseconds
+      ioReturn
+        ( case clock of
+            Left error -> Left error
+            Right now -> Right (Just (L.max 0 (at - now)))
+        )
+
+waitBudget :: Bool -> AsyncScope -> Maybe Int -> IO (Either AsyncError P.Wait)
+waitBudget block queue pending =
+  if L.not block
+    then ioReturn (Right (P.ForMilliseconds 0))
+    else do
+      delay <- asyncNextDelay queue
+      ioReturn
+        ( if (delay < (0 - 1))
+            then Left (runtimeError (0 - delay) "cannot inspect task deadlines")
+            else
+              Right
+                ( case sooner pending (if (delay < 0) then Nothing else Just delay) of
+                    Nothing -> P.Forever
+                    Just ms -> P.ForMilliseconds ms
+                )
+        )
+
+-- Only drain consumes this private scope's events. At most the first wait
+-- may block; every following probe in the bounded batch has a zero budget.
+events :: Scope -> Book -> Int -> P.Wait -> IO Book
+events scope book left wait =
+  case scope of
+    Scope _ _ _ _ _ _ processes _ -> case book of
+      Book count active waiting ->
+        if ((left == 0) || (count == 0))
+          then ioReturn book
+          else do
+            result <- P.waitNext processes wait
+            case result of
+              Left error -> case P.errorCode error of
+                8 -> ioReturn book
+                10 -> ioReturn book
+                9 -> abortProcesses scope book (runtimeError 12 "empty process scope with active handles")
+                _ -> abortProcesses scope book error
+              Right (P.ProcessEvent handle outcome) ->
+                case takeActive handle [] active of
+                  Nothing -> abortProcesses scope book (runtimeError 12 "unknown or duplicate process event")
+                  Just (client, rest) -> do
+                    wake scope client (Just handle) (Succeeded outcome)
+                    next <- fillPermit scope (Book (count - 1) rest waiting)
+                    events scope next (left - 1) (P.ForMilliseconds 0)
+
+service :: Scope -> Book -> Bool -> IO Book
+service scope book block =
+  case scope of
+    Scope queue _ _ _ _ _ processes (Limits _ _ _ shared _ _ _) -> case book of
+      Book count active waiting -> case waiting of
+        Queue _ earliestRear front _ -> do
+          dirty <- readIntArray shared 1
+          remaining <- timeLeft (sooner earliestRear (frontDeadline front))
+          case remaining of
+            Left error -> abortProcesses scope book error
+            Right pending ->
+              if ((dirty == 1) || expired pending)
+                then do
+                  writeIntArray shared 1 0
+                  stoppedActive <- if (dirty == 1) then cancelActive processes [] active else ioReturn (Right active)
+                  case stoppedActive of
+                    Left error -> abortProcesses scope book error
+                    Right running -> do
+                      kept <- sweepPending scope emptyQueue waiting
+                      service scope (Book count running kept) block
+                else do
+                  budget <- waitBudget block queue pending
+                  case budget of
+                    Left error -> abortProcesses scope book error
+                    Right wait -> events scope book 32 wait
 
 runProcess :: P.ProcessSpec -> Task P.ProcessOutcome
 -- Reserve before admission, and account ready-queue time in total.
@@ -760,7 +960,7 @@ runProcess specification =
                           reserved <-
                             asyncEnqueue
                               queue
-                              (admitProcess context specification deadline False complete)
+                              (admitProcess context specification deadline complete)
                           status <- asyncSubscriptionStatus reserved
                           if (status == 0)
                             then unit
@@ -810,37 +1010,47 @@ checkedProcess specification =
 -- cancellation wake suspended waits through reserved callbacks. The process
 -- scope then joins or cancels-and-joins before the result leaves this function.
 drain :: Scope -> IO ()
-drain scope =
+drain scope = dispatch scope 32
+
+-- Bound the run of ordinary callbacks even if a fiber yields forever.
+-- With no processes, only the original completion wait knows about timers.
+dispatch :: Scope -> Int -> IO ()
+dispatch scope left =
   case scope of
-    Scope queue metadata _ failure _ _ _ _ ->
-      do
-        active <- readIntArray metadata 1
-        if (active == 0)
-          then unit
-          else do
-            status <- asyncStep queue
-            if (status == 0)
-              then drain scope
-              else
-                if (status == 1)
-                  then do
-                    waited <- asyncWait queue (0 - 1)
-                    if (waited == 0)
-                      then drain scope
-                      else do
-                        asyncResolveCompletion
-                          failure
-                          ( runtimeError
-                              9
-                              "scope has unfinished fibers but no runnable work"
-                          )
-                        afterFailure <- asyncStep queue
-                        if (afterFailure == 0) then drain scope else unit
-                  else do
-                    asyncResolveCompletion
-                      failure
-                      (runtimeError status "scheduler step failed")
-                    unit
+    Scope queue metadata _ failure _ _ _ (Limits _ _ _ shared _ _ _) -> do
+      live <- readIntArray metadata 1
+      if (live == 0)
+        then unit
+        else do
+          status <- asyncStep queue
+          case status of
+            0 -> if (left > 1) then dispatch scope (left - 1) else serviceTurn scope False
+            1 -> serviceTurn scope True
+            _ -> signalStop shared failure (runtimeError status "scheduler step failed")
+
+serviceTurn :: Scope -> Bool -> IO ()
+serviceTurn scope idle =
+  case scope of
+    Scope queue _ _ failure _ _ _ (Limits _ _ _ shared _ _ state) -> do
+      book <- stToIO (readSTArray state 0)
+      case book of
+        Book count _ _ ->
+          if (count > 0)
+            then do
+              next <- service scope book idle
+              stToIO (writeSTArray state 0 next)
+              drain scope
+            else
+              if idle
+                then do
+                  waited <- asyncWait queue (0 - 1)
+                  if (waited == 0)
+                    then drain scope
+                    else do
+                      signalStop shared failure (runtimeError 9 "scope has unfinished fibers but no runnable work")
+                      afterFailure <- asyncStep queue
+                      if (afterFailure == 0) then drain scope else unit
+                else drain scope
 
 hasCleanup :: AsyncError -> AsyncError -> Bool
 hasCleanup error wanted =
@@ -883,7 +1093,7 @@ closeNested ::
   IO ()
 closeNested parent scope rootFiber subscriptions callback =
   case scope of
-    Scope _ metadata _ failure scopeStop _ _ (Limits _ _ _ _ cleanup _) ->
+    Scope _ metadata _ failure scopeStop _ _ (Limits _ _ _ _ cleanup _ _) ->
       do
         let complete = \outcome -> withCleanup cleanup outcome callback
         asyncReadCompletion subscriptions dropSubscriptions unit
@@ -932,7 +1142,7 @@ scoped timeout task =
   Task
     ( \parent complete ->
         case parent of
-          Context (Scope queue _ _ outerFailure outerStop _ processes (Limits maximum jobs pending shared _ _)) _ parentStop ->
+          Context (Scope queue _ _ outerFailure outerStop _ processes (Limits maximum jobs pending shared _ _ state)) _ parentStop ->
             asyncNewCompletion
               queue
               ( \cleanup ->
@@ -970,6 +1180,7 @@ scoped timeout task =
                                                               shared
                                                               cleanup
                                                               (Just parent)
+                                                              state
                                                           )
                                                   failed <-
                                                     asyncSubscribeCompletion
@@ -1015,16 +1226,7 @@ scoped timeout task =
                                                             asyncDelay
                                                               queue
                                                               milliseconds
-                                                              ( ioBind
-                                                                  ( asyncResolveCompletion
-                                                                      failure
-                                                                      ( AsyncError
-                                                                          124
-                                                                          "task deadline expired"
-                                                                      )
-                                                                  )
-                                                                  (\_ -> unit)
-                                                              )
+                                                              (signalStop shared failure (AsyncError 124 "task deadline expired"))
                                                           ioReturn [timer]
                                                   let registered =
                                                         failed : stoppedScope : stoppedParent : finished : timers
@@ -1078,7 +1280,8 @@ runScope :: forall a. Options -> P.ProcessScope -> Task a -> IO (Outcome a)
 runScope (Options cells callbacks maximum (P.ScopeOptions jobs pending _)) processes task =
   do
     queue <- asyncScopeNew cells callbacks
-    shared <- newIntArray 3 0
+    shared <- newIntArray 2 0
+    state <- stToIO (newSTArray 1 emptyBook)
     result <-
       asyncNewCompletion
         queue
@@ -1104,7 +1307,7 @@ runScope (Options cells callbacks maximum (P.ScopeOptions jobs pending _)) proce
                                         scopeStop
                                         drained
                                         processes
-                                        (Limits maximum jobs pending shared cleanup Nothing)
+                                        (Limits maximum jobs pending shared cleanup Nothing state)
                                 asyncNewCompletion
                                   queue
                                   ( \rootResult ->

@@ -20,6 +20,105 @@ exited code outcome = case outcome of { P.Exited actual cleanup -> actual == cod
 assertFile path wanted = do { value <- readFile path; assert (eqString value wanted) ("artifact differs: " ++ path) }
 absent path = do { found <- fileExists path; assert (L.not found) ("unexpected execution: " ++ path) }
 
+-- Seven retained cells suffice for the root, even after a rejected submit.
+-- The second valid submission reaches the supervisor's own retention bound.
+minimal helper work = do
+  let options = T.Options 7 4 1 (P.ScopeOptions 1 0 1)
+  let invalid = P.command helper [] "" ""
+  let valid = spec helper work "minimal" (args2 "exit" "0")
+  result <- T.run options
+    (T.bind (T.capture (T.runProcess invalid)) (\badSpec ->
+     T.bind (T.checkedProcess valid) (\_ ->
+     T.map (\full -> (badSpec, full)) (T.capture (T.runProcess valid)))))
+  pair <- success result
+  case pair of
+    (T.Failed first, T.Failed second) -> assert ((P.errorCode first == 1) && (P.errorCode second == 7)) "submission or retention status"
+    _ -> bad "minimum callback/cell budget"
+
+-- The same nested scope stays open throughout. A single live waiter must
+-- survive the cancellation of every subsequent reservation on its cell.
+rejectMany :: Int -> P.ProcessSpec -> T.Task ()
+rejectMany n invalid =
+  if n == 0
+    then T.pure ()
+    else
+      T.bind
+        (T.capture (T.runProcess invalid))
+        ( \outcome -> case outcome of
+            T.Failed (P.AsyncError 1 _) -> rejectMany (n - 1) invalid
+            _ -> T.fail (P.AsyncError 992 "expected invalid process submission")
+        )
+
+nestedAdmissions helper work = do
+  let options = T.Options 15 5 2 (P.ScopeOptions 1 0 1)
+  let invalid = P.command helper [] "" ""
+  let valid = spec helper work "after-rejections" (args2 "exit" "0")
+  let task = T.bind (rejectMany 50000 invalid) (\_ -> T.checkedProcess valid)
+  result <- T.run options (T.withScope task)
+  outcome <- success result
+  assert (exited 0 outcome) "nested scope did not join after rejected submissions"
+
+-- The spinner has no timer and never voluntarily stops. Its sibling can
+-- complete only if the dispatcher probes the supervisor despite a ready queue.
+spin :: Int -> T.Task ()
+spin n = T.bind T.yield (\_ -> spin n)
+
+fair helper work = do
+  let options = T.Options 256 32 8 (P.ScopeOptions 1 2 8)
+  let first = T.checkedProcess (spec helper work "permit-first" (args2 "once" (work ++ "/permit.marker")))
+  let next = T.runProcess (spec helper work "permit-next" (args2 "after-start" (work ++ "/permit.marker")))
+  result <- T.run options
+    (T.bind (T.spawn (spin 0)) (\busy ->
+     T.bind (T.spawn first) (\_ ->
+     T.bind (T.bind yieldTwice (\_ -> next)) (\second ->
+     T.bind (T.sleep 0) (\_ ->
+     T.bind (T.cancel busy (T.CancelReason 720 "finished")) (\_ ->
+     T.map (\stopped -> (second, stopped)) (T.awaitOutcome busy)))))))
+  pair <- success result
+  case pair of
+    (second, T.Cancelled (T.CancelReason code _)) -> assert ((exited 23 second) && (code == 720)) "ready stream starved process or timer"
+    _ -> bad "failed to stop the yielding sibling"
+
+-- No permit can become available until the tail expires and the parent
+-- explicitly cancels both the older nested waiter and the active child.
+tailExpiry helper work = do
+  let options = T.Options 512 64 8 (P.ScopeOptions 1 2 8)
+  let held = T.runProcess (spec helper work "tail-held" (args3 "hold" (work ++ "/tail.ready") (work ++ "/tail.never")))
+  let headTask = T.withScope (T.runProcess (spec helper work "head" (args2 "mark" (work ++ "/head.forbidden"))))
+  let tailSpec = P.ProcessSpec helper (args2 "mark" (work ++ "/tail.forbidden")) "" "" (work ++ "/tail.out") (work ++ "/tail.err") P.InheritEnvironment 0 25
+  result <- T.run options
+    (T.bind (T.spawn held) (\a ->
+     T.bind yieldTwice (\_ ->
+     T.bind (T.spawn headTask) (\b ->
+     T.bind yieldTwice (\_ ->
+     T.bind yieldTwice (\_ ->
+     T.bind (T.runProcess tailSpec) (\expired ->
+     T.bind (T.cancel b (T.CancelReason 721 "cancel nested")) (\_ ->
+     T.bind (T.cancel b (T.CancelReason 722 "late")) (\_ ->
+     T.bind (T.awaitOutcome b) (\stopped ->
+     T.map (\_ -> (expired, stopped)) (T.cancel a (T.CancelReason 723 "release"))))))))))))
+  pair <- success result
+  case pair of
+    (P.TimedOut 0, T.Cancelled (T.CancelReason 721 _)) -> ioReturn ()
+    _ -> bad "lost deadline or repeated nested cancellation"
+  absent (work ++ "/head.forbidden")
+  absent (work ++ "/tail.forbidden")
+
+noPending helper work = do
+  let options = T.Options 128 32 4 (P.ScopeOptions 1 0 4)
+  let held = T.runProcess (spec helper work "zero-held" (args3 "hold" (work ++ "/zero.ready") (work ++ "/zero.never")))
+  let next = T.runProcess (spec helper work "zero-other" (args2 "mark" (work ++ "/zero.forbidden")))
+  result <- T.run options
+    (T.bind (T.spawn held) (\child ->
+     T.bind yieldTwice (\_ ->
+     T.bind (T.capture next) (\value ->
+     T.map (\_ -> value) (T.cancel child (T.CancelReason 724 "done"))))))
+  value <- success result
+  case value of
+    T.Failed error -> assert (P.errorCode error == 6) "pending=0 status"
+    _ -> bad "pending=0 admitted a second process"
+  absent (work ++ "/zero.forbidden")
+
 cold helper work = do
  let task = T.checkedProcess (spec helper work "once" (args2 "once" (work ++ "/once.marker")))
  absent (work ++ "/once.marker")
@@ -46,6 +145,7 @@ dynamic helper work = do
      _ -> T.fail (P.AsyncError 990 "dynamic A did not exit")))))
  case pair of (b, c) -> assert (exited 0 b && exited 0 c) "dynamic child result"
  assertFile (work ++ "/dynamic-b.out") "B saw A=23 while C was waiting\n"
+ fair helper work
  putStrLn "PASS dynamic-submission-while-independent-process-runs"
 
 cancelRunning helper work = do
@@ -76,6 +176,8 @@ processOutcomes helper work = do
   let timed = P.ProcessSpec helper (args3 "hold" (work ++ "/running-timeout.ready") (work ++ "/running-timeout.never")) "" "" (work ++ "/running-timeout.out") (work ++ "/running-timeout.err") P.InheritEnvironment 1 0
   timeout <- run (T.runProcess timed)
   assert (case timeout of { P.TimedOut cleanup -> cleanup == 0; _ -> False }) "running timeout was not outcome data"
+  minimal helper work
+  nestedAdmissions helper work
   putStrLn "PASS process-outcomes-and-checked-failure"
 
 yieldTwice = T.bind T.yield (\_ -> T.yield)
@@ -113,6 +215,7 @@ queuedDeadline helper work = do
  expired <- success outcome
  assert (case expired of { P.TimedOut cleanup -> cleanup == 0; _ -> False }) "Task queue time reset process total deadline"
  absent (work ++ "/timeout.forbidden")
+ tailExpiry helper work
  putStrLn "PASS pending-process-total-deadline-includes-task-queue"
 
 pendingBound helper work = do
@@ -127,6 +230,7 @@ pendingBound helper work = do
  assert (case overflow of { T.Failed error -> P.errorCode error == 6; _ -> False }) "pending queue bound was bypassed"
  absent (work ++ "/bound.forbidden")
  absent (work ++ "/bound.overflow")
+ noPending helper work
  putStrLn "PASS task-owned-process-pending-limit"
 
 valueTask helper work name value = T.map (\_ -> value) (T.checkedProcess (spec helper work name (args3 "value" (showInt value) (work ++ "/" ++ name ++ ".artifact"))))

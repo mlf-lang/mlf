@@ -103,7 +103,7 @@ Self-await and dynamic wait cycles are checked before a wait edge is installed.
 They report `AsyncError 109`. Invalid parameters use 101, a closed scope 103,
 admission limits 104, and a wrong-scope fiber 105. Underlying process errors
 retain the `Async.Process` codes. A scope with unfinished fibers and neither
-runnable work nor live timers also fails explicitly rather than hanging.
+runnable work, live timers nor active processes also fails with 109.
 
 ## Limits and combinators
 
@@ -142,20 +142,33 @@ cancellation, timeout or cleanup outcomes into task failures. See
 [`async-process.md`](async-process.md) for argument transport, file logs,
 platform containment, deadlines and cleanup limitations.
 
-A process task reserves its continuation before admitting a child. Shared
-Task-side active/pending counters keep waiting processes in cancellable Task
-resumptions, never in the native launch queue. Thus another supervisor pump
-cannot launch a process after its Task cancellation has been accepted. Pending
-processes count against the configured pending limit; an already active process
-retains its permit until terminal reaping. A process total deadline starts when
-its Task operation begins, includes ready/pending queue time, and passes only
-the remaining duration to native submission. Running timeouts still begin at
-launch. Each poll reuses its reservation and registers a two-millisecond timer
-instead of busy spinning. Polls themselves use nonblocking supervisor calls.
-Timer servicing and process cancellation are cooperative. An exceptional allocation/protocol
-failure while a process already exists uses a synchronous cancel-and-join
-fallback for that child rather than abandon its cleanup obligation; normal
-quota rejection occurs before admission.
+Each run owns one private process scope. Nested groups share its active
+handles and pending FIFO. The initial ready callback checks cancellation,
+queue space and the total deadline. Before submission or queuing, it reserves
+one callback against its own group's existing drain notification. The fiber
+keeps the group live until that reservation has been exchanged for its ready
+continuation. This costs no extra completion cell. A full pending queue
+reports 6, exhausted supervisor retention reports 7 and exhausted callback
+capacity reports 104.
+
+Only the dispatcher consumes process events. It checks the full handle,
+removes the entry once and fills the released permit from the FIFO before
+running user code. A stopped waiter cannot launch. A running child keeps its
+permit until reaped, including after a cancellation request. Dispatch checks
+for a stop again before delivering the result and retains cleanup diagnostics.
+An empty stream with outstanding handles, a foreign event or a duplicate
+event fails the run with 112 and synchronously cancels and joins outstanding
+children.
+
+After at most 32 ready callbacks, the dispatcher probes for process events.
+A batch consumes at most 32 events. When idle with active children, it waits
+once on the supervisor until the earlier of the next completion timer and
+the earliest pending total deadline, or indefinitely if neither exists.
+A deadline at the back can expire first. Total time includes both queues,
+and only the remainder goes to the supervisor. Running time starts at launch.
+An idle dispatcher with no processes uses the ordinary completion wait.
+Process tasks install no periodic timers. Timer servicing and cancellation
+remain cooperative.
 
 `tests/async-task/Processes.emlf` is also the executable synthetic integration
 proof. One scenario discovers B from A's exit while an independent C remains
@@ -211,7 +224,12 @@ dependencies, escaped/wrong-scope rejection, cold construction, scope process
 join, dynamic submission, process outcome distinctions, checked failures,
 process cancellation/failure cleanup, queued cancellation, ancestor cancellation,
 process queue limits, total deadlines including Task queue time and the dynamic
-diamond. The added `Guards.emlf` contract checks ordered function and expression
+diamond. The process cases also exercise a continuously yielding sibling,
+seven cells and four callbacks, zero pending capacity, retention exhaustion,
+a shorter deadline behind an older waiter and repeated ancestor cancellation.
+The cleanup case checks both sides of a deadline snapshot, stop after event
+delivery, exhausted or retired reservations, and stale or replayed handles.
+The added `Guards.emlf` contract checks ordered function and expression
 guards around a spawned, sleeping task and its awaited result, including
 unselected failing tasks and predicate panics. Its fixed expected output is
 `PASS guards-task-selection`; it is additional coverage beyond the 30-contract

@@ -92,6 +92,16 @@ v_asyncReadCompletion cell success pending = do
 
 same :: Resume -> Resume -> Bool
 same (Resume _ a _ _) (Resume _ b _ _) = a==b
+
+-- A surviving head can hide an unbounded chain of appends and filters.
+-- Force the spine before publishing it, leaving actions and payloads lazy.
+strictSpine :: [a] -> [a]
+strictSpine xs = P.length xs `seq` xs
+
+removeResume :: Resume -> [Resume] -> [Resume]
+removeResume r (x : xs) | same r x = xs
+removeResume r xs = strictSpine (filter (not . same r) xs)
+
 reserve :: AsyncScope -> IO () -> (Resume -> IO ()) -> (Resume -> IO ()) -> IO AsyncSubscription
 reserve scope action remove register = do
   isClosed <- readIORef (closed scope)
@@ -110,10 +120,10 @@ v_asyncSubscribeCompletion cell callback = do
   case forced of
     Completion scope value waiting -> do
       current <- readIORef value
-      reserve scope (v_asyncReadCompletion cell callback (pure ())) (\r -> modifyIORef' waiting (filter (not . same r))) $ \resume ->
+      reserve scope (v_asyncReadCompletion cell callback (pure ())) (\r -> modifyIORef' waiting (removeResume r)) $ \resume ->
         case current of
           Just _ -> modifyIORef' (ready scope) (Q.|> resume)
-          Nothing -> modifyIORef' waiting (++[resume])
+          Nothing -> modifyIORef' waiting (strictSpine . (++ [resume]))
 
 v_asyncSubscriptionStatus :: AsyncSubscription -> IO Int
 v_asyncSubscriptionStatus subscription = do
@@ -129,7 +139,7 @@ retire resume@(Resume scope active action unlink) = do
   writeIORef active False
   writeIORef action Nothing
   modifyIORef' (callbackCount scope) (subtract 1)
-  modifyIORef' (callbacks scope) (filter (not . same resume))
+  modifyIORef' (callbacks scope) (removeResume resume)
   unlink
 v_asyncCancelSubscription :: AsyncSubscription -> IO Int
 v_asyncCancelSubscription subscription = do
@@ -138,7 +148,7 @@ v_asyncCancelSubscription subscription = do
     Accepted resume@(Resume scope _ _ _) | status==0 -> do
       retire resume
       modifyIORef' (ready scope) (Q.filter (not . same resume))
-      modifyIORef' (timers scope) (filter (not . same resume . snd))
+      modifyIORef' (timers scope) (strictSpine . filter (not . same resume . snd))
       pure 0
     _ -> pure status
 v_asyncEnqueue :: AsyncScope -> IO () -> IO AsyncSubscription
@@ -148,14 +158,14 @@ v_asyncDelay scope milliseconds action = do
   _ <- readIORef (closed scope) -- Force the scope before the delay operand.
   _ <- evaluate (bounded "invalid async delay" 4294967295 milliseconds)
   now <- clock
-  reserve scope action (\_ -> pure ()) $ \r -> modifyIORef' (timers scope) (insertTimer (now+milliseconds,r))
+  reserve scope action (\_ -> pure ()) $ \r -> modifyIORef' (timers scope) (strictSpine . insertTimer (now + milliseconds, r))
   where insertTimer x [] = [x]
         insertTimer x (y:ys) = if fst x<fst y then x:y:ys else y:insertTimer x ys
 mature :: AsyncScope -> Int -> IO ()
 mature scope now = do
   queue <- readIORef (timers scope)
   let (due,rest)=span ((<=now).fst) queue
-  writeIORef (timers scope) rest
+  writeIORef (timers scope) $! rest
   modifyIORef' (ready scope) (Q.>< Q.fromList (map snd due))
 v_asyncStep :: AsyncScope -> IO Int
 v_asyncStep scope = do
