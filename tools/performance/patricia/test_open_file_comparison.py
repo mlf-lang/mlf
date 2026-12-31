@@ -616,7 +616,7 @@ class FrozenSessionControls(unittest.TestCase):
             return C.current_reference_interface(json.loads(json.dumps(N(242, *fs))))
         key = S('mlf:builtin-shared-haskell-v1:16')
         old = N(3, key, S(''), S('2068103862-2055615327'))
-        new = N(3, key, S(''), S('1641408591-261252981'))
+        new = N(3, key, S(''), S('798354941-1066733449'))
         self.assertEqual(C.fields(project([old]))[1], L([new]))
         for deps in ([old, old], [N(3, key, S(''), S('561929200-1275822825'))],
                      [N(3, S('other'), S(''), C.fields(old)[2])]):
@@ -628,7 +628,7 @@ class FrozenSessionControls(unittest.TestCase):
         key = S('mlf:builtin-shared-haskell-v1:16')
         frozen = L([N(3, key, S(''), S('2068103862-2055615327'))])
         self.reference['interface'][2][1] = json.loads(json.dumps(frozen))
-        for stamp in ['2068103862-2055615327', '1865185170-1779423665', '1641408591-261252982']:
+        for stamp in ['2068103862-2055615327', '1865185170-1779423665', '1641408591-261252981', '798354941-1066733450']:
             fs[1] = L([N(3, key, S('path'), S(stamp))])
             with self.assertRaisesRegex(C.ComparisonError, 'complete interface content changed'):
                 self.compare({**self.opened, '.mlfci': C.tree_document([N(242, *fs)], 3)})
@@ -720,6 +720,7 @@ class CurrentDependencyV14Controls(unittest.TestCase):
                 155: ('Prelude', 'byteBufAbort'),
                 156: ('Prelude', 'writeByteBufOrError'),
                 157: ('Prelude', 'copyByteArraySliceOrError'),
+                158: ('Prelude', 'asyncNextDelay'),
                 }
 
     def entity(self, code, owner=None, spelling=None, role=None):
@@ -765,12 +766,12 @@ class CurrentDependencyV14Controls(unittest.TestCase):
                 C.decoded(term, 6, 'XTerm')
 
     def test_negative_unknown_and_huge_codes_remain_closed(self):
-        for code in (-1, 158, 2147483647):
+        for code in (-1, 159, 2147483647):
             with self.subTest(code=code), self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
                 C.current_dependency_decoded(self.dependency([('MLF.Primitive', [self.entity(code)])]))
 
-    def test_158_is_rejected_by_every_layer(self):
-        raw = self.dependency([('MLF.Primitive', [self.entity(158)])])
+    def test_159_is_rejected_by_every_layer(self):
+        raw = self.dependency([('MLF.Primitive', [self.entity(159)])])
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
             C.current_dependency_decoded(raw)
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
@@ -779,7 +780,7 @@ class CurrentDependencyV14Controls(unittest.TestCase):
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
             C.decoded(C.tree_document([N(243, N(6), root, L([]))], 4), 4, 'CrateObjectFields')
         with self.assertRaisesRegex(C.Invalid, 'closed primitive ABI'):
-            C.decoded(C.tree_document([N(81, N(32, I(158)), L([]))], 6), 6, 'XTerm')
+            C.decoded(C.tree_document([N(81, N(32, I(159)), L([]))], 6), 6, 'XTerm')
 
     def test_every_forward_identity_owner_name_and_code_swap(self):
         for code in self.expected:
@@ -814,7 +815,7 @@ class CurrentDependencyV14Controls(unittest.TestCase):
     def test_unreviewed_primitive_domain_rejected(self):
         raw = self.dependency([('MLF.Primitive', [self.entity(136)])])
         document = C.read_document(raw, 3)
-        for maximum in (133, 138, 158, -1, 2147483647):
+        for maximum in (133, 138, 159, -1, 2147483647):
             with self.subTest(maximum=maximum), self.assertRaisesRegex(C.Invalid, 'supported primitive declaration domain'):
                 C._typed.validate_type(document, document.roots[0], 'CrateInterfaceFields', primitive_max=maximum)
 

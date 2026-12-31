@@ -152,7 +152,7 @@ try:
         run('ghc-version',[a.ghc,'--version'],setup=True)
     for opt in MODES:
         b=build('contracts','ContractProbe.hs',opt)
-        run('contracts-'+opt,[b],text='TOTAL 89 FAILED 0')
+        run('contracts-'+opt,[b],text='TOTAL 91 FAILED 0')
         if 'byte-array-storage-' + opt in selected:
             probe = build('byte-array-storage', root/'tools/shared/fixtures/HostByteArray.hs', opt)
             sizes = (0, 1, 7, 4095, 4096, 4097, 65537)

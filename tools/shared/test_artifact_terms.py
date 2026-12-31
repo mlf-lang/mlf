@@ -85,7 +85,7 @@ def bad_programs():
     yield HEADER + bytes([80, 1, 0, 0]), 'type symbol bytes'
     yield HEADER + bytes([80, 1, 0, 1, 97, 80, 1, 1, 1, 97]), 'duplicate type symbol'
     yield HEADER + bytes([79, 2]), 'term flag'
-    yield HEADER + bytes([81, 0, 158, 1]), 'term primitive'
+    yield HEADER + bytes([81, 0, 159, 1]), 'term primitive'
     yield HEADER + bytes([82, 255, 255, 255, 7]), 'term arity'
     yield HEADER + false + bytes([82, 1]), 'term type'
     yield HEADER + false + bytes([83, 1]), 'term alternative'

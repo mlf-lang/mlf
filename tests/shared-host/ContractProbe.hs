@@ -87,6 +87,7 @@ main = do
     , cold "asyncEnqueue" (F.asyncEnqueue poison poison)
     , cold "asyncDelay" (F.asyncDelay poison poison poison)
     , cold "asyncWait" (F.asyncWait poison poison)
+    , cold "asyncNextDelay" (F.asyncNextDelay poison)
     ]
   rs <- sequence
     [ check "Int64 addition wraps" (expect minBound (F.addInt maxBound 1))
@@ -186,6 +187,26 @@ main = do
         r <- try (F.asyncWait scope 9223372036854775807)
         F.asyncScopeClose scope
         case r of { Left (B.HostError s) -> expect "invalid async wait" s; Right _ -> error "huge wait truncated" }
+    , check "read-only async deadline and wait validation" $ do
+        scope <- F.asyncScopeNew 0 3
+        F.asyncNextDelay scope >>= expect (-1)
+        far <- F.asyncDelay scope 4294967295 poison
+        near <- F.asyncDelay scope 0 poison
+        F.asyncNextDelay scope >>= expect 0
+        F.asyncNextDelay scope >>= expect 0
+        F.asyncCancelSubscription near >>= expect 0
+        remaining <- F.asyncNextDelay scope
+        unless (remaining > 0 && remaining <= 4294967295) (error "wrong timer head")
+        F.asyncCancelSubscription far >>= expect 0
+        F.asyncWait scope (-1) >>= expect 1
+        _ <- F.asyncEnqueue scope $ do
+          F.asyncNextDelay scope >>= expect (-8)
+          F.asyncScopeClose scope
+          F.asyncNextDelay scope >>= expect (-3)
+        F.asyncStep scope >>= expect 0
+        forM_ [-2,4294967296] $ \limit -> do
+          r <- try (F.asyncWait scope limit)
+          case r of { Left (B.HostError s) -> expect "invalid async wait" s; Right _ -> error "bad wait accepted" }
     , check "Double bit input wraps as Int64" (expect 0 (F.doubleToBits (F.doubleFromBits (2^64))))
     , check "Double negative zero bits" (expect (2^63) (F.doubleToBits (F.doubleFromBits (2^63))))
     , check "String scalar maximum" (expect 0x10ffff (F.stringCodeAt (F.stringFromCode 0x10ffff) 0))

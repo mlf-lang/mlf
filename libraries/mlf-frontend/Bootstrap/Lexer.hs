@@ -2014,7 +2014,7 @@ frontendSemanticVersion :: String
 frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/22"
 
 builtinInterfaceVersion :: String
-builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/21"
+builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/22"
 
 primitiveAbi :: String
-primitiveAbi = "mlf-primitive-158-v14"
+primitiveAbi = "mlf-primitive-159-v15"

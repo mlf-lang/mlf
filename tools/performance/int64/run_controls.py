@@ -112,7 +112,7 @@ def main():
                     if name in enabled:
                         execute(name, build_haskell(name, HERE/'HostControls.hs', opt), 'PASS')
                     for short,source,count,extras in [
-                        ('contracts','ContractProbe.hs',89,[]),
+                        ('contracts','ContractProbe.hs',91,[]),
                         ('conversion','NumericProbe.hs',722,[ROOT/'tests/shared-host/NumericOracle.c'])]:
                         name=short+'-'+opt
                         if name not in enabled:

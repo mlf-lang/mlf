@@ -60,7 +60,7 @@ class Payload(Reader):
         if role in (183, 184, 191):
             extra = self.symbol()
         elif role == 186:
-            code = extra = self.word(157 if self.extensions else 131)
+            code = extra = self.word(158 if self.extensions else 131)
         elif role == 187:
             extra = self.flag()
         else:

@@ -35,8 +35,12 @@ static MlfValue *record_string(MlfEnv *env,MlfValue *v) {
 static MlfValue *record_timer(MlfEnv *env,MlfValue *v) {
     (void)env;(void)v;++callbacks;return unit();
 }
+static MlfValue *reentrant_delay(MlfEnv *env,MlfValue *v) {
+    (void)env;expect_int(v,"-8");return unit();
+}
 static MlfValue *reentrant_status(MlfEnv *env,MlfValue *v) {
-    (void)env;expect_int(v,"8");return unit();
+    (void)env;expect_int(v,"8");
+    return mlf_prim2(1,mlf_prim1(158,scope),mlf_closure(reentrant_delay,mlf_env_new(0)));
 }
 static MlfValue *reentrant(MlfEnv *env,MlfValue *v) {
     (void)env;(void)v;++callbacks;
@@ -60,6 +64,7 @@ static MlfValue *after(MlfEnv *env,MlfValue *v) {
     case 17: expect_int(v,"6");break;
     case 19: expect_int(v,"0");require(mlf_process_monotonic_seconds()-wait_started>=0.008,"timer fired too early");break;
     case 22: case 23: expect_int(v,"3");break;
+    case 24: expect_int(v,"-3");break;
     default: require(0,"unexpected continuation");
     }
     ++stage;mlf_gc_collect();return next();
@@ -92,6 +97,7 @@ static MlfValue *next(void) {
     case 21: op=mlf_prim1(84,scope);break;
     case 22: op=mlf_prim2(86,integers,n("0"));break;
     case 23: op=mlf_prim2(94,scope,n("-1"));break;
+    case 24: op=mlf_apply1(mlf_primitive(158),scope);break;
     default: require(callbacks==5,"wrong callback count");return unit();
     }
     return mlf_prim2(1,op,mlf_closure(after,mlf_env_new(0)));

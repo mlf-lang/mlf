@@ -205,7 +205,8 @@ module Bootstrap.Types where {
     PByteBufFinishOrError |
     PByteBufAbort |
     PWriteByteBufOrError |
-    PCopyByteArraySliceOrError;
+    PCopyByteArraySliceOrError |
+    PAsyncNextDelay;
   data SType =
     STVar String |
     SBottom |

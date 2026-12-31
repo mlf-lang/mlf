@@ -221,6 +221,7 @@ asyncStep                 : AsyncScope -> IO Int
 asyncEnqueue              : AsyncScope -> IO Unit -> IO AsyncSubscription
 asyncDelay                : AsyncScope -> Int -> IO Unit -> IO AsyncSubscription
 asyncWait                 : AsyncScope -> Int -> IO Int
+asyncNextDelay            : AsyncScope -> IO Int
 ```
 
 CPS allocation and observation supply typed fallback actions for full/closed
@@ -270,9 +271,19 @@ prove its allocation/signature rather than exposing a consumer-to-producer cast.
    1000 ms and never later than the nearest deadline. The interpreted clock/pause
    bridge transfers metadata only, using process transport 82. Precision is
    milliseconds, not a preemption or hard real-time guarantee.
+   `asyncNextDelay` (158) observes the same monotonic clock. It returns
+   -3 for closed, -8 during dispatch, 0 for ready or due work, -1 without a
+   timer, or the positive milliseconds to the earliest live timer (up to
+   4294967295). It never matures a timer, dispatches work or polls processes.
+   A ready action enqueued after a due snapshot still precedes the due timer.
 5. **LLVM/ABI/cache.** The original completion gate used an additive guard.
    Current native entries and code generation keys use the exact runtime epoch
    documented in [the runtime contract](../bootstrap/RUNTIME.txt).
+   Opcode 158 changes the primitive ABI to `mlf-primitive-159-v15` and the
+   builtin interface to `mlf-primitive/shared-haskell-v1/22`. The native
+   symbol remains `mlf_require_runtime_v10_abi`. Installed objects are
+   checked against their digests and the compiler primitive ABI. A raw
+   linker cannot distinguish v10 runtimes with different primitive sets.
 6. **Qualified source/runtime slice:** the real stage-2 suite passed all six
    positives on both interpreter entry paths and native LLVM, plus nine source
    and seven target negatives. This includes the impredicative identity payload,

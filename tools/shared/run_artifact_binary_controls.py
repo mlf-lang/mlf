@@ -208,13 +208,13 @@ def main():
                     # Check the independent typed reader against actual emitted ABI
                     # roots, including the newest bridge and both closed bounds.
                     codes=[code for _,code in typed.CONTRACT['primitive_codes']]
-                    require(codes==list(range(158)), 'exact current primitive ABI inventory')
+                    require(codes==list(range(159)), 'exact current primitive ABI inventory')
                     primitive_roots=doc.roots[len(typed.CONTRACT['schema_fields']):]
-                    require(len(primitive_roots)==158, 'actual complete primitive root inventory')
+                    require(len(primitive_roots)==159, 'actual complete primitive root inventory')
                     for root in primitive_roots:
                         typed.validate_type(doc,root,'Primitive')
                     rejected=[]
-                    for code in (-1,158,2147483647):
+                    for code in (-1,159,2147483647):
                         negative=ref.read_document(ref.tree_document([typed.n(32,('int',code))],7),7)
                         try:
                             typed.validate_type(negative,negative.roots[0],'Primitive')

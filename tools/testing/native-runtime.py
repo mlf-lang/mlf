@@ -916,7 +916,7 @@ def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
             [],
             profile,
             expected_code=0,
-            expected_out="Native completion primitives: 20 checks, 5 callbacks passed.\n",
+            expected_out="Native completion primitives: 22 checks, 5 callbacks passed.\n",
             expected_err="",
         )
         assert res.returncode == 0

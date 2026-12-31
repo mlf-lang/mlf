@@ -3,7 +3,7 @@ module MLF.Host.Async
   , v_asyncScopeNew, v_asyncScopeClose, v_asyncNewCompletion
   , v_asyncResolveCompletion, v_asyncReadCompletion, v_asyncSubscribeCompletion
   , v_asyncSubscriptionStatus, v_asyncCancelSubscription, v_asyncStep
-  , v_asyncEnqueue, v_asyncDelay, v_asyncWait ) where
+  , v_asyncEnqueue, v_asyncDelay, v_asyncWait, v_asyncNextDelay ) where
 
 import Prelude hiding (Int, String)
 import qualified Prelude as P
@@ -198,3 +198,19 @@ v_asyncWait scope limit = do
                 let pause=min 1000 (min (deadline-now) (if limit==(-1) then deadline-now else limit-(now-start)))
                 threadDelay (fromIntegral (max 0 pause)*1000)
                 loop start
+
+-- Cancellation unlinks the registration. Inspect the two queue heads without
+-- moving due timers into the ready queue or running any user action.
+v_asyncNextDelay :: AsyncScope -> IO Int
+v_asyncNextDelay scope = do
+  isClosed <- readIORef (closed scope)
+  busy <- readIORef (dispatching scope)
+  if isClosed then pure (-3) else if busy then pure (-8) else do
+    queue <- readIORef (ready scope)
+    if not (Q.null queue) then pure 0 else do
+      later <- readIORef (timers scope)
+      case later of
+        [] -> pure (-1)
+        (deadline,_):_ -> do
+          now <- clock
+          pure (max 0 (deadline-now))
