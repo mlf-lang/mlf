@@ -11,13 +11,83 @@ static const uint32_t build_sha_constants[64] = {
       0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
       0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
 static uint32_t build_rotr(uint32_t x, unsigned n) { return (x>>n)|(x<<(32-n)); }
+
+static inline uint32_t build_sha_load_be(const unsigned char *p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__GNUC__) || defined(__clang__))
+    uint32_t word;
+    memcpy(&word, p, sizeof word);
+    return __builtin_bswap32(word);
+#else
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+#endif
+}
+
+/* A round writes the new e and a to the slots that rotate into those
+ * positions. After eight rounds the original register order is restored. */
+static inline void build_sha_round(uint32_t a, uint32_t b, uint32_t c, uint32_t *d,
+                                   uint32_t e, uint32_t f, uint32_t g, uint32_t *h, uint32_t wk) {
+    uint32_t sum1 = build_rotr(e, 6) ^ build_rotr(e, 11) ^ build_rotr(e, 25);
+    uint32_t sum0 = build_rotr(a, 2) ^ build_rotr(a, 13) ^ build_rotr(a, 22);
+    uint32_t choose = g ^ (e & (f ^ g));
+    uint32_t majority = (a & b) ^ ((a ^ b) & c);
+    uint32_t t = *h + sum1 + choose + wk;
+    *d += t;
+    *h = t + sum0 + majority;
+}
+
+/* Keep the state in registers across eight-round groups. */
+#if defined(__GNUC__) || defined(__clang__)
+#define MLF_SHA_INLINE static inline __attribute__((always_inline))
+#else
+#define MLF_SHA_INLINE static inline
+#endif
+MLF_SHA_INLINE void build_sha_eight(uint32_t state[8], const uint32_t wk[8]) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    build_sha_round(a, b, c, &d, e, f, g, &h, wk[0]);
+    build_sha_round(h, a, b, &c, d, e, f, &g, wk[1]);
+    build_sha_round(g, h, a, &b, c, d, e, &f, wk[2]);
+    build_sha_round(f, g, h, &a, b, c, d, &e, wk[3]);
+    build_sha_round(e, f, g, &h, a, b, c, &d, wk[4]);
+    build_sha_round(d, e, f, &g, h, a, b, &c, wk[5]);
+    build_sha_round(c, d, e, &f, g, h, a, &b, wk[6]);
+    build_sha_round(b, c, d, &e, f, g, h, &a, wk[7]);
+    state[0] = a; state[1] = b; state[2] = c; state[3] = d;
+    state[4] = e; state[5] = f; state[6] = g; state[7] = h;
+}
+
+MLF_SHA_INLINE void build_sha_scalar_eight(uint32_t state[8], uint32_t w[16], unsigned base) {
+    uint32_t wk[8];
+    for (unsigned j = 0; j < 8; ++j) {
+        unsigned i = base + j;
+        if (i >= 16) {
+            /* W[i-16] is still in the slot about to be replaced. */
+            uint32_t x = w[(i + 1) & 15], y = w[(i + 14) & 15];
+            uint32_t s0 = build_rotr(x, 7) ^ build_rotr(x, 18) ^ (x >> 3);
+            uint32_t s1 = build_rotr(y, 17) ^ build_rotr(y, 19) ^ (y >> 10);
+            w[i & 15] += s0 + w[(i + 9) & 15] + s1;
+        }
+        wk[j] = w[i & 15] + build_sha_constants[i];
+    }
+    build_sha_eight(state, wk);
+}
+#undef MLF_SHA_INLINE
+
 static void build_sha_block(uint32_t h[8], const unsigned char block[64]) {
-    uint32_t w[64];
-    for(int i=0;i<16;++i) w[i]=((uint32_t)block[4*i]<<24)|((uint32_t)block[4*i+1]<<16)|((uint32_t)block[4*i+2]<<8)|block[4*i+3];
-    for(int i=16;i<64;++i) {uint32_t a=w[i-15],b=w[i-2]; w[i]=w[i-16]+(build_rotr(a,7)^build_rotr(a,18)^(a>>3))+w[i-7]+(build_rotr(b,17)^build_rotr(b,19)^(b>>10));}
-    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],v=h[7];
-    for(int i=0;i<64;++i) {uint32_t t=v+(build_rotr(e,6)^build_rotr(e,11)^build_rotr(e,25))+((e&f)^(~e&g))+build_sha_constants[i]+w[i];uint32_t u=(build_rotr(a,2)^build_rotr(a,13)^build_rotr(a,22))+((a&b)^(a&c)^(b&c)); v=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;}
-    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=v;
+    uint32_t state[8], w[16];
+    memcpy(state, h, sizeof state);
+    for (unsigned i = 0; i < 16; ++i) w[i] = build_sha_load_be(block + 4 * i);
+    /* Constant offsets let the compiler resolve all ring indices. */
+    build_sha_scalar_eight(state, w, 0);
+    build_sha_scalar_eight(state, w, 8);
+    build_sha_scalar_eight(state, w, 16);
+    build_sha_scalar_eight(state, w, 24);
+    build_sha_scalar_eight(state, w, 32);
+    build_sha_scalar_eight(state, w, 40);
+    build_sha_scalar_eight(state, w, 48);
+    build_sha_scalar_eight(state, w, 56);
+    for (unsigned i = 0; i < 8; ++i) h[i] += state[i];
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) \
@@ -25,9 +95,25 @@ static void build_sha_block(uint32_t h[8], const unsigned char block[64]) {
 #include <cpuid.h>
 #include <immintrin.h>
 #define MLF_BUILD_X86_SHA256 1
-static int build_cpu_has_sha256(void) {
+enum { BUILD_SHA_UNKNOWN, BUILD_SHA_PROBING, BUILD_SHA_SCALAR, BUILD_SHA_SSSE3, BUILD_SHA_NI };
+
+static int build_sha_backend(void) {
+    /* Only the selector is shared. A concurrent caller can use scalar
+     * while the first caller probes, without waiting or publishing data. */
+    static int cached = BUILD_SHA_UNKNOWN;
+    int mode = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (mode != BUILD_SHA_UNKNOWN ||
+        !__atomic_compare_exchange_n(&cached, &mode, BUILD_SHA_PROBING, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return mode;
     unsigned eax, ebx, ecx, edx;
-    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & (1u << 29));
+    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & (1u << 29)))
+        mode = BUILD_SHA_NI;
+    else if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & (1u << 9)))
+        mode = BUILD_SHA_SSSE3;
+    else
+        mode = BUILD_SHA_SCALAR;
+    __atomic_store_n(&cached, mode, __ATOMIC_RELAXED);
+    return mode;
 }
 
 /* SHA256RNDS2 keeps two interleaved halves of the state. The four words
@@ -53,7 +139,8 @@ static void build_sha_blocks_x86(uint32_t h[8], const unsigned char *data, size_
                 __m128i next = _mm_sha256msg1_epu32(msg[slot], msg[(slot + 1) & 3]);
                 msg[slot] = _mm_sha256msg2_epu32(_mm_add_epi32(next, middle), last);
             }
-            __m128i constants = _mm_loadu_si128((const __m128i *)(build_sha_constants + 4 * quarter));
+            __m128i constants;
+            memcpy(&constants, build_sha_constants + 4 * quarter, sizeof constants);
             __m128i rounds = _mm_add_epi32(constants, msg[slot]);
             cdgh = _mm_sha256rnds2_epu32(cdgh, abef, rounds);
             abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(rounds, 8));
@@ -62,10 +149,71 @@ static void build_sha_blocks_x86(uint32_t h[8], const unsigned char *data, size_
         cdgh = _mm_add_epi32(cdgh, previous_cdgh);
     }
     uint32_t first[4], second[4];
-    _mm_storeu_si128((__m128i *)first, abef);
-    _mm_storeu_si128((__m128i *)second, cdgh);
+    memcpy(first, &abef, sizeof first);
+    memcpy(second, &cdgh, sizeof second);
     h[0] = first[3]; h[1] = first[2]; h[2] = second[3]; h[3] = second[2];
     h[4] = first[1]; h[5] = first[0]; h[6] = second[1]; h[7] = second[0];
+}
+
+/* Four consecutive schedule words, earliest in the low lane. */
+__attribute__((target("ssse3")))
+static inline __m128i build_sha_rotr4(__m128i x, int n) {
+    return _mm_or_si128(_mm_srli_epi32(x, n), _mm_slli_epi32(x, 32 - n));
+}
+
+__attribute__((target("ssse3")))
+static inline __m128i build_sha_sigma1(__m128i x) {
+    return _mm_xor_si128(_mm_xor_si128(build_sha_rotr4(x, 17), build_sha_rotr4(x, 19)),
+                         _mm_srli_epi32(x, 10));
+}
+
+__attribute__((target("ssse3")))
+static inline __m128i build_sha_next4(__m128i a, __m128i b, __m128i c, __m128i d) {
+    __m128i x = _mm_alignr_epi8(b, a, 4);  /* W[i-15..i-12] */
+    __m128i y = _mm_alignr_epi8(d, c, 4);  /* W[i-7..i-4] */
+    __m128i s0 = _mm_xor_si128(_mm_xor_si128(build_sha_rotr4(x, 7), build_sha_rotr4(x, 18)),
+                               _mm_srli_epi32(x, 3));
+    __m128i sum = _mm_add_epi32(_mm_add_epi32(a, y), s0);
+    /* W[i-2] and W[i-1] complete the low pair. Those two new words
+     * in turn supply the missing sigma1 terms for the high pair. */
+    sum = _mm_add_epi32(sum, build_sha_sigma1(_mm_srli_si128(d, 8)));
+    return _mm_add_epi32(sum, build_sha_sigma1(_mm_slli_si128(sum, 8)));
+}
+
+__attribute__((target("ssse3"), always_inline))
+static inline void build_sha_vector_eight(uint32_t state[8], __m128i x, __m128i y, unsigned i) {
+    __m128i k0, k1;
+    uint32_t wk[8];
+    memcpy(&k0, build_sha_constants + i, sizeof k0);
+    memcpy(&k1, build_sha_constants + i + 4, sizeof k1);
+    x = _mm_add_epi32(x, k0);
+    y = _mm_add_epi32(y, k1);
+    memcpy(wk, &x, sizeof x);
+    memcpy(wk + 4, &y, sizeof y);
+    build_sha_eight(state, wk);
+}
+
+__attribute__((target("ssse3")))
+static void build_sha_blocks_ssse3(uint32_t h[8], const unsigned char *data, size_t blocks) {
+    const __m128i swap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    for (size_t block = 0; block < blocks; ++block, data += 64) {
+        uint32_t state[8];
+        __m128i w[4];
+        memcpy(state, h, sizeof state);
+        memcpy(w, data, sizeof w);
+        for (unsigned i = 0; i < 4; ++i) w[i] = _mm_shuffle_epi8(w[i], swap);
+        build_sha_vector_eight(state, w[0], w[1], 0);
+        build_sha_vector_eight(state, w[2], w[3], 8);
+        for (unsigned i = 16; i < 64; i += 16) {
+            w[0] = build_sha_next4(w[0], w[1], w[2], w[3]);
+            w[1] = build_sha_next4(w[1], w[2], w[3], w[0]);
+            build_sha_vector_eight(state, w[0], w[1], i);
+            w[2] = build_sha_next4(w[2], w[3], w[0], w[1]);
+            w[3] = build_sha_next4(w[3], w[0], w[1], w[2]);
+            build_sha_vector_eight(state, w[2], w[3], i + 8);
+        }
+        for (unsigned i = 0; i < 8; ++i) h[i] += state[i];
+    }
 }
 #endif
 
@@ -74,9 +222,16 @@ static void build_sha_blocks_x86(uint32_t h[8], const unsigned char *data, size_
 static size_t build_sha_full_blocks(uint32_t h[8], const unsigned char *bytes, size_t length) {
     size_t complete = length - length % 64;
 #if defined(MLF_BUILD_X86_SHA256)
-    if (length >= 1024 && build_cpu_has_sha256()) {
-        build_sha_blocks_x86(h, bytes, complete / 64);
-        return complete;
+    if (length >= 1024) {
+        int mode = build_sha_backend();
+        if (mode == BUILD_SHA_NI) {
+            build_sha_blocks_x86(h, bytes, complete / 64);
+            return complete;
+        }
+        if (mode == BUILD_SHA_SSSE3) {
+            build_sha_blocks_ssse3(h, bytes, complete / 64);
+            return complete;
+        }
     }
 #endif
     for (size_t pos = 0; pos < complete; pos += 64) {
