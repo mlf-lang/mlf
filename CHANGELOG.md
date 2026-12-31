@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add a native Linux ARM64 developer preview for glibc systems. Build and
+  qualify it on Ubuntu 24.04 ARM64 alongside the Linux x64, macOS ARM64 and
+  Windows x64 packages. Verify all four archives against the same source.
+
 - Add ordered Boolean guards on binding right-hand sides and braced guard
   expressions, with a required final `otherwise` fallback. Lower guards to
   existing conditionals, preserving lazy branch selection, type checking,

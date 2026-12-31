@@ -18,9 +18,13 @@ import sys
 
 VERSION = "9.14.1"
 ARCHIVE = "ghc-9.14.1.tar.xz"
-STAGING = "ghc-9.14.1-x86_64-unknown-linux"
-URL = "https://downloads.haskell.org/~ghc/9.14.1/ghc-9.14.1-x86_64-deb12-linux.tar.xz"
-SHA256 = "60f7ab75f28df892729fbaff3a54f58ee3ad7e731929f1b2f3eb0208f73de841"
+BINDISTS = {
+    "X64": ("x86_64", "60f7ab75f28df892729fbaff3a54f58ee3ad7e731929f1b2f3eb0208f73de841"),
+    "ARM64": ("aarch64", "6aa27a377451851c851eefdd869e8f5a9217b02ce66c6ca9b418b72efee28427"),
+}
+ARCH, SHA256 = BINDISTS[os.environ.get("RUNNER_ARCH", "X64")]
+STAGING = f"ghc-{VERSION}-{ARCH}-unknown-linux"
+URL = f"https://downloads.haskell.org/~ghc/{VERSION}/ghc-{VERSION}-{ARCH}-deb12-linux.tar.xz"
 
 
 def require(condition, reason):
@@ -221,8 +225,16 @@ def cleanup(root, receipt, save):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--receipt", required=True, type=Path)
+    options = parser.add_mutually_exclusive_group(required=True)
+    options.add_argument("--receipt", type=Path)
+    options.add_argument("--github-pin", action="store_true", help="Print the pinned Linux bindist outputs and exit")
     args = parser.parse_args()
+    if args.github_pin:
+        require(os.environ.get("RUNNER_OS") == "Linux" and os.environ.get("RUNNER_ARCH") in BINDISTS,
+                "Unsupported Linux GHC host")
+        print(f"digest={SHA256}\nurl={URL}\nstaging={STAGING}")
+        print(f"key=ghc-bindist-v1-ubuntu-24.04-Linux-{os.environ['RUNNER_ARCH']}-{os.environ['RUNNER_TEMP']}/ghc-{SHA256}")
+        return
     root = Path(os.environ.get("RUNNER_TEMP", ""))
     output = args.receipt.absolute()
     # Evidence belongs outside RUNNER_TEMP and is never overwritten.

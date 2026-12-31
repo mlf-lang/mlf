@@ -5,7 +5,7 @@ case "$(uname -s):$(uname -m)" in
     llvm_prefix=$(brew --prefix llvm)
     export PATH="$llvm_prefix/bin:$PATH"
     ;;
-  Linux:x86_64)
+  Linux:x86_64|Linux:aarch64)
     # Linux defaults to a small stack. Native compiler recursion and child
     # compiler tests inherit the job's unrestricted stack allowance.
     ulimit -s unlimited

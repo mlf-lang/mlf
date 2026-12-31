@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify all three packaged platform release archives share exact source, backend, and digests."""
+"""Verify all four packaged platform release archives share exact source, backend, and digests."""
 import argparse
 import hashlib
 import io
@@ -10,7 +10,7 @@ import sys
 import tarfile
 import zipfile
 
-PLATFORMS = ("macos-arm64", "linux-x64", "windows-x64")
+PLATFORMS = ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64")
 BACKENDS = ("llvm", "mlf-ncg")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")

@@ -19,15 +19,18 @@ runs:
         optimization: '0'
         operation: restore
     - uses: ./.github/actions/linux-ghc-bindist
+      id: bindist
       if: steps.prefix.outputs.hit != 'true'
     - name: Install and check the pinned archive
+      env:
+        STAGING: ${{ steps.bindist.outputs.staging }}
       if: steps.prefix.outputs.hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
         archive="$RUNNER_TEMP/ghc-9.14.1.tar.xz"
         tar -xJf "$archive" -C "$RUNNER_TEMP"
-        (cd "$RUNNER_TEMP/ghc-9.14.1-x86_64-unknown-linux" && ./configure --prefix="$RUNNER_TEMP/ghc" && make install)
+        (cd "$RUNNER_TEMP/$STAGING" && ./configure --prefix="$RUNNER_TEMP/ghc" && make install)
         test "$("$RUNNER_TEMP/ghc/bin/ghc" --numeric-version)" = 9.14.1
         python3 -B tools/release/cleanup-ghc-install.py --receipt .mlf-build/ghc-install-cleanup.json
     - shell: bash

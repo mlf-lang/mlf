@@ -42,7 +42,8 @@ tools/release/check.sh
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) platform=macos-arm64 ;;
   Linux:x86_64) platform=linux-x64 ;;
-  *) printf '%s\n' 'Supported POSIX release hosts: macOS ARM64 and Linux x64.' >&2; exit 1 ;;
+  Linux:aarch64) platform=linux-arm64 ;;
+  *) printf '%s\n' 'Supported POSIX release hosts: macOS ARM64, Linux x64 and Linux ARM64.' >&2; exit 1 ;;
 esac
 version=$(cat VERSION)
 commit=$(git rev-parse HEAD)
@@ -308,6 +309,12 @@ use Homebrew GMP at /opt/homebrew/opt/gmp. Install GMP with `brew install gmp`.
 Native linking and package builds additionally need Clang and pkg-config:
 `brew install llvm pkg-config`.
 README
+elif [ "$platform" = linux-arm64 ]; then
+cat > "$bundle/README.md" <<'README'
+# MLF native developer preview
+
+This archive supports Linux ARM64 (AArch64) with glibc, built on Ubuntu 24.04.
+README
 else
 cat > "$bundle/README.md" <<'README'
 # MLF native developer preview
@@ -316,8 +323,12 @@ This archive supports Linux x64 with glibc on a full cumulative x86-64-v3 psABI
 CPU with OS AVX support (v2/v3 features including AVX2, BMI1, BMI2, F16C, FMA,
 LZCNT/ABM, MOVBE, and POPCNT; Intel Haswell / AMD Excavator or newer), built on
 Ubuntu 24.04. Before installing on Linux x86_64, install.sh probes glibc ld.so
-hwcaps (`x86-64-v3 (supported)`) and every processor in /proc/cpuinfo. Install
-the native runtimes with `sudo apt-get install libgmp10`. Native linking and
+hwcaps (`x86-64-v3 (supported)`) and every processor in /proc/cpuinfo.
+README
+fi
+if [ "$platform" != macos-arm64 ]; then
+cat >> "$bundle/README.md" <<'README'
+Install the native runtimes with `sudo apt-get install libgmp10`. Native linking and
 package builds additionally need Clang, pkg-config, and GMP headers:
 `sudo apt-get install clang pkg-config libgmp-dev`.
 release.json records the build host's glibc version; musl systems are unsupported.

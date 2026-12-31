@@ -30,7 +30,12 @@ while [ "$#" -gt 0 ]; do
 done
 test -n "$mode" && test -n "$shard" || { printf 'Usage: %s [--backend=llvm|mlf-ncg] export|import SHARD\n' "$0" >&2; exit 2; }
 case "$shard" in StateTypes|SolverReuse|InferenceConformance) count=1 ;; other) count=22 ;; *) exit 2 ;; esac
-case "$(uname -s):$(uname -m)" in Darwin:arm64) platform=macos-arm64 ;; Linux:x86_64) platform=linux-x64 ;; *) exit 2 ;; esac
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64) platform=macos-arm64 ;;
+  Linux:x86_64) platform=linux-x64 ;;
+  Linux:aarch64) platform=linux-arm64 ;;
+  *) exit 2 ;;
+esac
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 archive=".mlf-build/shared-port/$shard"
 producer=".mlf-build/compiler-tests/port-prepare-$shard"

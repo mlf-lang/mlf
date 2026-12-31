@@ -34,6 +34,7 @@ digest() { sha256 "$1" | awk '{print $1}'; }
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) platform=macos-arm64 ;;
   Linux:x86_64) platform=linux-x64 ;;
+  Linux:aarch64) platform=linux-arm64 ;;
   *) exit 2 ;;
 esac
 shared=.mlf-build/shared-candidate

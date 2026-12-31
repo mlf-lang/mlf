@@ -259,26 +259,21 @@ jobs:
       win64-seed-mlfpkg-obj-sha256: ${{ steps.win64_seed.outputs.mlfpkg-obj-sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    steps:
+    env:
+      PLATFORM: linux-x64
+    steps: &linux-candidate-steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.source }}
       - uses: ./.github/actions/shared-ghc-install
       - name: Native dependencies
-        env:
-          PLATFORM: linux-x64
         run: |
-          if [ "$PLATFORM" = macos-arm64 ]; then
-            tools/release/setup-macos.sh
-            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          else
-            sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
-            llvm_bin=$(llvm-config --bindir)
-            test -x "$llvm_bin/clang"
-            test -x "$llvm_bin/llvm-profdata"
-            echo "$llvm_bin" >> "$GITHUB_PATH"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
+          llvm_bin=$(llvm-config --bindir)
+          test -x "$llvm_bin/clang"
+          test -x "$llvm_bin/llvm-profdata"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Cold-bootstrap the Linux mlf-ncg seed, manager, and workspace candidate
         run: |
           set -euo pipefail
@@ -311,18 +306,20 @@ jobs:
         run: tools/release/shared-candidate.sh export --backend=mlf-ncg
       - name: Cross-emit and audit Windows x86_64 COFF64 seed bundle
         id: win64_seed
+        if: env.PLATFORM == 'linux-x64'
         run: |
           set -euo pipefail
           python3 -B tools/release/windows-cross-seed.py emit .mlf-build .mlf-build/windows-coff-seed --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: candidate-linux-x64
+          name: candidate-${{ env.PLATFORM }}
           path: .mlf-build/shared-candidate/
           compression-level: 0
           overwrite: true
           retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         id: win64_seed_upload
+        if: env.PLATFORM == 'linux-x64'
         with:
           name: windows-coff-seed-${{ github.run_attempt }}
           path: .mlf-build/windows-coff-seed/
@@ -332,7 +329,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: candidate-linux-x64-diagnostics
+          name: candidate-${{ env.PLATFORM }}-diagnostics
           include-hidden-files: true
           overwrite: true
           path: |
@@ -344,6 +341,15 @@ jobs:
             .mlf-build/windows-coff-seed/manifest.json
             .mlf-build/windows-coff-seed/SHA256SUMS
           retention-days: 14
+  # Keep Windows outputs on the x64 producer. A matrix job would
+  # combine outputs in completion order across architectures.
+  linux-arm64-candidate:
+    needs: [metadata]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    env:
+      PLATFORM: linux-arm64
+    steps: *linux-candidate-steps
   mac-port-preparation:
     name: macos-arm64 prepare port ${{ matrix.shard }}
     needs: [metadata, mac-prerequisites]
@@ -452,13 +458,16 @@ jobs:
           group: ${{ matrix.group }}
           source: ${{ needs.metadata.outputs.source }}
   linux-port-preparation:
-    name: linux-x64 prepare port ${{ matrix.shard }}
-    needs: [metadata, linux-candidate]
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.host.platform }} prepare port ${{ matrix.shard }}
+    needs: [metadata, linux-candidate, linux-arm64-candidate]
+    runs-on: ${{ matrix.host.runner }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
+        host: &linux-hosts
+          - {platform: linux-x64, runner: ubuntu-24.04}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm}
         shard: [StateTypes, SolverReuse, InferenceConformance, other]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -466,36 +475,41 @@ jobs:
           ref: ${{ needs.metadata.outputs.source }}
       - uses: ./.github/actions/posix-qualification
         with:
-          platform: linux-x64
+          platform: ${{ matrix.host.platform }}
           build-jobs: '1'
           backend: mlf-ncg
           group: port-prepare-${{ matrix.shard }}
           source: ${{ needs.metadata.outputs.source }}
   linux-port:
-    name: linux-x64 port
-    needs: [metadata, linux-candidate, linux-port-preparation]
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.host.platform }} port
+    needs: [metadata, linux-candidate, linux-arm64-candidate, linux-port-preparation]
+    runs-on: ${{ matrix.host.runner }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        host: *linux-hosts
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.source }}
       - uses: ./.github/actions/posix-qualification
         with:
-          platform: linux-x64
+          platform: ${{ matrix.host.platform }}
           build-jobs: '1'
           backend: mlf-ncg
           group: port
           source: ${{ needs.metadata.outputs.source }}
   linux-tests:
-    name: linux-x64 ${{ matrix.group }}
-    needs: [metadata, linux-candidate]
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.host.platform }} ${{ matrix.group }}
+    needs: [metadata, linux-candidate, linux-arm64-candidate]
+    runs-on: ${{ matrix.host.runner }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
+        host: *linux-hosts
         group: [unit, backends-shard-1, backends-shard-2, backends-shard-3, backends-shard-4, parity, packages, self-host]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -503,7 +517,7 @@ jobs:
           ref: ${{ needs.metadata.outputs.source }}
       - uses: ./.github/actions/posix-qualification
         with:
-          platform: linux-x64
+          platform: ${{ matrix.host.platform }}
           build-jobs: '1'
           backend: mlf-ncg
           group: ${{ matrix.group }}
@@ -570,13 +584,17 @@ jobs:
           retention-days: 14
   linux-package:
     if: inputs.build_packages
-    name: posix-package (linux-x64, ubuntu-24.04)
+    name: posix-package (${{ matrix.host.platform }}, ${{ matrix.host.runner }})
     needs: [metadata, linux-tests, linux-port]
     permissions:
       contents: read
       actions: read
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.host.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: *linux-hosts
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -588,24 +606,17 @@ jobs:
           "$RUNNER_TEMP/workflow-tests/bin/python" -m pip install --disable-pip-version-check -r tools/testing/requirements.txt
           echo "$RUNNER_TEMP/workflow-tests/bin" >> "$GITHUB_PATH"
       - name: Native linking dependencies
-        env:
-          PLATFORM: linux-x64
         run: |
-          if [ "$PLATFORM" = macos-arm64 ]; then
-            tools/release/setup-macos.sh
-            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          else
-            sudo apt-get update
-            sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
-            llvm_bin=$(llvm-config --bindir)
-            test -x "$llvm_bin/clang"
-            test -x "$llvm_bin/llvm-profdata"
-            echo "$llvm_bin" >> "$GITHUB_PATH"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
+          llvm_bin=$(llvm-config --bindir)
+          test -x "$llvm_bin/clang"
+          test -x "$llvm_bin/llvm-profdata"
+          echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Download digest-checked qualification archives sequentially
         env:
           GH_TOKEN: ${{ github.token }}
-          PLATFORM: linux-x64
+          PLATFORM: ${{ matrix.host.platform }}
           SOURCE_COMMIT: ${{ needs.metadata.outputs.source }}
         run: |
           for part in unit packages self-host parity backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 port; do
@@ -617,14 +628,14 @@ jobs:
           tools/release/package.sh --backend=mlf-ncg .mlf-build/release-input .mlf-build/release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: release-linux-x64
+          name: release-${{ matrix.host.platform }}
           path: .mlf-build/release/*.tar.gz
           overwrite: true
           retention-days: 30
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: sdk-smoke-linux-x64
+          name: sdk-smoke-${{ matrix.host.platform }}
           path: .mlf-build/release/smoke-framework*.json*
           overwrite: true
           retention-days: 14
@@ -813,7 +824,7 @@ jobs:
   qualification-gate:
     name: Complete qualification gate
     if: always()
-    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-prerequisites, linux-candidate, mac-port-preparation, mac-port-preparation-tail, mac-port, mac-unit, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
+    needs: [metadata, mac-bootstrap-manager, mac-bootstrap-root, mac-prerequisites, linux-candidate, linux-arm64-candidate, mac-port-preparation, mac-port-preparation-tail, mac-port, mac-unit, mac-tests, linux-port-preparation, linux-port, linux-tests, windows, benchmark-game]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

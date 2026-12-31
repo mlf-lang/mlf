@@ -279,7 +279,9 @@ class PackageControlsTests(unittest.TestCase):
                 cwd=repo, check=True,
             )
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-            platform = "macos-arm64" if sys.platform == "darwin" else "linux-x64"
+            platform = "macos-arm64" if sys.platform == "darwin" else (
+                "linux-arm64" if os.uname().machine == "aarch64" else "linux-x64"
+            )
 
             def make_artifact_set(dest, *, sharded, backend, driver_backend=None, unit_backend=None,
                                   driver_overrides=None):
@@ -1000,7 +1002,7 @@ class PackageControlsTests(unittest.TestCase):
             def write_archives(dest, *, override_backend=None, override_commit=None,
                                tamper_bin=False, extra_file=False):
                 dest.mkdir(parents=True, exist_ok=True)
-                for plat in ("macos-arm64", "linux-x64", "windows-x64"):
+                for plat in ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64"):
                     root_name = f"mlf-{version}-{plat}"
                     bins = (
                         {
@@ -1063,11 +1065,12 @@ class PackageControlsTests(unittest.TestCase):
                 env=clean_env(), capture_output=True, text=True,
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertEqual(len(out_sums.read_text().splitlines()), 3)
+            self.assertEqual(len(out_sums.read_text().splitlines()), 4)
 
             for name, kwargs in (
                 ("missing-backend", {"override_backend": {"windows-x64": "<omit>"}}),
                 ("llvm-backend", {"override_backend": {"linux-x64": "llvm"}}),
+                ("arm64-backend", {"override_backend": {"linux-arm64": "llvm"}}),
                 ("wrong-commit", {"override_commit": "d" * 40}),
                 ("tampered-binary", {"tamper_bin": True}),
                 ("extra-archive", {"extra_file": True}),

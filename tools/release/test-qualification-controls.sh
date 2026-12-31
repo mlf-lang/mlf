@@ -6,7 +6,7 @@ scripts=$(cd -- "$(dirname -- "$0")" && pwd)
 cd -- "$scripts/../.."
 
 gate_jobs=(
-  benchmark-game linux-candidate linux-port linux-port-preparation linux-tests
+  benchmark-game linux-arm64-candidate linux-candidate linux-port linux-port-preparation linux-tests
   mac-bootstrap-manager mac-bootstrap-root mac-port mac-port-preparation mac-port-preparation-tail mac-prerequisites
   mac-tests mac-unit metadata windows
 )
