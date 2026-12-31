@@ -17,6 +17,7 @@ import qualified Bootstrap.Map as Map
 import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.NCG.Arm64.Alloc as A
 import qualified Bootstrap.NCG.Arm64.AllocDense as Dense
+import qualified Bootstrap.NCG.Arm64.Encode as AEncode
 import qualified Bootstrap.NCG.Arm64.Fixup as F
 import qualified Bootstrap.NCG.Arm64.Frame as Frame
 import qualified Bootstrap.NCG.Arm64.Layout as Layout
@@ -5816,8 +5817,84 @@ checkStackMapContracts = do
   passEncoding SM.smAbiLinuxAapcs64 (transient (transientSite 1 0 [8] [] (SM.AllocaRange 0 8)))
   passEncoding SM.smAbiDarwinArm64 (arm 48 1 (armSite 1 0 [8] [] empty))
 
+-- Only inspect the compiler output. A shift is single-use in the first
+-- case, reused in the second, and separated from the add in the third.
+indexedFixture :: Int -> LowFunction
+indexedFixture variant =
+  let extra = if variant == 2 then [LCall [] (LSymbol "marker") []] else []
+      shift = if variant == 3 then 2 else 3
+      tag = if variant == 4 then 2 else 1
+      result = if variant == 1 then LReg 7 else LReg 1
+   in LowFunction
+        "writeAt"
+        True
+        [(0, LPtr), (1, LI64), (2, LI64)]
+        [LI64]
+        [ LowBlock
+            0
+            []
+            [ LBin 3 LI64 LAShr (LReg 1) (LImm 1),
+              LUnary 4 LI1 (LTrunc LI64) (LReg tag),
+              LCmp 5 LI64 (if variant == 4 then LSLt else LULt) (LReg 3) (LReg 2),
+              LBin 6 LI1 LAnd (LReg 4) (LReg 5)
+            ]
+            (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+          LowBlock
+            1
+            []
+            ( L.concat
+                [ [LBin 7 LI64 LShl (LReg 3) (LImm shift)],
+                  extra,
+                  [LBin 8 LPtr LAdd (LReg 0) (LReg 7), LStore LI64 (LReg 1) (LReg 8) 0]
+                ]
+            )
+            (LRet [result]),
+          LowBlock 2 [] [] (LRet [LImm 0])
+        ]
+
+checkIndexed :: IO ()
+checkIndexed = do
+  let encoded op n = case AEncode.encode op 0 of
+        Right m -> m == n
+        Left _ -> False
+      invalid op = case AEncode.encode op 0 of
+        Left _ -> True
+        Right _ -> False
+      armStore op = case op of
+        AStoreIdx 64 _ _ _ -> True
+        _ -> False
+      xStore op = case op of
+        X64.XStoreIdx 64 _ _ _ -> True
+        _ -> False
+      armTag op = case op of
+        ACCmp _ _ 2 CNE -> True
+        _ -> False
+      xTag op = case op of
+        X64.XTest8 _ _ -> True
+        _ -> False
+      verify v = do
+        let fn = indexedFixture v
+            indexed = v == 0 || v == 4
+            arm abi = case lowerFunctionFor abi fn of
+              Left err -> panic err
+              Right ops -> if L.any armStore ops == indexed && L.any armTag ops == (v /= 4) then ioReturn () else panic ("arm64 scaled case " ++ showInt v)
+            x86 abi = case X86Lower.lowerFunctionOptInPair abi fn of
+              Left err -> panic err
+              Right ops -> if L.any xStore ops == indexed && L.any xTag ops == (v /= 4) then ioReturn () else panic ("x86 scaled case " ++ showInt v)
+        arm Frame.DarwinArm64ABI
+        arm Frame.LinuxAAPCS64
+        x86 X64.ABISysV64
+        x86 X64.ABIWin64
+  if encoded (ALoadIdx 64 (X 0) (X 1) (X 2)) 0xf8627820
+    && encoded (AStoreIdx 32 (W 7) SP XZR) 0xb83f7be7
+    && encoded (ACCmp (X 5) (X 4) 2 CNE) 0xfa4410a2
+    && L.all invalid [ALoadIdx 64 (X 0) XZR (X 1), AStoreIdx 64 (X 0) (X 1) SP, ALoadIdx 64 (W 0) (X 1) (X 2), ACCmp SP (X 0) 2 CNE, ACCmp (X 1) (X 2) 16 CNE]
+    then L.mapM_ verify [0, 1, 2, 3, 4]
+    else panic "invalid scaled address or conditional compare encoding"
+
 main :: IO ()
 main = do
+  checkIndexed
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
   if codegen6A2Checks && spillReuseChecks && largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks

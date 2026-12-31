@@ -778,6 +778,9 @@ writesRSP inst = case inst of
   XMovImm32 d _ -> isRSPReg d
   XMovAbs d _ -> isRSPReg d
   XLoad _ d _ _ -> isRSPReg d
+  XLoadIdx _ d _ _ -> isRSPReg d
+  XStoreIdx _ _ _ _ -> False
+  XTest8 _ _ -> False
   XStore _ _ _ _ -> False
   XStoreImm _ _ _ _ -> False
   XAdd d _ -> isRSPReg d
@@ -876,6 +879,9 @@ writtenGPMask inst = case inst of
   XMovImm32 d _ -> gpBit d
   XMovAbs d _ -> gpBit d
   XLoad _ d _ _ -> gpBit d
+  XLoadIdx _ d _ _ -> gpBit d
+  XStoreIdx _ _ _ _ -> 0
+  XTest8 _ _ -> 0
   XStore _ _ _ _ -> 0
   XStoreImm _ _ _ _ -> 0
   XAdd d _ -> gpBit d
@@ -961,6 +967,9 @@ writesWin64NonVolXMM inst = case inst of
   XMovImm32 _ _ -> False
   XMovAbs _ _ -> False
   XLoad _ d _ _ -> isWin64NonVolXMM d
+  XLoadIdx _ d _ _ -> isWin64NonVolXMM d
+  XStoreIdx _ _ _ _ -> False
+  XTest8 _ _ -> False
   XStore _ _ _ _ -> False
   XStoreImm _ _ _ _ -> False
   XAdd _ _ -> False

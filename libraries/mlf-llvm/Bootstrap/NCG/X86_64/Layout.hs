@@ -100,6 +100,8 @@ instEscapesRsp inst = case inst of
   XMov _ s -> isRspReg s
   XMovImm32 _ _ -> False
   XMovAbs _ _ -> False
+  XLoadIdx _ _ _ idx -> isRspReg idx
+  XStoreIdx _ s _ idx -> isRspReg s || isRspReg idx
   XLoad _ _ _ _ -> False
   XStore _ s _ _ -> isRspReg s
   XStoreImm _ _ _ _ -> False
@@ -114,6 +116,7 @@ instEscapesRsp inst = case inst of
   XOrMR _ _ s -> isRspReg s
   XOrMRIdx _ _ _ _ s -> isRspReg s
   XTest _ _ -> False
+  XTest8 _ _ -> False
   XAddI _ _ -> False
   XSubI _ _ -> False
   XAndI _ _ -> False
@@ -359,6 +362,12 @@ stepSlots inst state = case inst of
     _ -> killReg d state
   XMovImm32 d _ -> killReg d state
   XMovAbs d _ -> killReg d state
+  XLoadIdx _ d _ _ -> killReg d state
+  XStoreIdx _ _ base _ -> case base of
+    R 4 -> clearAll state
+    _ -> case state of
+      SlotState True _ _ -> clearAll state
+      _ -> state
   XLoad _ d _ _ -> killReg d state
   XStore w s base off -> case base of
     R 4 ->
@@ -395,6 +404,7 @@ stepSlots inst state = case inst of
       SlotState True _ _ -> clearAll state
       _ -> state
   XTest _ _ -> state
+  XTest8 _ _ -> state
   XAddI d _ -> killReg d state
   XSubI d _ -> killReg d state
   XAndI d _ -> killReg d state

@@ -1298,6 +1298,43 @@ buildX86DemotedTailSite :: SiteBuildCtx -> SM.CallSiteDesc
 buildX86DemotedTailSite (SiteBuildCtx _ normFrameBytes normSavedMask normHasFP allocaRange) =
   SM.CallSiteDesc normFrameBytes normSavedMask normHasFP False False 0 0 [] [] allocaRange
 
+-- Match after allocation: base, index and store data are all live on entry
+-- to the original shift. No new live range crosses a call, spill or edge.
+-- A load may overwrite either address input, just as on the hardware.
+scaledAccess :: Env -> Ranges -> [MachineInst] -> Maybe X64Inst
+scaledAccess env live ops = case ops of
+  ShiftImm MShl tmp@(VInt _) index@(VInt _) shift : Alu MAdd addr@(VInt _) base@(VInt _) src@(VInt _) : mem : _ ->
+    let access make w v ptr =
+          if shift >= 0 && shift <= 3 && w == shiftLInt 8 shift && sole live tmp src && sole live addr ptr
+            then case (place env base, place env index, place env v) of
+              (Register b@(R _), Register i@(R n), Register r@(R _)) ->
+                if n /= 4 && word32 v == (w /= 64) then Just (make w (view v r) b i) else Nothing
+              _ -> Nothing
+            else Nothing
+     in case mem of
+          Load w v ptr@(VInt _) 0 -> access XLoadIdx w v ptr
+          Store w v ptr@(VInt _) 0 -> access XStoreIdx w v ptr
+          _ -> Nothing
+  _ -> Nothing
+
+-- SETB defines the whole low byte as 0 or 1. TEST of that byte with
+-- the unmasked tag therefore implements both predicates. Reject a
+-- destination alias of the original tag (including a wider GP view).
+taggedBranch :: Env -> Ranges -> [MachineInst] -> [X64Inst] -> Maybe [X64Inst]
+taggedBranch env live ops acc = case ops of
+  [AluImm MAnd m@(VE _) tag@(VE _) 1, ICmp CB f@(VE _) a@(VInt _) b@(VInt _), Alu MAnd d@(VE _) x@(VE _) y@(VE _), BranchNZ p@(VE _) yes no] ->
+    if sole live m x && sole live f y && sole live d p
+      then case (place env tag, place env a, place env b, place env f) of
+        (Register (R t), Register ra@(R _), Register rb@(R _), Register (R n)) ->
+          if t == n
+            then Nothing
+            else
+              let byte = physE n
+               in Just (XJmp no : XJcc CNE yes : XTest8 byte (physE t) : XSetCC CB byte : XCmp ra rb : acc)
+        _ -> Nothing
+      else Nothing
+  _ -> Nothing
+
 data EmitCtx = EmitCtx !Env !Bool !Int !Ranges (IntMap MachineBlock) !(Maybe SiteBuildCtx)
 
 data EmitLoop = EmitLoop [Frame] [IntSet] !Bool [SM.CallSiteDesc] [X64Inst]
@@ -1318,6 +1355,16 @@ emitOpsFast ctx@(EmitCtx env hasDeferred label live blockMap maybeSm) (EmitLoop 
                       then Right (acc, sawCall, revSites)
                       else Left ("block " ++ showInt label ++ ": unused call-site live-through set")
                   Nothing -> Right (acc, sawCall, revSites)
+            first@(ShiftImm MShl _ _ _) : rest@(Alu MAdd _ _ _ : _ : more) -> case scaledAccess env live body of
+              Just op -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites (op : acc)) more
+              Nothing -> case emitInst env acc first of
+                Left err -> Left err
+                Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) rest
+            first@(AluImm MAnd _ _ 1) : rest@(ICmp CB _ _ _ : Alu MAnd _ _ _ : BranchNZ _ _ _ : []) -> case taggedBranch env live body acc of
+              Just next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) []
+              Nothing -> case emitInst env acc first of
+                Left err -> Left err
+                Right next -> emitOpsFast ctx (EmitLoop frames lives sawCall revSites next) rest
             ShiftImm MShl tmp@(VInt _) x@(VInt _) 1 : AluImm op d@(VInt _) tmp' imm : more ->
               let immOk = case op of
                     MOr -> imm == 1

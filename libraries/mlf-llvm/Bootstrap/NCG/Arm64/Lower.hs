@@ -505,14 +505,52 @@ buildArm64DemotedTailSite :: ArmSiteBuildCtx -> SM.CallSiteDesc
 buildArm64DemotedTailSite (ArmSiteBuildCtx _ normFrameBytes normSavedMask allocaRange) =
   SM.CallSiteDesc normFrameBytes normSavedMask True True False 0 0 [] [] allocaRange
 
-data ArmEmitCtx = ArmEmitCtx !Env !(Maybe (Registers Home)) !Bool !Int !(Maybe ArmSiteBuildCtx)
+-- All operand intervals, call crossings and roots are computed on the
+-- original MachineInsts. Use only register homes live at the shift and
+-- the original transfer destination. No spill or intervening instruction
+-- can clobber an input before this single physical access.
+scaledAccess :: Env -> Maybe Ranges -> [MachineInst] -> Maybe A64Inst
+scaledAccess env ranges ops = case ranges of
+  Nothing -> Nothing
+  Just live -> case ops of
+    Native (ALSLI tmp@(VInt _) index@(VInt _) shift) : Native (AAdd addr@(VInt _) base@(VInt _) src@(VInt _)) : Native mem : _ ->
+      let access make w v ptr =
+            if shift >= 0 && shift <= 3 && w == shiftLInt 8 shift && sole live tmp src && sole live addr ptr
+              then case (place env base, place env index, place env v) of
+                (Register b@(X _), Register i@(X _), Register r@(X _)) ->
+                  if word32 v == (w /= 64) then Just (make w (view v r) b i) else Nothing
+                _ -> Nothing
+              else Nothing
+       in case mem of
+            ALoad w v ptr@(VInt _) 0 -> access ALoadIdx w v ptr
+            AStore w v ptr@(VInt _) 0 -> access AStoreIdx w v ptr
+            _ -> Nothing
+    _ -> Nothing
+
+-- A bad tag substitutes C=1 (NZCV=0010), so LO can only take the
+-- original success edge for a set tag bit and an unsigned index < bound.
+-- Match the entire suffix: no later consumer can observe different NZCV.
+taggedBranch :: Env -> Maybe Ranges -> [MachineInst] -> [A64Inst] -> Maybe [A64Inst]
+taggedBranch env ranges ops acc = case ranges of
+  Nothing -> Nothing
+  Just live -> case ops of
+    [Native (AUBFX m@(VW _) tag@(VW _) 0 1), Native (ACmp a@(VInt _) b@(VInt _)), Native (ACSet f@(VW _) CLO), Native (AAnd d@(VW _) x@(VW _) y@(VW _)), Native (ACBNZ p@(VW _) yes), Native (AB no)] ->
+      if sole live m x && sole live f y && sole live d p
+        then case (place env tag, place env a, place env b) of
+          (Register (X t), Register ra@(X _), Register rb@(X _)) ->
+            Just (AB no : ACond CLO yes : ACCmp ra rb 2 CNE : AAndsI WZR (W t) 1 : acc)
+          _ -> Nothing
+        else Nothing
+    _ -> Nothing
+
+data ArmEmitCtx = ArmEmitCtx !Env !(Maybe (Registers Home)) !Bool !Int !(Maybe ArmSiteBuildCtx) !(Maybe Ranges)
 
 data ArmEmitLoop = ArmEmitLoop [Frame] [IntSet] !Bool [SM.CallSiteDesc] [A64Inst]
 
 -- 3-argument tail-recursive Arm64 block emitter (handles both spill-free
 -- resident fast path and spilling path cleanly, Win64 musttail safe).
 emitOpsFast :: ArmEmitCtx -> ArmEmitLoop -> [MachineInst] -> Either String ([A64Inst], Bool, [SM.CallSiteDesc])
-emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm) (ArmEmitLoop frames lives sawCall revSites acc) body =
+emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (ArmEmitLoop frames lives sawCall revSites acc) body =
   seq
     acc
     ( seq
@@ -527,6 +565,16 @@ emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm) (ArmEmitLo
                       then Right (acc, sawCall, revSites)
                       else Left ("block " ++ showInt label ++ ": unused call-site live-through set")
                   Nothing -> Right (acc, sawCall, revSites)
+            first@(Native (ALSLI _ _ _)) : rest@(Native (AAdd _ _ _) : _ : more) -> case scaledAccess env ranges body of
+              Just op -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites (op : acc)) more
+              Nothing -> case emitInst env acc first of
+                Left msg -> Left msg
+                Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) rest
+            first@(Native (AUBFX _ _ 0 1)) : rest@(Native (ACmp _ _) : _) -> case taggedBranch env ranges body acc of
+              Just next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) []
+              Nothing -> case emitInst env acc first of
+                Left msg -> Left msg
+                Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) rest
             Native i : more -> case maybeHomes of
               Just homes -> case physicalInst homes (shape i) of
                 Left msg -> Left msg
@@ -591,13 +639,13 @@ emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm) (ArmEmitLo
 
 resident :: Env -> Registers Home -> Bool -> Int -> [Frame] -> Bool -> [A64Inst] -> [MachineInst] -> Either String ([A64Inst], Bool)
 resident env homes hasDeferred label frames sawCall acc body =
-  case emitOpsFast (ArmEmitCtx env (Just homes) hasDeferred label Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
+  case emitOpsFast (ArmEmitCtx env (Just homes) hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
     Left err -> Left err
     Right (rev, saw, _) -> Right (rev, saw)
 
 emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [A64Inst] -> [MachineInst] -> Either String ([A64Inst], Bool)
 emitOps env hasDeferred label frames sawCall acc body =
-  case emitOpsFast (ArmEmitCtx env Nothing hasDeferred label Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
+  case emitOpsFast (ArmEmitCtx env Nothing hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
     Left err -> Left err
     Right (rev, saw, _) -> Right (rev, saw)
 
@@ -614,7 +662,7 @@ emitBlockWith live env hasDeferred transientMap maybeSmMap (EmitState (Layout.Bl
       (maybeSm, siteLives) = case maybeSmMap of
         Nothing -> (Nothing, [])
         Just (smCtx, livesMap) -> (Just smCtx, IM.findWithDefault [] label livesMap)
-   in case emitOpsFast (ArmEmitCtx env maybeHomes hasDeferred label maybeSm) (ArmEmitLoop siteFrames siteLives False revSites start) ops of
+   in case emitOpsFast (ArmEmitCtx env maybeHomes hasDeferred label maybeSm (Just live)) (ArmEmitLoop siteFrames siteLives False revSites start) ops of
         Left err -> Left err
         Right (rev, sawCall, nextSites) ->
           if hasDeferred && L.not sawCall && IM.member label transientMap
