@@ -289,6 +289,9 @@ data X64Inst
   | -- Width in bits (8, 16, 32, 64), transfer register, base, byte offset.
     XLoad Int X64Reg X64Reg Int
   | XStore Int X64Reg X64Reg Int
+  | -- Register-only post-allocation forms. Scale is the transfer size in bytes.
+    XLoadIdx Int X64Reg X64Reg X64Reg
+  | XStoreIdx Int X64Reg X64Reg X64Reg
   | -- Width in bits (8, 16, 32, 64), base, byte offset, immediate.
     XStoreImm Int X64Reg Int Int
   | XAdd X64Reg X64Reg
@@ -302,6 +305,7 @@ data X64Inst
   | XOrMR X64Reg Int X64Reg
   | XOrMRIdx X64Reg X64Reg Int Int X64Reg
   | XTest X64Reg X64Reg
+  | XTest8 X64Reg X64Reg
   | XAddI X64Reg Int
   | XSubI X64Reg Int
   | XAndI X64Reg Int
@@ -435,6 +439,9 @@ instSize inst =
       sseRR d s = 1 + rexBytes False (regIndex d) 0 (regIndex s) False + 3
       sseRM d base disp =
         1 + rexBytes False (regIndex d) 0 (regIndex base) False + 2 + memTailBytes (regIndex base) disp
+      indexed bits r base idx force =
+        rexBytes (bits == 64) (regIndex r) (regIndex idx) (regIndex base) force
+          + idxTailBytes (regIndex base) 0
       byteForce r =
         let n = regIndex r
          in n >= 4 && n <= 7
@@ -461,6 +468,8 @@ instSize inst =
             then 7
             else rexBytes False 0 0 (regIndex d) False + 5
         XMovAbs _ _ -> 10
+        XLoadIdx bits d base idx -> indexed bits d base idx False + (if bits < 32 then 2 else 1)
+        XStoreIdx bits s base idx -> indexed bits s base idx (bits == 8 && byteForce s) + (if bits == 16 then 2 else 1)
         XLoad bits d base disp ->
           let tail = memTailBytes (regIndex base) disp
               dn = regIndex d
@@ -509,6 +518,7 @@ instSize inst =
         XOrMR base disp _ -> 2 + memTailBytes (regIndex base) disp
         XOrMRIdx base _ _ disp _ -> 2 + idxTailBytes (regIndex base) disp
         XTest a b -> aluRR a b
+        XTest8 a b -> rexBytes False (regIndex b) 0 (regIndex a) (byteForce a || byteForce b) + 2
         XAddI d imm -> aluRI d imm
         XSubI d imm -> aluRI d imm
         XAndI d imm -> aluRI d imm

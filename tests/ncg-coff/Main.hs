@@ -12,6 +12,8 @@ module Main where
 
 import qualified Bootstrap.NCG.COFF as COFF
 import Bootstrap.NCG.Object
+import qualified Bootstrap.NCG.X86_64.Encode as Encode
+import qualified Bootstrap.NCG.X86_64.Physical as X
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
@@ -371,8 +373,30 @@ negativeChecks = do
       res <- COFF.objectBytes badSliceObj
       assertLeft "oversized code slice" res
 
+-- Keep this object in memory. The only instruction before the call is
+-- MOV RAX,[R13+R12*8+0], including the mandatory zero displacement.
+indexedText :: IO ()
+indexedText = case Encode.encodeBytes (X.XLoadIdx 64 X.rax X.r13 X.r12) 0 of
+  Left err -> panic err
+  Right code -> case COFF.addFunctionBytes "scaled" Local (L.append code [0xe8, 0, 0, 0, 0, 0xc3]) [(6, "callee", COFF.RelRel32)] COFF.emptyObject of
+    Left err -> panic err
+    Right obj -> do
+      result <- COFF.objectBytes obj
+      case result of
+        Left err -> panic err
+        Right bytes -> do
+          text <- readWordLE bytes 40
+          rel <- readWordLE bytes 44
+          first <- readWordLE bytes text
+          last <- readHalfLE bytes (text + 4)
+          offset <- readWordLE bytes rel
+          assertEq "indexed load" 0xe5448b4b first
+          assertEq "displacement and call" 0xe800 last
+          assertEq "relocation after SIB" 6 offset
+
 main :: IO ()
 main = do
+  indexedText
   negativeChecks
   -- 1. Normal object with .text/.rdata/.data, all 4 reloc kinds, exact-8/long and UTF-8 8/9-byte boundary names.
   assertEq "utf8Name8 char length" 5 (stringLength utf8Name8)

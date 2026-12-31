@@ -193,6 +193,36 @@ emit label action = do
       putStrLn (L.intercalate "|" [label, showInt funcs, showInt size, start, names calls, names addresses, names pubs, names defined, names refs])
       ioReturn calls
 
+-- Both branches remain local. The call after the indexed load forces
+-- a stack-map return PC after both late folds, on all four targets.
+indexedRead :: LowFunction
+indexedRead =
+  LowFunction
+    "read_checked"
+    False
+    [(0, LPtr), (1, LI64), (2, LI64)]
+    [LGc]
+    [ LowBlock
+        0
+        []
+        [ LBin 3 LI64 LAShr (LReg 1) (LImm 1),
+          LUnary 4 LI1 (LTrunc LI64) (LReg 1),
+          LCmp 5 LI64 LULt (LReg 3) (LReg 2),
+          LBin 6 LI1 LAnd (LReg 4) (LReg 5)
+        ]
+        (LBranch (LReg 6) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LBin 7 LI64 LShl (LReg 3) (LImm 3),
+          LBin 8 LPtr LAdd (LReg 0) (LReg 7),
+          LLoad 9 LGc (LReg 8) 0,
+          call 10 "mlf.force.deferred" [LReg 9]
+        ]
+        (LRet [LReg 9]),
+      LowBlock 2 [] [] (LRet [LImm 1])
+    ]
+
 exercise :: Target -> Bool -> IO ()
 exercise target edit =
   let member first state = unit target (Just (initialize first)) (cgu first state)
@@ -204,7 +234,7 @@ exercise target edit =
         else do
           guards target
           let prepared = PreparedNativeUnit (prepareBody (IR.CInt 3) M.empty [] WW.emptyCodegenFacts emptyBindings) (FusedEntry False)
-              mixed = stream [address "mlf.force.deferred", fn "invoke" True [call 0 "mlf.force.deferred" [LImm 1]] (LReg 0)] [Static "rw" Local Writable 8 [Pointer "mlf.curry.step0.env" 0]] []
+              mixed = stream [indexedRead, address "mlf.force.deferred", fn "invoke" True [call 0 "mlf.force.deferred" [LImm 1]] (LReg 0)] [Static "rw" Local Writable 8 [Pointer "mlf.curry.step0.env" 0]] []
           _ <- save "prepared" (N.emitUnitExternalHelpers (N.CguEmitOptions target (Just "mlf_entry")) prepared)
           _ <- save "factory" (N.emitUnitExternalHelpers (N.CguEmitOptions target (Just "mlf_entry")) factory)
           _ <- save "mixed" (unit target Nothing mixed)

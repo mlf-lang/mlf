@@ -159,18 +159,34 @@ testBranch op r bit delta =
 indirect :: Int -> A64Reg -> Either String Int
 indirect op r = checked (gp r && width r == 64 && index r /= 31) "invalid branch target register" (op + index r * 32)
 
+transfer :: Int -> A64Reg -> Bool
+transfer bits r =
+  if bits == 64 then fp r || (gp r && width r == 64)
+  else (bits == 32 || bits == 16 || bits == 8) && gp r && width r == 32
+
+memoryOp :: Bool -> Int -> A64Reg -> A64Reg -> Int
+memoryOp load bits r addr =
+  let sizeField = if fp r then 0xfc000000 else if bits == 64 then 0xf8000000
+                  else if bits == 32 then 0xb8000000 else if bits == 16 then 0x78000000 else 0x38000000
+   in sizeField + (if load then 0x400000 else 0) + fields r addr
+
+-- Register offset, option=011 (LSL), S=1. Rn=31 names SP, Rm=31
+-- names XZR. Keep the two classes distinct even at the encoding boundary.
+indexed :: Bool -> Int -> A64Reg -> A64Reg -> A64Reg -> Either String Int
+indexed load bits r addr ix =
+  checked (transfer bits r && base addr && gp ix && width ix == 64)
+    "invalid indexed load/store"
+    (memoryOp load bits r addr + 0x207800 + index ix * 65536)
+
 memory :: Bool -> Int -> A64Reg -> A64Reg -> Int -> Either String Int
 memory load bits r addr off =
-  let good = if bits == 64 then fp r || (gp r && width r == 64)
-             else (bits == 32 || bits == 16 || bits == 8) && gp r && width r == 32
+  let good = transfer bits r
       size = quotInt bits 8
       scaled = off >= 0 && off < size * 4096 && remInt off size == 0
-      sizeField = if fp r then 0xfc000000 else if bits == 64 then 0xf8000000
-                  else if bits == 32 then 0xb8000000 else if bits == 16 then 0x78000000 else 0x38000000
       offset = if scaled then 0x1000000 + quotInt off size * 1024 else andInt off 511 * 4096
    in checked (good && base addr && (scaled || (off >= (0 - 256) && off <= 255)))
         "invalid load/store width, register or byte offset"
-        (sizeField + (if load then 0x400000 else 0) + fields r addr + offset)
+        (memoryOp load bits r addr + offset)
 
 pair :: Int -> Bool -> Bool -> A64Reg -> A64Reg -> A64Reg -> Int -> Either String Int
 pair op load writeback first second addr off =
@@ -234,6 +250,10 @@ encode instruction delta = case instruction of
   AEorI d a n -> logical 0x52000000 False d a n
   AAndsI d a n -> logical 0x72000000 True d a n
   ACmp a b -> three 0x6b000000 (zero a) a b
+  ACCmp a b nzcv c ->
+    checked (gp a && gp b && width a == width b && nzcv >= 0 && nzcv < 16)
+      "invalid conditional compare"
+      (0x7a400000 + sf a + index b * 65536 + condition c * 4096 + index a * 32 + nzcv)
   ACmpI a n -> addImm 0x71000000 True (zero a) a n
   ACSet d c -> three (0x1a800400 + xorInt (condition c) 1 * 4096) d (zero d) (zero d)
   ACSel d a b c -> three (0x1a800000 + condition c * 4096) d a b
@@ -253,6 +273,8 @@ encode instruction delta = case instruction of
   ACLZ d a -> two 0x5ac01000 d a
   ARBIT d a -> two 0x5ac00000 d a
   AREV d a -> two (if width d == 64 then 0x5ac00c00 else 0x5ac00800) d a
+  ALoadIdx bits r addr ix -> indexed True bits r addr ix
+  AStoreIdx bits r addr ix -> indexed False bits r addr ix
   ALoad bits r addr off -> memory True bits r addr off
   AStore bits r addr off -> memory False bits r addr off
   ALdp a b addr off -> pair 0xa9400000 True False a b addr off

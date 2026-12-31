@@ -342,7 +342,11 @@ encIdxMemPacked :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Encoded
 encIdxMemPacked rex op reg base idx ss disp =
   let preLen = if rex == 0 then 1 else 2
       preLo = if rex == 0 then op else orInt rex (shiftLInt op 8)
-      bLo = andInt base 7
+   in idxTailPacked preLen preLo reg base idx ss disp
+
+idxTailPacked :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Encoded
+idxTailPacked preLen preLo reg base idx ss disp =
+  let bLo = andInt base 7
       iLo = andInt idx 7
       sib = shiftLInt ss 6 + shiftLInt iLo 3 + bLo
    in if disp == 0 && bLo /= 5
@@ -499,6 +503,29 @@ extendReg op2 byteSrc d s =
         (isGP d && isE s)
         "invalid sign/zero-extend registers"
         (encRex3 (rexByte (isR d) dn 0 sn force) 0x0f op2 (modRM 3 dn sn))
+
+-- Natural-scale GP transfers. REX.X distinguishes R12 from the no-index
+-- sentinel. idxTailPacked supplies the required zero disp8 for RBP/R13.
+encodeIndexed :: Bool -> Int -> X64Reg -> X64Reg -> X64Reg -> Either String Encoded
+encodeIndexed load bits r base idx =
+  let rn = regIndex r
+      bn = regIndex base
+      ix = regIndex idx
+      ss = scaleBits (quotInt bits 8)
+      valid = if bits == 64 then isR r else (bits == 8 || bits == 16 || bits == 32) && isE r
+      force = if load then False else bits == 8 && rn >= 4 && rn <= 7
+      rex = rexByte (bits == 64) rn ix bn force
+      prefix = if rex == 0 then 0 else 1
+      bytes n op = idxTailPacked n op rn bn ix ss 0
+      single op = encIdxMemPacked rex op rn bn ix ss 0
+      emit =
+        if load
+          then if bits >= 32 then single 0x8b else bytes (2 + prefix) (orInt rex (shiftLInt (if bits == 8 then 0xb60f else 0xb70f) (prefix * 8)))
+          else
+            if bits == 16
+              then bytes (2 + prefix) (0x66 + rex * 256 + shiftLInt 0x89 ((prefix + 1) * 8))
+              else single (if bits == 8 then 0x88 else 0x89)
+   in checked (valid && isR base && isR idx && ix /= 4) "invalid scaled memory operand" emit
 
 encodeLoad :: Int -> X64Reg -> X64Reg -> Int -> Either String Encoded
 encodeLoad bits d base disp =
@@ -662,6 +689,8 @@ encode instruction delta = case instruction of
         lo = orInt rex (orInt (shiftLInt op 8) (shiftLInt (andInt imm 4294967295) 16))
         hi = andInt (unsignedShiftRInt imm 32) 4294967295
      in checked (isR d) "MOVABS requires 64-bit general register" (seq lo (seq hi (Encoded 10 lo hi)))
+  XLoadIdx bits d base idx -> encodeIndexed True bits d base idx
+  XStoreIdx bits s base idx -> encodeIndexed False bits s base idx
   XLoad bits d base disp -> encodeLoad bits d base disp
   XStore bits s base disp -> encodeStore bits s base disp
   XStoreImm bits base disp imm -> encodeStoreImm bits base disp imm
@@ -684,6 +713,14 @@ encode instruction delta = case instruction of
           "invalid indexed OR memory operand"
           (encIdxMemPacked (rexByte True sn ix bn False) 0x09 sn bn ix ss disp)
   XTest a b -> aluRR 0x85 a b
+  XTest8 a b ->
+    let dn = regIndex a
+        sn = regIndex b
+        force = (dn >= 4 && dn <= 7) || (sn >= 4 && sn <= 7)
+     in checked
+          (isE a && isE b)
+          "TEST byte requires low-byte registers"
+          (encRex2 (rexByte False sn 0 dn force) 0x84 (modRM 3 sn dn))
   XAddI d imm -> aluRI 0 d imm
   XSubI d imm -> aluRI 5 d imm
   XAndI d imm -> aluRI 4 d imm

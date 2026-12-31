@@ -34,6 +34,7 @@ data A64Inst
   | AAndI A64Reg A64Reg Int | AOrrI A64Reg A64Reg Int
   | AEorI A64Reg A64Reg Int | AAndsI A64Reg A64Reg Int
   | ACmp A64Reg A64Reg | ACmpI A64Reg Int
+  | ACCmp A64Reg A64Reg Int Cond
   | ACSet A64Reg Cond | ACSel A64Reg A64Reg A64Reg Cond
   | AMul A64Reg A64Reg A64Reg | ASMulH A64Reg A64Reg A64Reg
   | AMSub A64Reg A64Reg A64Reg A64Reg
@@ -45,6 +46,8 @@ data A64Inst
   | ACLZ A64Reg A64Reg | ARBIT A64Reg A64Reg
   -- Memory width in bits, transfer register, base, byte offset.
   | ALoad Int A64Reg A64Reg Int | AStore Int A64Reg A64Reg Int
+  -- Physical-only. The final register is an X index scaled by the width.
+  | ALoadIdx Int A64Reg A64Reg A64Reg | AStoreIdx Int A64Reg A64Reg A64Reg
   | ALdp A64Reg A64Reg A64Reg Int | AStp A64Reg A64Reg A64Reg Int
   | ALdpPost A64Reg A64Reg A64Reg Int | AStpPre A64Reg A64Reg A64Reg Int
   | AFMov A64Reg A64Reg
