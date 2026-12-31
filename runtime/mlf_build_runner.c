@@ -110,11 +110,9 @@ static FILE *open_file(const char *path, const char *mode) {
     FILE *f=p && m ? _wfopen(p,m) : NULL; free(w); free(p); free(m); return f;
 }
 static double now(void) { return (double)GetTickCount64()/1000.0; }
-static void pause_loop(void) { Sleep(5); }
 #else
 static FILE *open_file(const char *path, const char *mode) { return fopen(path,mode); }
 static double now(void) { struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&t)) abort(); return (double)t.tv_sec+(double)t.tv_nsec/1e9; }
-static void pause_loop(void) { struct timespec t={0,5000000}; nanosleep(&t,NULL); }
 #endif
 static void free_plan(struct plan *p) {
     for(size_t i=0;i<p->count;++i) { free(p->tasks[i].argv); free(p->tasks[i].dependencies); free(p->tasks[i].dependency_ids); }
@@ -283,7 +281,7 @@ static int execute(struct plan *p,const char *result) {
 #ifndef _WIN32
     signal(SIGHUP,on_signal); signal(SIGPIPE,SIG_IGN);
 #endif
-    double start=now(),sampled=start-1; size_t running=0,maximum=0,remaining=p->count; int failure=0; uint64_t aggregate_peak=0; int woke=0;
+    double start=now(),sampled=start-1; size_t running=0,maximum=0,remaining=p->count; int failure=0; uint64_t aggregate_peak=0;
     while(remaining) {
 #ifdef _WIN32
         int owner_gone=WaitForSingleObject(owner,0)!=WAIT_TIMEOUT;
@@ -293,16 +291,15 @@ static int execute(struct plan *p,const char *result) {
         if(!failure && (interrupted || owner_gone)) failure=interrupted ? 128+interrupted : 125;
         if(running && now()-sampled>=0.05) { uint64_t memory=sample_memory(p); if(memory>aggregate_peak) aggregate_peak=memory; sampled=now(); }
         /* Observe all completed jobs before considering new launches. */
-        int progress=0;
         for(size_t i=0;i<p->count;++i) {
             struct task *t=p->tasks+i;
             if(t->state!=RUNNING) continue;
             if(poll_task(t)) {
-                t->finished=now()-start; --running; --remaining; ++progress;
+                t->finished=now()-start; --running; --remaining;
                 t->state=t->exit_code ? FAILED : SUCCEEDED;
                 if(t->exit_code && !failure) failure=t->exit_code;
             } else if(!failure && now()-start-t->started>=(double)t->timeout) {
-                t->exit_code=124; t->state=FAILED; failure=124; ++progress;
+                t->exit_code=124; t->state=FAILED; failure=124;
             }
         }
         if(failure) {
@@ -317,7 +314,7 @@ static int execute(struct plan *p,const char *result) {
 #endif
                 if(live) {
                     int timeout=t->state==FAILED && t->exit_code==124;
-                    cancel_task(t); while(!poll_task(t)) pause_loop();
+                    cancel_task(t); while(!poll_task(t)) mlf_ps_wait_ready(-1.0,&t->native);
                     t->exit_code=timeout ? 124 : 125; t->state=timeout ? FAILED : CANCELLED;
                     t->finished=now()-start; --remaining; --running;
                 }
@@ -339,7 +336,7 @@ static int execute(struct plan *p,const char *result) {
             t->started=now()-start;
             int code=launch(p,t);
             if(code) { t->exit_code=code; t->state=FAILED; t->finished=now()-start; --remaining; failure=code; break; }
-            t->state=RUNNING; ++running; ++progress; if(running>maximum) maximum=running;
+            t->state=RUNNING; ++running; if(running>maximum) maximum=running;
         }
         if(remaining) {
             double deadline=sampled+0.05;
@@ -349,7 +346,7 @@ static int execute(struct plan *p,const char *result) {
                 double task_deadline=start+t->started+(double)t->timeout;
                 if(task_deadline<deadline) deadline=task_deadline;
             }
-            woke=mlf_ps_wait_ready(deadline,woke && !progress);
+            mlf_ps_wait_ready(deadline,NULL);
         }
     }
 #ifdef _WIN32

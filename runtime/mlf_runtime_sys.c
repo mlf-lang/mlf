@@ -22,6 +22,7 @@
 #define MLF_PROCESS_SUPERVISOR_IMPLEMENTATION
 #endif
 #include "mlf_process_supervisor.h"
+#include "mlf_reactor.h"
 #include "mlf_completion.h"
 _Static_assert(sizeof(MlfCompletionStatus) == sizeof(int), "completion status ABI");
 
@@ -219,12 +220,7 @@ static uint64_t async_clock_ms(void) {
 }
 static void async_pause_ms(uint32_t milliseconds) {
     if (milliseconds > 1000) fail("async host pause exceeds 1000 milliseconds");
-#ifdef _WIN32
-    Sleep(milliseconds);
-#else
-    struct timespec delay = { milliseconds / 1000, (long)(milliseconds % 1000) * 1000000 };
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
-#endif
+    mlf_rx_pause(milliseconds);
 }
 #include "mlf_process_binding.h"
 
