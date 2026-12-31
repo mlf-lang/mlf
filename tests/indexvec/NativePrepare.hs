@@ -2,6 +2,7 @@
 
 module NativePrepare (run, main) where
 
+import qualified Bootstrap.CrateCodegen as Cache
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
@@ -53,10 +54,13 @@ import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
-import Control.Exception (SomeException, evaluate, try)
+import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
-import Data.List (isInfixOf)
+import Data.List (foldl', isInfixOf)
 import qualified MLF.Host.Base as H
+import qualified MLF.Primitive as P
+import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import System.IO (hClose, openBinaryTempFile)
 
 checked :: T.Either H.String a -> IO a
 checked (T.Right result) = pure result
@@ -123,6 +127,8 @@ run :: IO ()
 run = do
   caseSwitches
   callbackKeys
+  callbackCache
+  doublePrimitives
   let int = T.XCon "Int" []
       unit = T.XCon "()" []
       ioUnit = T.XCon "IO" [unit]
@@ -545,13 +551,118 @@ checkCaseLayouts = do
     (tag, trap, _, _) <- lower [0, 1] families indices False
     assert "unknown, mixed and partial families retain checked failure" (tag && trap)
 
+-- Exercise untyped Core directly: a source type error would never reach
+-- lowering. In particular a use-site hint must not license an unchecked load.
+doublePrimitives :: IO ()
+doublePrimitives = do
+  let x = T.XName 1 "x"
+      v = IR.CVar x
+      one = IR.CDouble 1
+      bad = IR.CString "bad"
+      prim op = IR.mkApp (IR.CPrim op)
+      plus a b = prim T.PAddDouble [a, b]
+      root a = prim T.PSqrtDouble [a]
+      convert a = prim T.PIntToDouble [a]
+      bits a = prim T.PDoubleToBits [a]
+      branch a b = prim T.PIfThenElse [prim T.PLtDouble [a, b], IR.CInt 1, IR.CInt 0]
+      lower expr = do
+        let facts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1 SH.HintDouble)
+            body = N.prepareBody expr M.empty [] facts N.emptyBindings
+            collect decls acc fn = do
+              NCG.validate decls fn
+              T.Right (fn : acc)
+        Lower.Lowered fs _ _ _ <- checked (Lower.foldNative collect [] (N.PreparedNativeUnit body (N.FusedEntry False)))
+        pure [op | LowFunction _ _ _ _ blocks <- fs, LowBlock _ _ ops _ <- blocks, op <- ops]
+      calls sym ops = [() | LCall _ (LSymbol s) _ <- ops, H.unpack s == sym]
+      unknown = IR.CLet x IR.RepPtr bad (plus one v)
+      unboxed = IR.CLet x IR.RepDouble (plus one one) (plus v bad)
+  forM_ [plus one bad, plus bad one, unknown, unboxed, branch one bad, prim T.PEqDouble [bad, one]] $ \expr -> do
+    ops <- lower expr
+    assert "both Double operands must have independent evidence" (not (null (calls "mlf_prim2" ops)))
+  forM_ [plus one bad, plus bad one, branch one bad] $ \expr -> do
+    ops <- lower expr
+    assert "checked calls retain static Double operands" (null (calls "mlf_double" ops))
+  forM_ [convert bad, root bad, bits bad] $ \expr -> do
+    ops <- lower expr
+    assert "unknown unary operand retains its tag check" (not (null (calls "mlf_prim1" ops)))
+  let conflict = IR.CLam x IR.RepDouble (IR.CLam x IR.RepInt (IR.CLam x IR.RepDouble v))
+      declarations = SH.collectDeclaredReps (CF.conTable CF.emptyFacts) conflict
+  case IM.lookup (IR.xNameId x) declarations of
+    T.Just IR.RepDouble -> fail "a third declaration restored a conflicting Double proof"
+    _ -> pure ()
+  let alt pat = IR.CoreAlt pat (root v)
+      def = T.XDefaultPattern T.Nothing
+      typed = IR.CLam x IR.RepDouble
+      plain = IR.CLam x IR.RepPtr
+      as = IR.CCase bad (T.Just x) IR.RepPtr [alt def]
+      wildcard = IR.CCase bad T.Nothing IR.RepPtr [alt (T.XDefaultPattern (T.Just x))]
+      patternVar = IR.CCase v T.Nothing IR.RepPtr [alt (T.XConstructorPattern "Unknown" [T.Just x])]
+      declarationsOf = SH.collectDeclaredReps (CF.conTable CF.emptyFacts)
+  forM_ [typed (plain v), plain (typed v), typed (IR.CLet x IR.RepPtr bad (root v)), typed as, typed wildcard, typed patternVar] $ \expr ->
+    case IM.lookup (IR.xNameId x) (declarationsOf expr) of
+      T.Just IR.RepPtr -> pure ()
+      _ -> fail "a shadowed binder kept an unrelated representation"
+
+  let f = T.XName 2 "worker"
+      field = T.XName 3 "field"
+      plan rep expr =
+        let fn = A.WorkerFunction [x] expr [] (S.singleton x) (A.EntryDemand [x] True)
+            fs = M.fromList IR.compareXName [(f, fn)]
+            facts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.fromList [(1, SH.HintDouble), (3, SH.HintDouble)])
+            term = IR.CLet f IR.RepPtr (IR.CLam x rep expr) (IR.CApp (IR.CVar f) one)
+            tags = M.fromList H.v_compareString [("Cell", (0, 1))]
+            W.PrivatePlan entries _ = W.planPrivate (N.FusedEntry False) tags tags IM.empty facts IS.empty IS.empty IM.empty IM.empty fs term
+         in IM.lookup (IR.xNameId f) entries
+      unboxed rep = case plan rep (root v) of
+        T.Just entry -> case W.peParams entry of
+          [W.PUnboxedDouble _ _] -> True
+          _ -> False
+        _ -> False
+      ret = prim T.PIfThenElse [IR.CBool True, root v, v]
+      returnsDouble rep = case plan rep ret of
+        T.Just entry -> case W.peReturn entry of W.RetDouble -> True; _ -> False
+        _ -> False
+      readField = IR.CCase v T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "Cell" [T.Just field]) (root (IR.CVar field))]
+  assert "only a declared strict parameter has a private Double slot" (unboxed IR.RepDouble && not (unboxed IR.RepPtr))
+  assert "a use-site hint cannot justify a Double return" (returnsDouble IR.RepDouble && not (returnsDouble IR.RepPtr))
+  case plan IR.RepPtr readField of
+    T.Just entry -> assert "a use-site hint cannot unbox a polymorphic field" (not (any (sameType LF64) (W.peArgTypes entry)))
+    _ -> fail "missing private product worker"
+  let workerTerm = IR.CLet f IR.RepPtr (plain (root v)) (IR.CApp (IR.CVar f) bad)
+  checkedWorker <- lower workerTerm
+  assert "a private raw worker retains the checked primitive" (not (null (calls "mlf_prim1" checkedWorker)))
+  let sumExpr = plus (root one) (convert (IR.CInt 9007199254740993))
+  forM_ [bits sumExpr, branch sumExpr one, prim T.PEqDouble [one, sumExpr]] $ \expr -> do
+    ops <- lower expr
+    assert "nested saturated arithmetic stays scalar through its consumer" $
+      length [() | LBin _ LF64 LFAdd _ _ <- ops] == 1
+        && length [() | LUnary _ LF64 LFSqrt _ <- ops] == 1
+        && length (calls "mlf_int_to_double" ops) == 1
+        && all (\sym -> null (calls sym ops)) ["mlf_double", "mlf_prim1", "mlf_prim2"]
+
+  let depth = 50000 :: Int
+      chain = foldl' (\a _ -> plus a one) one [1 .. depth]
+  deep <- lower (bits chain)
+  assert "deep Double spine lowers without boxing intermediates" $
+    length [() | LBin _ LF64 LFAdd _ _ <- deep] == depth
+      && null (calls "mlf_double" deep)
+  fallback <- lower (foldl' (\a _ -> root a) bad [1 .. depth])
+  assert "a missing leaf proof keeps every check on the deep spine" $
+    length (calls "mlf_prim1" fallback) == depth
+
+  conversions <- lower (foldl' (\a _ -> convert (bits a)) one [1 .. depth])
+  assert "alternating intToDouble and doubleToBits use the explicit stack" $
+    length (calls "mlf_box_int64" conversions) == depth
+      && length (calls "mlf_int_to_double" conversions) == depth
+      && null (calls "mlf_prim1" conversions)
+
 -- Code sharing must not identify independent environments, hints or workers.
 callbackKeys :: IO ()
 callbackKeys = do
   let [a, b, c, d, f, g] = [T.XName i "local" | i <- [1 .. 6]]
       worker captures = A.WorkerFunction [d] (IR.CVar d) captures S.empty (A.EntryDemand [] True)
       table = M.fromList IR.compareXName [(f, worker [c]), (g, worker [])]
-      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty
+      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty IM.empty
       ctx = Closure.Context table IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
       key flags names param expr = case Lower.callbackKey ctx flags names param expr of
         T.Nothing -> Nothing
@@ -573,6 +684,82 @@ callbackKeys = do
     key [] [] T.Nothing (IR.CDouble (-0.0)) /= key [] [] T.Nothing (IR.CDouble 0.0)
   assert "budget rejects large trees" $
     key [] [] T.Nothing (foldl IR.CApp (IR.CPrim T.PAddInt) (replicate 32 (IR.CInt 1))) == Nothing
+
+  -- Drive both registrations through the same unit's cache and inspect
+  -- each callback separately, in both orders, for arguments and captures.
+  let reps = IM.fromList [(1, IR.RepDouble), (2, IR.RepPtr)]
+      unit = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty reps
+      local = Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts unit
+      register captured x =
+        let rhs = IR.CApp (IR.CPrim T.PSqrtDouble) (IR.CVar x)
+         in if captured then Lower.callback local [x] (T.Just d) rhs else Lower.callback local [] (T.Just x) rhs
+  forM_ [False, True] $ \captured ->
+    forM_ [[a, b], [b, a]] $ \order -> do
+      let emit _ = mapM_ (register captured) order >> Build.close (LRet [])
+      (_, supply@(Closure.Supply _ jobs _ _ _ _)) <- checked (Closure.entryFunction "register" False [] [] emit Closure.initial)
+      assert "distinct callback representations never share code" (length jobs == 2)
+      forM_ (zip order (reverse jobs)) $ \(arg, Closure.Job name args body) -> do
+        (LowFunction _ _ _ _ blocks, _) <- checked (Closure.entryFunction name False args [LGc] body supply)
+        let ops = concat [xs | LowBlock _ _ xs _ <- blocks]
+            checks = [() | LCall _ (LSymbol s) _ <- ops, H.unpack s == "mlf_prim1"]
+            roots = [() | LUnary _ LF64 LFSqrt _ <- ops]
+        assert "callback selects checks by its own slot" $
+          if IR.xNameId arg == IR.xNameId a then length roots == 1 && null checks else null roots && length checks == 1
+
+-- Native counterpart of OptimizationLLVM's checked Pair identities. XElim
+-- also gives a legal Int argument whose binder still erases to RepPtr.
+callbackCache :: IO ()
+callbackCache = do
+  let int = T.XCon "Int" []
+      bool = T.XCon "Bool" []
+      tv = T.XTyVar 1142
+      poly = T.XForall tv int (T.XVar tv)
+      decl = T.DataDecl "Pair" ["a", "b"] [T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"]]
+      pair result first second =
+        let fn (ty, _) = T.XArrow ty (result ty)
+            lam i (ty, body) = let n = T.XName i "x" in T.XAbs n ty (body (T.XVarTerm n))
+            ctor = T.XConstructor "Pair" [fn first, fn second]
+         in T.XWithData [decl] (T.XApp (T.XApp ctor (lam 1140 first)) (lam 1141 second))
+      identities ty = pair id (int, id) (ty, id)
+      convert v = T.XApp (T.XPrimitive T.PDoubleToBits []) (T.XApp (T.XPrimitive T.PIntToDouble []) v)
+      conversions = pair (const int) (int, convert)
+      cold term count = do
+        c <- checked (Checked.check term)
+        k <- checked (LLVM.checkedInputKey False c)
+        unit <- LLVM.preparedNativeUnit <$> checked (LLVM.prepareChecked False c)
+        let collect _ acc (LowFunction n _ _ _ _) = T.Right (if take 13 (H.unpack n) == "mlf.callback." then acc + 1 else acc)
+        Lower.Lowered actual _ _ _ <- checked (Lower.foldNative collect (0 :: Int) unit)
+        assert ("cold callback count " ++ show (actual, count)) (actual == count)
+        N.NativeObject bytes _ _ <- checked =<< NCG.emitObject unit
+        digest <- P.byteArrayDigest bytes
+        pure (c, k, bytes, digest)
+      verify dir hit (term, _, bytes, digest) = do
+        let lower unit = if hit then fail "unexpected native cache miss" else NCG.emitObject unit
+        Cache.ObjectResult obj hash reused prepared _ _ _ <-
+          checked =<< Cache.emitCachedObject lower [] (H.literal (replicate 64 'a')) "callbacks" (H.literal dir) term
+        assert "native cache hit level" (reused == hit && not prepared)
+        assert "cached callback digest differs from cold" (hash == digest)
+        P.byteArrayEqual obj bytes >>= assert "cached callback object differs from cold"
+      comparePair shared a@(_, k, bs, _) b@(_, k', bs', _) = do
+        assert "native callback input keys" ((k == k') == shared)
+        same <- P.byteArrayEqual bs bs'
+        assert "native cold callback objects" (same == shared)
+        base <- getTemporaryDirectory
+        forM_ [(a, b), (b, a)] $ \(first, second) ->
+          bracket (openBinaryTempFile base "mlf-callbacks") (removeFile . fst) $ \(path, handle) -> do
+            hClose handle
+            let dir = path ++ ".cache"
+            bracket (createDirectory dir) (const (removeDirectoryRecursive dir)) $ \_ -> do
+              verify dir False first
+              verify dir shared second
+              verify dir True first
+              verify dir True second
+  ii <- cold (identities int) 1
+  ib <- cold (identities bool) 1
+  comparePair True ii ib
+  ci <- cold (conversions (int, convert)) 1
+  cp <- cold (conversions (poly, \v -> convert (T.XTypeApp v T.XElim))) 2
+  comparePair False ci cp
 
 checkTailPadding :: IO ()
 checkTailPadding = do
@@ -805,7 +992,7 @@ checkTailPadding = do
         _ -> fail ("missing lowered function " ++ label)
       emitProdPrivate rawFs targetName = do
         let entries = W.finalizePrivateEntries M.empty IS.empty IS.empty rawFs (IR.CInt 0) WW.emptyPlan
-            info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty entries IM.empty M.empty
+            info = Closure.UnitInfo IM.empty (A.letBodyDemands rawFs) M.empty entries IM.empty M.empty IM.empty
             ctx = Closure.Context rawFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts info
             decls = Lower.declarations ctx []
         case (M.lookup IR.compareXName targetName rawFs, IM.lookup (IR.xNameId targetName) entries) of
@@ -2295,7 +2482,7 @@ checkWaveB1Invariants = do
         sccFs = M.fromList IR.compareXName sccEntriesList
         sccPlan = W.finalizePrivateEntries M.empty IS.empty IS.empty sccFs (IR.CInt 0) WW.emptyPlan
         padSum = Std.foldlStrict (\acc (_, e) -> let s = acc + W.pePadGP e + Std.length (W.peArgTypes e) in seq s s) (0 :: H.Int) (IM.toList sccPlan)
-        sccInfo = Closure.UnitInfo IM.empty (A.letBodyDemands sccFs) M.empty sccPlan IM.empty M.empty
+        sccInfo = Closure.UnitInfo IM.empty (A.letBodyDemands sccFs) M.empty sccPlan IM.empty M.empty IM.empty
         sccCtx = Closure.Context sccFs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts sccInfo
     case (M.lookup IR.compareXName (sccName 0) sccFs, IM.lookup 871000 sccPlan) of
       (T.Just wf0, T.Just pe0) -> do
@@ -2472,7 +2659,7 @@ checkWaveB1Invariants = do
         prepN = 20000
         prepHalf :: Int
         prepHalf = 10000
-        prepInfo = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty
+        prepInfo = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty IM.empty
         prepCtx = Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry False) WW.emptyCodegenFacts prepInfo
         cap0 = mkName 980000 "cap0"
         cap1 = mkName 980001 "cap1"
@@ -2794,10 +2981,11 @@ checkWaveB1Invariants = do
           addD
             (IR.mkApp (IR.CVar g7f1) (replicate 7 (IR.CInt 1) ++ [IR.CDouble 0.5]))
             (IR.mkApp (IR.CVar np40) (replicate 4 (IR.CInt 1)))
-        doubleHints = IM.fromList [(IR.xNameId x, SH.HintDouble) | x <- fp1 : fp9 ++ f4]
-        mFacts = WW.CodegenFacts CF.emptyFacts IM.empty doubleHints
+        -- Supply the same declarations as the source-level MixedABI fixture.
+        def n gp fp rhs = (n, IR.RepPtr, IR.mkLam ([(x, IR.RepPtr) | x <- gp] ++ [(x, IR.RepDouble) | x <- fp]) rhs)
+        mCore = IR.CLetRec [def g7f1 gp7 [fp1] g7Body, def g2f9 gp2 fp9 g2Body, def np40 g4 [] np40Body, def np04 [] f4 np04Body] mRoot
         W.PrivatePlan mEntries _ =
-          W.planPrivate (N.FusedEntry False) M.empty M.empty IM.empty mFacts IS.empty IS.empty IM.empty IM.empty mFs mRoot
+          W.planPrivate (N.FusedEntry False) M.empty M.empty IM.empty WW.emptyCodegenFacts IS.empty IS.empty IM.empty IM.empty mFs mCore
         countTy target tys = length [() | t <- tys, sameType t target]
         shapeOf nid = case IM.lookup nid mEntries of
           T.Just pe -> Just (countTy LGc (W.peArgTypes pe), countTy LF64 (W.peArgTypes pe), W.pePadGP pe, W.pePadFP pe)

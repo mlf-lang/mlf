@@ -20,8 +20,12 @@ module Bootstrap.LLVM.ScalarHint
     copyHint,
     primitiveReturnHint,
     primitiveActionResultHint,
+    isDoubleOperandPrim,
     exprHint,
     collectCoreRepHints,
+    collectDeclaredReps,
+    declaredHints,
+    refineHints,
     inferErasedHintsWithConTable,
     inferErasedHints,
     canSkipWriteBarrier,
@@ -31,7 +35,6 @@ module Bootstrap.LLVM.ScalarHint
 where
 
 import qualified Bootstrap.IntMap as IM
-import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.RuntimeIR as IR
@@ -142,36 +145,6 @@ primitiveActionResultHint p =
     PUnsetEnv -> Just HintImmCtor
     PReleaseFileLock -> Just HintImmCtor
     _ -> Nothing
-
--- Record a binder hint with conflict detection: if the same identity is
--- ever seen twice with disagreeing hints, conservatively drop it.
-data HintAcc = HintAcc (IntMap ScalarHint) IntSet
-
-recordHint :: Int -> Maybe ScalarHint -> HintAcc -> HintAcc
-recordHint ident maybeHint acc@(HintAcc hints seen) =
-  case maybeHint of
-    Nothing ->
-      if IM.member ident hints
-        then
-          let hints' = IM.delete ident hints
-              seen' = IS.insert ident seen
-           in seq hints' (seq seen' (HintAcc hints' seen'))
-        else
-          if IS.member ident seen
-            then acc
-            else let seen' = IS.insert ident seen in seq seen' (HintAcc hints seen')
-    Just h ->
-      if IS.member ident seen
-        then case IM.lookup ident hints of
-          Nothing -> acc
-          Just old ->
-            if eqScalarHint old h
-              then acc
-              else let hints' = IM.delete ident hints in seq hints' (HintAcc hints' seen)
-        else
-          let hints' = IM.insert ident h hints
-              seen' = IS.insert ident seen
-           in seq hints' (seq seen' (HintAcc hints' seen'))
 
 -- Thin compatibility wrapper delegating directly to X.erase (eraseWithRep)
 -- and unit-level ConTable; production LLVM/Library paths read RuntimeRep
@@ -380,31 +353,55 @@ exprHint constructors families hints term =
 -- binders (CLam/CLet/CLetRec/CJoin/CJoinRec) plus ConTable constructor
 -- pattern field representations.
 collectCoreRepHints :: IR.ConTable -> IR.CoreExpr -> IntMap ScalarHint
-collectCoreRepHints conTable root =
+collectCoreRepHints conTable root = declaredHints (collectDeclaredReps conTable root)
+
+declaredHints :: IntMap IR.RuntimeRep -> IntMap ScalarHint
+declaredHints reps =
+  L.foldlStrict
+    ( \acc (ident, rep) -> case repToHint rep of
+        Just h -> IM.insert ident h acc
+        Nothing -> acc
+    )
+    IM.empty
+    (IM.toList reps)
+
+-- This table is indexed by identity across the whole unit. Even untyped
+-- binders must participate: a repeated id cannot name one definite slot.
+collectDeclaredReps :: IR.ConTable -> IR.CoreExpr -> IntMap IR.RuntimeRep
+collectDeclaredReps conTable root =
   let recordRep ident rep acc =
-        case repToHint rep of
-          Nothing -> acc
-          Just h -> recordHint ident (Just h) acc
+        if IM.member ident acc
+          then IM.insert ident IR.RepPtr acc
+          else IM.insert ident rep acc
+      optional acc binder = case binder of
+        Just n -> recordRep (X.nameId n) IR.RepPtr acc
+        Nothing -> acc
       bindPattern acc pat =
         case pat of
           XConstructorPattern cname fields ->
-            case IR.lookupConInfo conTable cname of
-              Nothing -> acc
-              Just info ->
-                L.foldlStrict
-                  ( \st (opt, rep) ->
-                      case opt of
-                        Nothing -> st
-                        Just n -> recordRep (X.nameId n) rep st
-                  )
-                  acc
-                  (L.zip fields (IR.conInfoFieldReps info))
+            let unknown = L.foldlStrict optional acc fields
+             in case IR.lookupConInfo conTable cname of
+                  Nothing -> unknown
+                  Just info ->
+                    let reps = IR.conInfoFieldReps info
+                     in if L.length fields /= L.length reps
+                          then unknown
+                          else
+                            L.foldlStrict
+                              ( \st (opt, rep) ->
+                                  case opt of
+                                    Nothing -> st
+                                    Just n -> recordRep (X.nameId n) rep st
+                              )
+                              acc
+                              (L.zip fields reps)
+          XDefaultPattern binder -> optional acc binder
           _ -> acc
       go acc work =
         seq
           acc
           ( case work of
-              [] -> case acc of HintAcc hints _ -> hints
+              [] -> acc
               term : rest ->
                 case term of
                   IR.CLam n rep body ->
@@ -427,14 +424,14 @@ collectCoreRepHints conTable root =
                         work' = L.foldr (\(_, _, rhs) w -> rhs : w) (body : rest) defs
                      in go acc' work'
                   IR.CJump _ args -> go acc (L.append args rest)
-                  IR.CCase scrut _ _ alts ->
-                    let acc' = L.foldlStrict (\st (IR.CoreAlt pat _) -> bindPattern st pat) acc alts
+                  IR.CCase scrut binder _ alts ->
+                    let acc' = L.foldlStrict (\st (IR.CoreAlt pat _) -> bindPattern st pat) (optional acc binder) alts
                         work' = L.foldr (\(IR.CoreAlt _ b) w -> b : w) rest alts
                      in go acc' (scrut : work')
                   IR.CApp f a -> go acc (f : a : rest)
                   _ -> go acc rest
           )
-   in go (HintAcc IM.empty IS.empty) [root]
+   in go IM.empty [root]
 
 -- Monomorphic Double-operand primitives (recovers HintDouble when a polymorphic
 -- constructor field like Pair Double Double is unpacked and used in Double math).
@@ -461,6 +458,16 @@ inferErasedHintsWithConTable ::
   IR.CoreExpr ->
   IntMap ScalarHint
 inferErasedHintsWithConTable conTable constructors families seedHints root =
+  refineHints (collectDeclaredReps conTable root) constructors families seedHints root
+
+refineHints ::
+  IntMap IR.RuntimeRep ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IntMap ScalarHint ->
+  IR.CoreExpr ->
+  IntMap ScalarHint
+refineHints declared constructors families seedHints root =
   let addHint ident mh hints =
         case mh of
           Nothing -> hints
@@ -471,9 +478,7 @@ inferErasedHintsWithConTable conTable constructors families seedHints root =
                 if eqScalarHint old h
                   then hints
                   else let next = IM.delete ident hints in seq next next
-      mergeSeeds base extra =
-        L.foldlStrict (\h (k, v) -> addHint k (Just v) h) base (IM.toList extra)
-      initialHints = mergeSeeds seedHints (collectCoreRepHints conTable root)
+      initialHints = L.foldlStrict (\h (k, rep) -> addHint k (repToHint rep) h) seedHints (IM.toList declared)
       go hints work =
         seq
           hints

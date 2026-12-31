@@ -304,6 +304,21 @@ testDoubleBits _ =
               )
         )
 
+-- Keep the lazy field shared through two uses and leave the losing
+-- branch untouched. Test conversion outside both the exact and tagged ranges.
+floatingOrder :: Int -> Double -> Double -> IO ()
+floatingOrder mode first second =
+  let value = addDouble (sqrtDouble second) (intToDouble 9007199254740993)
+   in if eqInt mode 27
+        then printInt (doubleToBits (addDouble first value))
+        else
+          if eqInt mode 28
+            then printInt (doubleToBits (addDouble first (mulDouble second second)))
+            else
+              if ltDouble first 0.0
+                then printInt (doubleToBits value)
+                else printInt (doubleToBits (addDouble first (intToDouble 4611686018427387905)))
+
 runMode :: Int -> IO ()
 runMode mode =
   if eqInt mode 0
@@ -391,4 +406,15 @@ runMode mode =
                                                                                                         else printInt (testRdUnknownOrder 2)
 
 main :: IO ()
-main = ioBind (getArg 0) (\arg -> runMode (readInt arg))
+main = do
+  arg <- getArg 0
+  let mode = readInt arg
+  if ltInt mode 27
+    then runMode mode
+    else
+      if eqInt mode 27
+        then floatingOrder mode (panic "fp-first") (panic "fp-second")
+        else
+          if eqInt mode 28
+            then floatingOrder mode 0.0 (sqrtDouble (intToDouble mode))
+            else floatingOrder mode 0.0 (panic "unused")

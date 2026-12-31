@@ -137,6 +137,7 @@ data PrivatePlanWithHints
       (IntMap PrivateEntry)
       (Map String [Bool])
       (IntMap SH.ScalarHint)
+      (IntMap IR.RuntimeRep)
 
 ppEntries :: PrivatePlan -> IntMap PrivateEntry
 ppEntries (PrivatePlan entries _) = entries
@@ -1651,7 +1652,7 @@ planPrivate ::
   PrivatePlan
 planPrivate entry tags families directDemands facts whnf excluded roots factories locals core =
   case planPrivateWithHints entry tags families directDemands facts whnf excluded roots factories locals core of
-    PrivatePlanWithHints entries canonicalRead _ -> PrivatePlan entries canonicalRead
+    PrivatePlanWithHints entries canonicalRead _ _ -> PrivatePlan entries canonicalRead
 
 planPrivateWithHints ::
   NativeEntry ->
@@ -1682,7 +1683,13 @@ planPrivateWithHints entry tags families directDemands facts whnf excluded roots
       lockedIds = IS.union excluded (IM.keysSet strictWrappers)
       blockedIds = IS.union excluded (IM.keysSet roots)
       tailGraph@(TailGraph arities _ _) = buildTailGraph IS.empty locals
-      ww0 = WW.planWorkerWrapperWithFacts facts tags families directDemands whnf excluded kernelIds exportIds locals core
+      scalars = WW.workerScalars facts tags families core
+      -- Native private signatures, CPR and parameter plans can remove
+      -- runtime checks. Only declared representations may seed that plan.
+      -- Keep use-site hints for optimizations outside the calling convention.
+      proven = SH.declaredHints (L.fst scalars)
+      planWith eff = WW.planWithScalars proven eff tags families directDemands whnf excluded kernelIds exportIds locals core
+      ww0 = planWith facts
       entries0 = finalizePrivateEntriesWith tailGraph tags blockedIds lockedIds locals core ww0
       tight0 = tightenLocals lockedIds entries0 locals
       hasNewStrictBits inferred =
@@ -1694,25 +1701,26 @@ planPrivateWithHints entry tags families directDemands facts whnf excluded roots
                     _ -> False
                in check bits decl
          in L.any strengthens (M.toList inferred)
-      (finalEntries, finalHints) =
+      finalEntries =
         if L.not isClosed
-          then (entries0, WW.wwpHints ww0)
+          then entries0
           else
             let inferredEval =
                   inferNativeFields True tags declaredFacts strictWrappers whnf roots factories arities tight0 core
              in if L.not (hasNewStrictBits inferredEval)
-                  then (entries0, WW.wwpHints ww0)
+                  then entries0
                   else
                     let effFacts = WW.CodegenFacts (CF.mergeFacts tags declaredFacts inferredEval) strictWrappers rawHints
-                        ww1 = WW.planWorkerWrapperWithFacts effFacts tags families directDemands whnf excluded kernelIds exportIds locals core
+                        ww1 = planWith effFacts
                         entries1 = finalizePrivateEntriesWith tailGraph tags blockedIds lockedIds locals core ww1
                      in if strictnessMonotonic entries0 entries1
-                          then (entries1, WW.wwpHints ww1)
-                          else (entries0, WW.wwpHints ww0)
+                          then entries1
+                          else entries0
       canonicalRead =
         if L.not isClosed
           then M.empty
           else
             let tightFinal = tightenLocals lockedIds finalEntries locals
              in inferNativeFields False tags declaredFacts strictWrappers whnf roots factories arities tightFinal core
-   in PrivatePlanWithHints finalEntries canonicalRead finalHints
+   in case scalars of
+        (declared, refined) -> PrivatePlanWithHints finalEntries canonicalRead refined declared

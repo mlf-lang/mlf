@@ -749,7 +749,7 @@ prB3c2StructuralChecks = do
             Prep.emptyBindings
             (Prep.FusedEntry False)
             stdFacts
-            (Closure.UnitInfo M.empty (error "unused") BM.empty M.empty M.empty BM.empty)
+            (Closure.UnitInfo M.empty (error "unused") BM.empty M.empty M.empty BM.empty M.empty)
         unshadowedScope = Closure.emptyScope
         shadowedScope = Closure.addLocal Closure.emptyScope (nm 85 "localDyn") (LReg 9) True
         sameNameDiffIdScope = Closure.addLocal Closure.emptyScope (nm 86 "g") (LReg 10) True
