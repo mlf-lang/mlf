@@ -450,7 +450,7 @@ call [the complete graph](../.github/workflows/native-qualification.yml) with
 `build_packages=false`, so they do not create or publish SDK archives. The
 qualification runs independently of the [PR gate](#reading-the-pr-gate).
 
-- Linux x64 and macOS ARM64 each execute all six full campaigns: `unit`,
+- Linux x64, Linux ARM64 and macOS ARM64 each execute all six full campaigns: `unit`,
   `packages`, `parity`, `backends` (executed as four disjoint shards `backends-shard-1` through `backends-shard-4` whose exact union over all 53 families / 541 cases / 599 rows is verified against `tests/test-catalog.json` before packaging), `port` and `self-host`.
 - The four checked port-preparation shards remain prerequisites of each port
   campaign. Native candidates, producer reports and original dependency receipts

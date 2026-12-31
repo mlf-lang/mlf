@@ -63,7 +63,7 @@ check('required-checks', () => {
     assert.equal(String(step.with['build-jobs']), '1');
     assert.equal(step.with.backend, 'mlf-ncg');
   }
-  for (const name of ['mac-prerequisites','linux-candidate']) {
+  for (const name of ['mac-prerequisites','linux-candidate','linux-arm64-candidate']) {
     const retained=actionSteps(job(qualify,name),'actions/upload-artifact').filter(step=>
       paths(step).includes('.mlf-build/prerequisites/compiler-tests/build-report.json'));
     assert.equal(retained.length,1,'Every platform retains its authenticated campaign-runner report');
@@ -240,13 +240,13 @@ check('bootstrap-checkpoints', () => {
   const receiver = './.github/actions/restore-bootstrap-checkpoint';
   const expectedGateNeeds = [
     'metadata', 'mac-bootstrap-manager', 'mac-bootstrap-root', 'mac-prerequisites',
-    'linux-candidate', 'mac-port-preparation', 'mac-port-preparation-tail', 'mac-port', 'mac-unit',
+    'linux-candidate', 'linux-arm64-candidate', 'mac-port-preparation', 'mac-port-preparation-tail', 'mac-port', 'mac-unit',
     'mac-tests', 'linux-port-preparation', 'linux-port', 'linux-tests', 'windows', 'benchmark-game',
   ];
   const verify = workflow => {
     const gate = job(workflow, 'qualification-gate');
     assert.deepEqual(new Set(list(gate.needs)), new Set(expectedGateNeeds));
-    assert.equal(list(gate.needs).length, 15);
+    assert.equal(list(gate.needs).length, expectedGateNeeds.length);
     assert.ok(!('mac-bootstrap' in workflow.jobs));
     assert.ok(!('mac-started' in workflow.jobs));
     assert.ok(!fs.existsSync('tools/release/wait-for-priority-jobs.sh'), 'legacy priority polling script must be removed');
@@ -305,6 +305,34 @@ check('bootstrap-checkpoints', () => {
     const linuxSeedUpload = actionSteps(linux, 'actions/upload-artifact')
       .find(step => step.with.name === 'windows-coff-seed-${{ github.run_attempt }}');
     assert.ok(linuxSeedUpload);
+    const arm = job(workflow, 'linux-arm64-candidate');
+    assert.deepEqual(arm.steps, linux.steps);
+    assert.equal(linux.env.PLATFORM, 'linux-x64');
+    assert.equal(arm.env.PLATFORM, 'linux-arm64');
+    assert.equal(arm['runs-on'], 'ubuntu-24.04-arm');
+    for (const step of [linuxEmit, linuxSeedUpload]) {
+      assert.equal(selected(step, {env: linux.env}), true);
+      assert.equal(selected(step, {env: arm.env}), false);
+    }
+    for (const name of ['linux-port-preparation', 'linux-port', 'linux-tests', 'linux-package']) {
+      const consumer = job(workflow, name);
+      assert.deepEqual(consumer.strategy.matrix.host, [
+        {platform: 'linux-x64', runner: 'ubuntu-24.04'},
+        {platform: 'linux-arm64', runner: 'ubuntu-24.04-arm'},
+      ]);
+      for (const host of consumer.strategy.matrix.host) {
+        const context = {matrix: {host}};
+        assert.equal(render(consumer['runs-on'], context), host.runner);
+        if (name === 'linux-package') {
+          const upload = actionSteps(consumer, 'actions/upload-artifact')[0];
+          assert.equal(render(upload.with.name, context), 'release-' + host.platform);
+        } else {
+          assert.ok(list(consumer.needs).includes('linux-arm64-candidate'));
+          const qualifyStep = actionStep(consumer, './.github/actions/posix-qualification');
+          assert.equal(render(qualifyStep.with.platform, context), host.platform);
+        }
+      }
+    }
     assert.equal(linuxSeedUpload.with['if-no-files-found'], 'error');
     assert.ok(steps(linux).indexOf(linuxEmit) < steps(linux).indexOf(linuxSeedUpload));
     assert.equal(linux.outputs['win64-seed-artifact-id'], '${{ steps.' + linuxSeedUpload.id + '.outputs.artifact-id }}');
@@ -418,7 +446,7 @@ check('bootstrap-checkpoints', () => {
       actionSteps(entry, 'actions/upload-artifact')
         .filter(step => !String(step.with?.name ?? '').includes('github.run_attempt'))
         .map(step => ({jobId, name: String(step.with?.name ?? ''), overwrite: step.with?.overwrite})));
-    assert.equal(fixedQualifyUploads.length, 12, 'expected 12 fixed-name uploads in native-qualification.yml');
+    assert.equal(fixedQualifyUploads.length, 14, 'expected 14 fixed-name uploads in native-qualification.yml');
     for (const upload of fixedQualifyUploads) {
       assert.equal(upload.overwrite, true, `${upload.jobId} upload ${upload.name} must set overwrite: true`);
     }

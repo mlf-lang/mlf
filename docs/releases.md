@@ -23,8 +23,9 @@ generational compact-GC runtime and no longer requires BDWGC (only GMP and
 ## Install a release
 
 The public release contains `mlf-VERSION-windows-x64.zip`,
-`mlf-VERSION-macos-arm64.tar.gz`, `mlf-VERSION-linux-x64.tar.gz`, and one
-`SHA256SUMS` file covering all three archives. Published assets and tags are
+`mlf-VERSION-macos-arm64.tar.gz`, `mlf-VERSION-linux-x64.tar.gz`,
+`mlf-VERSION-linux-arm64.tar.gz`, and one
+`SHA256SUMS` file covering all four archives. Published assets and tags are
 immutable. Download the archive matching the host and verify its checksum.
 
 Windows users extract the complete ZIP and, in PowerShell 7, run:
@@ -40,6 +41,10 @@ the runtime DLLs (historical `v0.3.0` archives also bundled BDWGC). Native
 linking needs a MinGW-targeting Clang. PowerShell is used by activation and
 build helpers; the compiler and manager are native `.exe` files and do not
 require WSL, Cygwin or an MSYS shell.
+
+Linux ARM64 builds (`linux-arm64`) target AArch64 on Ubuntu 24.04 (glibc
+2.39). Install `libgmp10` to run programs and `clang libgmp-dev pkg-config` to
+build them. Use the same tarball installation steps as Linux x64.
 
 Linux x64 builds (`linux-x64`) target Ubuntu 24.04 (glibc 2.39) and require the
 full cumulative `x86-64-v3` psABI (including v2 and v3 extensions such as `AVX2`,
@@ -88,14 +93,14 @@ leave Windows-only mode off. That run sets `build_packages=false`.
 The [CI policy](ci.md#complete-native-qualification)
 describes the platform coverage, benchmark inputs and performance gate.
 
-For a release on all three platforms, update `VERSION`,
+For a release on all four platforms, update `VERSION`,
 `libraries/mlf-foundation/Bootstrap/Version.hs`, the toolchain manifests,
 and `CHANGELOG.md`, then regenerate `mlf.lock` and commit the reviewed candidate.
 After its complete qualification passes, create the immutable annotated version
 tag. Dispatch **Native release** or **Cross-platform release** at that same tag,
 passing it as `tag`. The workflow checks that its own source SHA is the tagged
 commit, reruns complete qualification and Benchmark Game, then packages and
-relocates all three SDKs before publishing. Existing tags/releases/assets are
+relocates all four SDKs before publishing. Existing tags/releases/assets are
 never replaced; the workflow does not create tags. A change to
 `.github/release-request.json` alone no longer triggers publication.
 
@@ -109,7 +114,7 @@ gh workflow run platform-release.yml --repo mlf-lang/mlf \
 ```
 
 Validation checks out the dispatch's exact `github.sha`, runs every POSIX and
-Windows qualification and all three package relocation checks, and verifies
+Windows qualification and all four package relocation checks, and verifies
 the packaged commits. The publishing job is skipped. The final
 `validation-summary` artifact records the source, run and archive hashes. This
 mode never creates a release or changes a tag.

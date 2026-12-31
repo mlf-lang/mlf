@@ -87,7 +87,7 @@ if [ "$group" = source-smoke ]; then
   # Interpreting sources does not build native code or discover development libraries.
   case "$(uname -s):$(uname -m)" in
     Darwin:arm64) ;;
-    Linux:x86_64) ulimit -s unlimited ;;
+    Linux:x86_64|Linux:aarch64) ulimit -s unlimited ;;
     *) printf '%s\n' 'Unsupported native test host.' >&2; exit 2 ;;
   esac
 else

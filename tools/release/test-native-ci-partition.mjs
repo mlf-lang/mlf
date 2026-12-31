@@ -841,8 +841,9 @@ function verifyRoutineParallel(value) {
   });
 }
 function verifyInstall(value) {
-  inFixture(root=>{
-    const unpacked=path.join(root,'ghc-9.14.1-x86_64-unknown-linux');
+  for (const arch of ['x86_64', 'aarch64']) inFixture(root=>{
+    const staging='ghc-9.14.1-' + arch + '-unknown-linux';
+    const unpacked=path.join(root,staging);
     fs.mkdirSync(unpacked,{recursive:true}); fs.mkdirSync(path.join(root,'ghc/bin'),{recursive:true});
     fs.writeFileSync(path.join(unpacked,'configure'), '#!/bin/bash\nprintf \'%s\\0\' "$(($# + 1))" configure "$@" >&3\n');
     fs.chmodSync(path.join(unpacked,'configure'),0o755);
@@ -855,7 +856,9 @@ function verifyInstall(value) {
       assert.equal(selected(candidate,{steps:{prefix:{outputs:{hit}}}}),hit!=='true');
     }
     assert.ok(action.steps.indexOf(archive)<action.steps.indexOf(step));
-    const options={cwd:root,env:{RUNNER_TEMP:root,GITHUB_PATH:path.join(root,'path'),FIXTURE_GHC_VERSION:'9.14.1'},commands:['sudo','tar','make','python3']};
+    const STAGING=render(step.env.STAGING, {steps:{[archive.id]:{outputs:{staging}}}});
+    assert.equal(STAGING, staging);
+    const options={cwd:root,env:{STAGING,RUNNER_TEMP:root,GITHUB_PATH:path.join(root,'path'),FIXTURE_GHC_VERSION:'9.14.1'},commands:['sudo','tar','make','python3']};
     const calls=argvCalls(step,{},options);
     const installed=calls.findIndex(call=>JSON.stringify(call.argv)===JSON.stringify(['make','install']));
     const cleanup=calls.findIndex(call=>call.argv.includes('tools/release/cleanup-ghc-install.py'));

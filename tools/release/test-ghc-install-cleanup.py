@@ -18,6 +18,26 @@ cleanup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cleanup)
 
 
+class BindistTests(unittest.TestCase):
+    def test_linux_bindists(self):
+        for runner, cpu, digest in (
+            ("X64", "x86_64", "60f7ab75f28df892729fbaff3a54f58ee3ad7e731929f1b2f3eb0208f73de841"),
+            ("ARM64", "aarch64", "6aa27a377451851c851eefdd869e8f5a9217b02ce66c6ca9b418b72efee28427"),
+        ):
+            env = dict(os.environ, RUNNER_OS="Linux", RUNNER_ARCH=runner, RUNNER_TEMP="/tmp/runner")
+            pins = subprocess.check_output([sys.executable, str(HELPER), "--github-pin"], env=env, text=True)
+            data = dict(line.split("=", 1) for line in pins.splitlines())
+            self.assertEqual(data["digest"], digest)
+            self.assertEqual(data["staging"], f"ghc-9.14.1-{cpu}-unknown-linux")
+            self.assertTrue(data["url"].endswith(f"/ghc-9.14.1-{cpu}-deb12-linux.tar.xz"))
+            self.assertIn(f"-Linux-{runner}-", data["key"])
+        for system, runner in (("Linux", "X86"), ("Darwin", "ARM64")):
+            env = dict(os.environ, RUNNER_OS=system, RUNNER_ARCH=runner, RUNNER_TEMP="/tmp/runner")
+            result = subprocess.run([sys.executable, str(HELPER), "--github-pin"], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+
+
 class CleanupTests(unittest.TestCase):
     def setUp(self):
         # All writes/deletions are confined to this fresh, tiny test fixture.
