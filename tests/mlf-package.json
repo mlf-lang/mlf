@@ -145,7 +145,8 @@
         "Tests.PackageReleases": "Tests/PackageReleases.emlf",
         "Tests.PackageResolver": "Tests/PackageResolver.emlf",
         "Tests.Packages": "Tests/Packages.emlf",
-        "Tests.TargetDependencies": "Tests/TargetDependencies.emlf"
+        "Tests.TargetDependencies": "Tests/TargetDependencies.emlf",
+        "Tests.Toml": "Tests/Toml.emlf"
       }
     },
     "port": {

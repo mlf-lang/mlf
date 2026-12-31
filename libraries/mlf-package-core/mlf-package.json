@@ -46,7 +46,8 @@
       "Package.OS": "Package/OS.hs",
       "Package.Release": "Package/Release.hs",
       "Package.RuntimeLibs": "Package/RuntimeLibs.hs",
-      "Package.Scheduler": "Package/Scheduler.hs"
+      "Package.Scheduler": "Package/Scheduler.hs",
+      "Package.Toml": "Package/Toml.hs"
     }
   },
   "source-syntax": "shared-haskell-v1"

@@ -1107,6 +1107,11 @@
       "role": "implementation"
     },
     {
+      "module": "Package.Toml",
+      "path": "libraries/mlf-package-core/Package/Toml.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Package.Verification",
       "path": "libraries/mlf-developer-tools/Package/Verification.hs",
       "role": "implementation"
