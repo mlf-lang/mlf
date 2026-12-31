@@ -152,7 +152,7 @@ finishCheckedRootWith ::
   Either CompileError (Checked.CheckedTerm, XType)
 finishCheckedRootWith = finishCheckedRootHandling CompileError (CompileError Resolution E.nonGroundEvidenceMessage)
 
-finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do
+elaborateRootHandling issue nonGround groundOnly types datatypes constraints solved parameters = do
   rawEvidence <- E.resolveWithinHandling (issue Resolution) nonGround groundOnly types datatypes M.empty (C.skeleton constraints)
   evidence <-
     if Evidence.evidenceMapHasBinders rawEvidence
@@ -172,14 +172,17 @@ finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints
     L.mapLeft
       (issue Elaboration)
       (E.elaborateWithinIn types datatypes evidence solved M.empty (C.skeleton constraints))
-  let userType = E.schemeTypeIn types (C.generalization (C.skeleton constraints))
-      wrapped = L.foldr (\(name, ty) rest -> XAbs name ty rest) body parameters
+  Right (body, E.schemeTypeIn types (C.generalization (C.skeleton constraints)), C.eraseSourceWith evidence (C.skeleton constraints))
+
+finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do
+  (body, userType, source) <- elaborateRootHandling issue nonGround groundOnly types datatypes constraints solved parameters
+  let wrapped = L.foldr (\(name, ty) rest -> XAbs name ty rest) body parameters
       term = if L.null declarations then wrapped else XWithData declarations wrapped
       expected = L.foldr (\(_, ty) rest -> XArrow ty rest) userType parameters
       erased =
         L.foldr
           (\(name, _) rest -> IR.CLam name IR.RepPtr rest)
-          (C.eraseSourceWith evidence (C.skeleton constraints))
+          source
           parameters
   checked <- L.mapLeft (issue Verification) (check term)
   if L.not (T.alphaEq (Checked.typeOf checked) expected)

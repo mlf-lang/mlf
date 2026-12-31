@@ -107,6 +107,7 @@ module Bootstrap.Constraint
     buildInWithEvidence,
     ImportedDeclaration (..),
     startImportedGenerationWithCacheUsing,
+    startAndSolveImportedGenerationWithCacheUsing,
     generalize,
     withBindingRoot,
     buildUnder,
@@ -464,9 +465,9 @@ reserveIdentity =
 -- or frozen exports. Recursive assumptions contribute equalities only.
 -- Keep the surrounding unfinished graph unnormalized across this boundary.
 flushGeneration :: Generate ()
-flushGeneration = flushGenerationFor []
+flushGeneration = flushGenerationFor False []
 
-flushGenerationFor pending =
+flushGenerationFor useCatalog pending =
   let roots = concatMap (\(PendingRecursive _ _ bodies) -> map fst bodies) pending
    in WithCandidates
         ( \incremental (GraphSolver solveGraph continueGraph) memo cache state -> case state of
@@ -477,7 +478,7 @@ flushGenerationFor pending =
                     NoFlushCache -> solveGraph graph (reverse eqs) (reverse es)
                     FlushedSolver previous _ exports ->
                       continueGraph previous exports graph (reverse eqs) (reverse es)
-                  solved <- improveGraph continueGraph (memoFunDeps memo) roots (reverse es) initial
+                  solved <- improveGraph useCatalog continueGraph (memoFunDeps memo) roots (reverse es) initial
                   let nextGraph = Solver.solverGraph solved
                       nextCache =
                         if IM.size (G.nodes nextGraph) >= 256
@@ -486,7 +487,7 @@ flushGenerationFor pending =
                   Right ((), Generation nextGraph [] [], memo, nextCache)
                 else do
                   initial <- solveGraph graph (reverse eqs) (reverse es)
-                  solved <- improveGraph continueGraph (memoFunDeps memo) roots (reverse es) initial
+                  solved <- improveGraph useCatalog continueGraph (memoFunDeps memo) roots (reverse es) initial
                   finished <- Solver.finish solved
                   Right ((), Generation finished [] [], memo, NoFlushCache)
         )
@@ -724,12 +725,12 @@ generateAndSolveFileProgramUsing = generateAndSolveFileProgramWithDeps NoFunDeps
 
 generateAndSolveProgramWithDeps deps program = do
   constraints <- generateProgramWithUsing True (withFunDeps deps SeparateEnvironments) program
-  solved <- solveConstraintsWithDeps deps Solver.continueFileGraphPretty Solver.solveGeneratedPretty constraints
+  solved <- solveConstraintsWithDeps True deps Solver.continueFileGraphPretty Solver.solveGeneratedPretty constraints
   Right (constraints, solved)
 
 generateAndSolveFileProgramWithDeps deps pretty program = do
   (constraints, cache) <- generateUncheckedProgramWithCacheUsing pretty (withFunDeps deps (SharedEnvironments emptyScopeOwnerTable)) program
-  solved <- solveFileConstraintsWithDeps deps pretty cache constraints
+  solved <- solveFileConstraintsWithDepsUsing True deps pretty cache constraints
   Right (constraints, solved)
 
 generateUncheckedProgramWith memo program = generateUncheckedProgramWithUsing False memo program
@@ -949,25 +950,38 @@ startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence defi
         gen <- newNode (GGen (-1)) Nothing Flexible
         root <- newNode GBot (Just gen) Flexible
         setNode gen (Node (GGen root) Nothing Flexible)
-        let allocate d@(key, mode, _) = case mode of
-              CheckRecursive (SAnnotation [] _) -> do
-                graph <- getGraph
-                let first = advanceIdentity (G.nextId graph) 2
-                case tryEvidence first d of
-                  Just (rebuilt, width, kinds) ->
-                    if width >= 0
-                      then do
-                        name <- freshName key
-                        setGraph (G.mkGraph (G.nodes graph) (G.links graph) (advanceIdentity first width))
-                        return (ImportedEvidence key name rebuilt, kinds)
-                      else do
+        -- An evidence-only declaration allocates no graph nodes. Reserve
+        -- the same fresh name, two leading IDs and template width in order.
+        -- Flush the cursor before any graph declaration or continuation.
+        let reserve graph pending serial =
+              if pending
+                then setGraph (G.mkGraph (G.nodes graph) (G.links graph) serial)
+                else return ()
+            allocate graph pending serial acc remaining = case remaining of
+              [] -> do
+                reserve graph pending serial
+                return (reverse acc)
+              d@(key, mode, _) : rest -> case mode of
+                CheckRecursive (SAnnotation [] _) ->
+                  let first = advanceIdentity serial 2
+                      ordinary = do
+                        reserve graph pending serial
                         (n, binder, source, _) <- declareRecursive datatypes gen d
-                        return (ImportedGraph n binder source, [])
-                  Nothing -> do
-                    (n, binder, source, _) <- declareRecursive datatypes gen d
-                    return (ImportedGraph n binder source, [])
-              _ -> failGenerate "imported declaration requires closed annotation"
-        rows <- mapM allocate definitions
+                        next <- getGraph
+                        allocate next False (G.nextId next) ((ImportedGraph n binder source, []) : acc) rest
+                   in case tryEvidence first d of
+                        Just (rebuilt, width, kinds) ->
+                          if width >= 0
+                            then
+                              let next = advanceIdentity first width
+                                  name = XName serial (targetNameHint key)
+                                  row = (ImportedEvidence key name rebuilt, kinds)
+                               in seq next (allocate graph True next (row : acc) rest)
+                            else ordinary
+                        Nothing -> ordinary
+                _ -> failGenerate "imported declaration requires closed annotation"
+        initial <- getGraph
+        rows <- allocate initial False (G.nextId initial) [] definitions
         let imports = map fst rows
             kinds = concatMap snd rows
             graphBinding imported = case imported of
@@ -1036,6 +1050,16 @@ startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence defi
         proof <- edge (generalization continuation) root
         return (Typed gen (FRecursive [] continuation proof), imports, kinds)
     )
+
+-- Generate and solve in one scope. In particular, do not accept a memo
+-- here: a prefilled owner table can contain arbitrary tokens and rows.
+startAndSolveImportedGenerationWithCacheUsing pretty deps datatypes ids tryEvidence definitions inner = do
+  let memo = withFunDeps deps (BatchedEnvironments emptyScopeOwnerTable)
+  (result@(typed, _, _), Generation graph eqs es, cache) <-
+    startImportedGenerationWithCacheUsing pretty memo datatypes ids tryEvidence definitions inner
+  let constraints = Constraints graph typed (reverse eqs) (reverse es)
+  solved <- solveFileConstraintsWithDepsUsing True deps pretty cache constraints
+  Right (result, constraints, solved)
 
 generalize :: Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed
 generalize = generalizeWith Typed
@@ -2720,13 +2744,13 @@ inferRecursiveGroupsIn scopeRoot datatypes typeScope parent signedScope groups =
   return (scope, definitions)
 
 inferRecursiveGroupsTracking scopeRoot datatypes typeScope parent signedScope groups =
-  let build curRoot scope group = buildRecursiveGroupTracking curRoot datatypes typeScope scope parent group
-      plan curRoot scope group = planRecursiveGroupIn curRoot datatypes typeScope scope parent group
-      scoped group action =
-        if any (\(ref, _, _) -> isDeclarationRef ref) group
-          then withDeclarationScope action
-          else action
-      single curRoot scope group = scoped group (build curRoot scope group)
+  let plan curRoot scope group = planRecursiveGroupIn curRoot datatypes typeScope scope parent group
+      -- Only a fresh declaration scope excludes caller-supplied memo entries.
+      single curRoot scope group =
+        let build useCatalog = buildRecursiveGroupTracking useCatalog curRoot datatypes typeScope scope parent group
+         in if any (\(ref, _, _) -> isDeclarationRef ref) group
+              then withDeclarationScope (build True)
+              else build False
       step run (curRoot, scope, done) members = do
         (nextRoot, next, additions) <- run curRoot scope members
         return (nextRoot, next, append done additions)
@@ -2737,8 +2761,9 @@ inferRecursiveGroupsTracking scopeRoot datatypes typeScope parent signedScope gr
       runBatch curRoot scope batch =
         let sequential = foldM (step single) (curRoot, scope, []) batch
             together = do
-              pending <- mapM (\group -> scoped group (plan curRoot scope group)) batch
-              flushGenerationFor pending
+              -- closedRecursiveBatchIn admits only declaration groups.
+              pending <- mapM (\group -> withDeclarationScope (plan curRoot scope group)) batch
+              flushGenerationFor True pending
               (nextScope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch scope parent pending
               return (withFrozenSources exportEntries curRoot, nextScope, results)
          in case batch of
@@ -2983,12 +3008,12 @@ buildRecursiveGroup datatypes typeScope env parent definitions =
 buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn (WantedRoot root root False M.empty emptyFrozenSources)
 
 buildRecursiveGroupUnderIn scopeRoot datatypes typeScope env parent definitions = do
-  (_, scope, results) <- buildRecursiveGroupTracking scopeRoot datatypes typeScope env parent definitions
+  (_, scope, results) <- buildRecursiveGroupTracking False scopeRoot datatypes typeScope env parent definitions
   return (scope, results)
 
-buildRecursiveGroupTracking scopeRoot datatypes typeScope env parent definitions = do
+buildRecursiveGroupTracking useCatalog scopeRoot datatypes typeScope env parent definitions = do
   pending <- planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions
-  flushGenerationFor [pending]
+  flushGenerationFor useCatalog [pending]
   (scope, results, exportEntries) <- finishRecursiveGroupsWithExports G.materializeSolvedExportBatch env parent [pending]
   return (withFrozenSources exportEntries scopeRoot, scope, results)
 
@@ -3976,7 +4001,7 @@ depOrdinaryBinding graph children binding =
 -- Retain a unique expansion's context-only variables across solver rounds.
 -- There is no truncation: either drain the queue or report the exhausted
 -- allowance, even when the last batch did not emit any equations.
-depRound ds deps children initial holes previous =
+depRound useCatalog ds deps children initial holes previous =
   let graph = depGraph initial
       makeGoal (origin, gen, target, scope) =
         let goal = mapOptional (\(cls, args) -> DepGoal gen scope cls args) (depPredicate ds graph (DepRef target))
@@ -3986,31 +4011,52 @@ depRound ds deps children initial holes previous =
               DepQuantified -> Nothing
               DepParameter -> parameter
               DepPrefix -> parameter
-      visit seen expansions work queue = case queue of
+      index source bindings =
+        let instanceRow b = case depRole b of
+              InstanceEvidence -> depInstance ds source (depBindingType ds b)
+              _ -> Nothing
+            rows = mapMaybe instanceRow bindings
+            relevant = depReach ds source deps rows
+            byClass = foldlStrict (\m row@(c, _, _) -> M.insertWith compareString append c [row] m) M.empty rows
+            lookupClass cls =
+              if useCatalog
+                then reverse (M.findWithDefault compareString [] cls byClass)
+                else filter (\(c, _, _) -> eqString c cls) rows
+         in (relevant, lookupClass)
+      localInstance b = case depRole b of InstanceEvidence -> True; _ -> False
+      -- Only reached module scopes can share an index in this round.
+      -- Explicit rows and local instances never use the directory.
+      visit directory seen expansions work queue = case queue of
         [] -> Right (work, expansions)
-        goal@(DepGoal gen scope@(DepScope _ _ locals candidates) cls args) : rest -> do
+        goal@(DepGoal gen scope@(DepScope _ token locals candidates) cls args) : rest -> do
+          -- Charge the list spines before looking at any row or token.
+          charged <- depCharge (1 + length locals + length candidates) work
           let same (DepGoal _ other c _) = eqString cls c && depScopeEq scope other
               compareGoal other@(DepGoal _ _ _ ys) =
                 if same other && length args == length ys then Just (zip args ys) else Nothing
-              current = depGraph work
               rules = M.findWithDefault compareString [] cls deps
               allBindings = append locals candidates
               select role =
                 map (depBindingType ds) (filter (\b -> role (depRole b) && depOrdinaryBinding graph children b) allBindings)
               given = select (\r -> case r of GivenEvidence -> True; _ -> False)
               supers = mapIndexed (\i s -> (i, s)) (select (\r -> case r of SuperclassEvidence -> True; _ -> False))
-              available = select (\r -> case r of InstanceEvidence -> True; _ -> False)
-              instances = mapMaybe (depInstance ds current) available
-              relevant = depReach ds current deps instances
-              insts = filter (\(c, xs, _) -> eqString c cls && length xs == length args) instances
+              (nextDirectory, (relevant, lookupClass)) =
+                -- Public constraints need not define a token until depScopeEq.
+                if not useCatalog || token == (-1) || any localInstance locals
+                  then (directory, index (depGraph work) allBindings)
+                  else case IM.lookup token directory of
+                    Just cached -> (directory, cached)
+                    Nothing ->
+                      let entry = index graph candidates
+                       in (IM.insert token entry directory, entry)
+              insts = filter (\(_, xs, _) -> length xs == length args) (lookupClass cls)
               combine = depPair ds gen rules args
-          charged <- depCharge (1 + length allBindings) work
           if not (relevant cls)
-            then visit seen expansions charged rest
+            then visit nextDirectory seen expansions charged rest
             else do
               (checked, duplicate) <- depFind ds charged compareGoal seen
               if isJust duplicate
-                then visit seen expansions checked rest
+                then visit nextDirectory seen expansions checked rest
                 else do
                   (projected, givens) <- depGivenClosure ds gen checked supers given
                   let local = map snd (filter (\(c, ys) -> eqString c cls && length ys == length args) givens)
@@ -4032,8 +4078,8 @@ depRound ds deps children initial holes previous =
                         Just (_, saved) -> Right (searched, saved)
                         Nothing -> depChildren ds gen scope relevant args insts searched
                   let remembered = if null children then expansions else (goal, children) : expansions
-                  visit (goal : seen) remembered next (append children rest)
-   in visit [] [] initial (mapMaybe makeGoal holes)
+                  visit nextDirectory (goal : seen) remembered next (append children rest)
+   in visit IM.empty [] [] initial (mapMaybe makeGoal holes)
 
 -- Explicit frames replace, rather than extend, the current lexical givens.
 depHoles abstracted frame locals typed rest =
@@ -4135,14 +4181,14 @@ checkDepVolumes ds deps declared graph holes =
                 else seq con (seq next (visit next rest))
    in visit IM.empty (mapMaybe root holes)
 
-improveGraph continueGraph env roots steps solved = case env of
+improveGraph useCatalog continueGraph env roots steps solved = case env of
   NoFunDeps -> Right solved
   FunDepEnv ds deps candidates ->
     let declared = mapIndexed (\i (role, name, ty) -> DeclaredEvidenceBinding role (XName i name) ty) candidates
         holes = foldr (depHoles declared (-1) []) [] roots
         loop rounds fuel nodes expansions previous = do
           let initial = DepWork (Solver.solverGraph previous) [] fuel nodes
-          (DepWork graph equations remaining capacity, remembered) <- depRound ds deps (Solver.bindingChildren previous) initial holes expansions
+          (DepWork graph equations remaining capacity, remembered) <- depRound useCatalog ds deps (Solver.bindingChildren previous) initial holes expansions
           case equations of
             [] -> do
               when (rounds > 0) (checkDepVolumes ds deps declared (Solver.solverGraph previous) holes)
@@ -4183,7 +4229,9 @@ solveFileConstraintsWithCachePretty = solveFileConstraintsWithCacheUsing True
 solveFileConstraintsWithCacheUsing :: Bool -> FlushCache -> Constraints -> Either String Solver
 solveFileConstraintsWithCacheUsing = solveFileConstraintsWithDeps NoFunDeps
 
-solveFileConstraintsWithDeps deps pretty cache constraints = do
+solveFileConstraintsWithDeps = solveFileConstraintsWithDepsUsing False
+
+solveFileConstraintsWithDepsUsing useCatalog deps pretty cache constraints = do
   solved <- case cache of
     NoFlushCache ->
       (if pretty then Solver.solveFileGraphPretty else Solver.solveFileGraph)
@@ -4197,18 +4245,18 @@ solveFileConstraintsWithDeps deps pretty cache constraints = do
         (initialGraph constraints)
         (equalities constraints)
         (solveSteps constraints)
-  finishImproved (if pretty then Solver.continueFileGraphPretty else Solver.continueFileGraph) deps constraints solved
+  finishImproved useCatalog (if pretty then Solver.continueFileGraphPretty else Solver.continueFileGraph) deps constraints solved
 
-finishImproved continueGraph deps constraints solved = do
-  improved <- improveGraph continueGraph deps [skeleton constraints] (solveSteps constraints) solved
+finishImproved useCatalog continueGraph deps constraints solved = do
+  improved <- improveGraph useCatalog continueGraph deps [skeleton constraints] (solveSteps constraints) solved
   Solver.finishNormalized improved
 
-solveConstraintsUsing = solveConstraintsWithDeps NoFunDeps Solver.continueFileGraph
+solveConstraintsUsing = solveConstraintsWithDeps False NoFunDeps Solver.continueFileGraph
 
-solveConstraintsWithDeps deps continueGraph solveGraph constraints =
+solveConstraintsWithDeps useCatalog deps continueGraph solveGraph constraints =
   do
     solved <- solveGraph (initialGraph constraints) (equalities constraints) (solveSteps constraints)
-    finishImproved continueGraph deps constraints solved
+    finishImproved useCatalog continueGraph deps constraints solved
 
 eraseEvidence evidence typed = case IM.lookup (generalization typed) evidence of
   Nothing -> IR.CHole (generalization typed)

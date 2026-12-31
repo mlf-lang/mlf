@@ -2436,10 +2436,16 @@ slotPreparedWith references checked owners (PreparedGroup original members _ reg
       parameters = selectedContractIdsWith references scope owners members
       materialize i = mapEither (declName scope i,) (checkedBinding checked i)
   values <- traverseEither materialize parameters
-  let resolveCandidate (role, name, _) = do
-        i <- requireDecl scope name
+  -- One immutable directory, in authority order. Identity and readiness
+  -- are checked even when neither the scheme nor the protection is forced.
+  let admit role name i = do
         contract <- checkedBinding checked i
-        Right (i, (role, name, contractType contract))
+        Right (i, (role, name, contract))
+      resolveCandidate (role, name, _) = do
+        i <- requireDecl scope name
+        admit role name i
+      scheme (_, (role, name, c)) = (role, name, contractType c)
+      protectedName (_, (_, name, c)) = if contractProtected c then Just name else Nothing
   (ids, activeAuthority) <- case authority of
     Nothing -> Right ([], Nothing)
     Just (RootAuthority owner labels protected candidates _) -> do
@@ -2449,36 +2455,17 @@ slotPreparedWith references checked owners (PreparedGroup original members _ reg
           ensure (length entries == length candidates) "definition candidate inventory changed"
           traverseEither
             ( \((role, i), (expected, name, _)) -> do
+                let actual = declName scope i
                 ensure
-                  ( Evidence.sameRole role expected
-                      && eqString (declName scope i) name
-                  )
+                  (Evidence.sameRole role expected && eqString actual name)
                   "definition candidate identity changed"
-                contract <- checkedBinding checked i
-                Right (i, (role, declName scope i, contractType contract))
+                admit role actual i
             )
             (zip entries candidates)
         _ -> traverseEither resolveCandidate candidates
-      flags <-
-        traverseEither
-          ( \(i, candidate) ->
-              mapEither
-                ( \c ->
-                    if contractProtected c then Just (case candidate of (_, n, _) -> n) else Nothing
-                )
-                (checkedBinding checked i)
-          )
-          resolved
       Right
         ( map fst resolved,
-          Just
-            ( RootAuthority
-                owner
-                labels
-                protected
-                (map snd resolved)
-                (mapMaybe (\x -> x) flags)
-            )
+          Just (RootAuthority owner labels protected (map scheme resolved) (mapMaybe protectedName resolved))
         )
   (mutualIds, mutual) <- case activeAuthority of
     Just _ -> Right ([], Nothing)

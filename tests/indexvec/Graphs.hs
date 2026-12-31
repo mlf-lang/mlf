@@ -5344,6 +5344,8 @@ applicationPatternChecks = do
           encoded (W.encode W.defaultLimits 8 [Structure.toXTerm sealed])
   ordinaryOperand <- close Inference.prepareGroundImport 2
   forwardedOperand <- close Inference.prepareGroundApplication 1
+  deferredOperand <- close Inference.GroundDeferred 1
+  check "deferred function prepares the same closed operand" forwardedOperand deferredOperand
   check "forward closed operands with the ordinary quantified proof bytes" ordinaryOperand forwardedOperand
   do
     let v n=T.XVar(T.XTyVar n)
@@ -5367,6 +5369,10 @@ applicationPatternChecks = do
       newTerm<-right (Inference.groundSeal st term)
       oldBytes<-encoded (W.encode W.defaultLimits 8 [Structure.toXTerm oldTerm])
       newBytes<-encoded (W.encode W.defaultLimits 8 [Structure.toXTerm newTerm])
+      (lazyTerm, _, lazyState) <- right (infer n Inference.GroundDeferred)
+      sealed <- right (Inference.groundSeal lazyState lazyTerm)
+      deferredBytes <- encoded (W.encode W.defaultLimits 8 [Structure.toXTerm sealed])
+      check "deferred values and second operands preserve ground proofs" oldBytes deferredBytes
       check "nested callback inference preserves exact ground evidence bytes" oldBytes newBytes
   env <- right (Open.environment [])
   forM_ bodies $ \xs -> do
@@ -5861,6 +5867,170 @@ namedScriptImportChecks = do
       check "named script preserves ordinary type diagnostics" (H.unpack expected) (H.unpack actual)
     _ -> fail "a boolean is not callable"
 
+indexedBoundaryChecks = do
+  let slot = V.fromInt
+      int = T.XCon "Int" []
+      open = T.XVar (T.XTyVar 0)
+      row i n = (slot i,n,int)
+      a = row 4 "aa"
+      b = row 9 "bb"
+      literal = T.SIntLit 42
+      rejected label result = case result of
+        T.Left _ -> pure ()
+        T.Right _ -> fail label
+      reason label expected result = case result of
+        T.Left message -> check label expected (H.unpack message)
+        T.Right _ -> fail label
+      checked (T.Left message) = fail (H.unpack message)
+      checked (T.Right value) = pure value
+  env <- checked (Open.environment [])
+  let direct ps = ImportedRoot.openIndexed T.NoFunDeps False env ps []
+      duplicate = [a,row 4 "bb"]
+  rejected "unused duplicate slot" (direct duplicate literal)
+  rejected "read duplicate slot" (direct duplicate (T.SGlobal (slot 4) "aa"))
+  rejected "duplicate import name" (direct [a,row 9 "aa"] literal)
+  rejected "negative slot" (direct [row (-1) "aa"] literal)
+  (_,ps,_) <- checked (direct [b,a] (T.SGlobal (slot 4) "aa"))
+  check "unordered import names retain their order" ["bb","aa"] (map (H.unpack . X.nameHint . fst) ps)
+  let width = 8192
+      wide = [row i (Prim.textFromChars ("p" ++ show i)) | i <- [1..width]]
+  (_,many,_) <- checked (direct wide (T.SGlobal (slot width) "last"))
+  check "wide imported type environment" width (fromIntegral (length many))
+  rejected "open type at the end of a wide environment" (direct (wide ++ [(slot 0,"tail",open)]) literal)
+  let prepare xs = Inference.prepareIndexedGroupInWithNewtypes S.empty (T.Just env)
+        Surface.bindIndexedMembers xs [] [(slot 30,("entry",T.Nothing,literal))]
+  reason "open before tail" "inference dependency has an open type: a"
+    (prepare ((slot 0,"a",open) : error "tail"))
+  rejected "open before name" (prepare [a,(slot 1,error "name",open)])
+  reason "earlier conflict" "conflicting inference dependency scheme: b"
+    (prepare [row 0 "b",(slot 1,"b",T.XCon "Bool" []),(slot 2,"c",open)])
+  reason "equal duplicate scheme" "duplicate inference parameter" (prepare [a,row 9 "aa"])
+  forM_ [[a,b],[b,a]] $ \xs -> do
+    (types,_) <- checked (prepare xs)
+    check "both input orders retain distinct parameters" 2 (M.size types)
+
+dependencyScopeChecks = do
+  -- D a b | a -> b. Site 4 uses site 0's result as its determinant,
+  -- so it can only improve after the next graph solve.
+  let deps = T.FunDepEnv Data.emptyDataEnv (M.singleton "D" [([0],[1])]) []
+      site n =
+        [(n,T.Node (T.GGen (n+1)) (if n==0 then T.Nothing else T.Just 0) T.Flexible),
+         (n+1,T.Node (T.GCon "D" [if n==4 then 3 else n+2,n+3]) (T.Just n) T.Rigid),
+         (n+2,T.Node (T.GCon "Int" []) (T.Just n) T.Rigid),
+         (n+3,T.Node T.GBot (T.Just n) T.Flexible)]
+      graph = T.Graph (IntMap.fromList (concatMap site [0,4..28])) IntMap.empty 32
+      solve body = C.solveFileConstraintsWithDeps deps False C.NoFlushCache (T.Constraints graph body [] [])
+      pair x y = T.Typed 0 (T.FApply x y (error "edge") (error "edge"))
+      scoped token rows = T.FScopedEvidence (T.ResolvedCandidateEnvironment token rows)
+      at n token rows = T.Typed n (scoped token rows)
+      unused = T.QuantifiedWanted 4 (scoped (error "unused token") [])
+      exhausted x = limit (pair x (error "right"))
+      limit x = case solve x of
+        T.Left msg -> check "charge before scope inspection"
+          "functional dependency improvement work limit exceeded" (H.unpack msg)
+        T.Right _ -> fail "accepted excess dependency work"
+      million = replicate 1000000 (error "unused candidate")
+  case solve (pair (at 0 7 []) unused) of
+    T.Left msg -> fail (H.unpack msg)
+    T.Right _ -> pure ()
+  exhausted (at 0 7 million)
+  exhausted (at 0 (error "early token") million)
+  exhausted (T.Typed 0 (T.FWithGivens [error "unused local"] (scoped 7 million)))
+  let rule i from to = T.DeclaredEvidenceBinding T.InstanceEvidence (T.XName i "d")
+        (T.XCon "D" [T.XCon from [],T.XCon to []])
+      first = at 0 (error "unused first token")
+      flipTypes = [rule 1 "Int" "Bool",rule 2 "Bool" "Int"]
+      same = [rule 3 "Int" "Int"]
+      -- Explicit rows use -1. Local instances must bypass token 9,
+      -- without changing the previously observed empty module scope.
+      goals = [at 0 7 flipTypes,at 4 7 flipTypes,at 8 8 same,
+               T.Typed 12 (T.FEvidence flipTypes),T.Typed 16 (T.FEvidence same),
+               at 20 9 [],T.Typed 24 (T.FWithGivens same (scoped 9 [])),at 28 9 []]
+  forM_ [first [],pair (first []) unused] $ \body -> case solve body of
+    T.Left msg -> fail (H.unpack msg)
+    T.Right _ -> pure ()
+  limit (pair (first []) (at 8 8 million))
+  limit (pair (first [rule 1 "Bool" "Int"]) (at 8 8 million))
+  case solve (foldr1 pair goals) of
+    T.Left msg -> fail (H.unpack msg)
+    T.Right solved -> do
+      let result i = case Graph.tag (Graph.nodeAt (Solver.solverGraph solved) i) of
+            T.GBot -> "_"
+            T.GCon key [] -> H.unpack key
+            T.GTyCon key _ -> H.unpack key
+            _ -> error "unexpected determinant result"
+      check "module, explicit and local rules improve only their own goals"
+        ["Bool","Int","Int","Bool","Int","_","Int","_"] (map result [3,7..31])
+  generatedDependencyChecks
+
+-- Generate the holes, imports and owner tokens together. The type of
+-- chain connects the first output to the next determinant, so that the
+-- second instance can only fire after the first equation has been solved.
+generatedDependencyChecks = do
+  let checked (T.Left msg) = fail (H.unpack msg)
+      checked (T.Right result) = pure result
+      slot = V.fromInt
+      decl = T.DataDecl "D" ["a","b"] [T.ConstructorDecl "MkD" []]
+  ds <- checked (Data.validateDeclarations [decl])
+  let deps = T.FunDepEnv ds (M.singleton "D" [([0],[1])]) []
+      int = T.SCon "Int" []
+      bool = T.SCon "Bool" []
+      d x y = T.SCon "D" [x,y]
+      a = T.STVar "a"
+      b = T.STVar "b"
+      quantify x = T.SForall T.Flexible x T.SBottom
+      chain = quantify "a" (quantify "b" (T.SArrow (d int a) (T.SArrow (d a b) b)))
+      pick = quantify "a" (T.SArrow (d int a) a)
+      def name ty = (name,T.CheckRecursive (T.SAnnotation [] ty),T.CInt 0)
+      defs = [def "chain" chain,def "pick" pick,def "ib" (d int bool),
+              def "bi" (d bool int),def "ii" (d int int)]
+      ref n = (T.InstanceEvidence,T.DeclRef (slot n) "rule")
+      want owner rows = T.CWantedScope "D" (T.CandidateEnvironment (T.ModuleScope (slot owner)) (map ref rows))
+      flipD = want 0 [2,3]
+      same = want 1 [4]
+      explicit = T.CWantedRefs "D" [(T.InstanceEvidence,T.LexicalRef "local")]
+      given = T.CGivenScope ["local"] (want 2 [])
+      apply = T.CApp (T.CGlobal (slot 1) "pick")
+      chainD = T.CApp (T.CApp (T.CGlobal (slot 0) "chain") flipD) flipD
+      body = T.CLet "local" (T.CGlobal (slot 4) "ii")
+        (foldr (T.CLet "result") (apply flipD)
+          [chainD,apply same,apply (T.CWantedRefs "D" [ref 2]),apply explicit,apply given])
+      start = C.startAndSolveImportedGenerationWithCacheUsing True deps ds
+        (T.Just (map slot [0..4])) (\_ _ -> T.Nothing) defs
+      collect t = case C.form t of
+        T.FRecursive [] inner _ -> collect inner
+        T.FBinding _ x y _ -> collect x ++ collect y
+        T.FApply f x _ _ -> collect f ++ collect x
+        T.FApplySpine _ xs -> concatMap (collect . fst) xs
+        T.FScopedEvidence (T.ResolvedCandidateEnvironment token _) -> [(token,C.generalization t)]
+        T.FEvidence _ -> [(-1,C.generalization t)]
+        _ -> []
+  ((typed,_,_),_,solved) <- checked (start body)
+  let sites = collect typed
+      graph = Solver.solverGraph solved
+      output gen = case Graph.tag (Graph.nodeAt graph (Graph.genRoot graph gen)) of
+        T.GTyApp _ x -> case Graph.tag (Graph.nodeAt graph x) of
+          T.GCon name [] -> H.unpack name
+          T.GTyCon name _ -> H.unpack name
+          _ -> error "undetermined dependency output"
+        _ -> error "expected a generated dictionary"
+  case map fst sites of
+    [x,y,z,-1,-1,w,lastToken] -> do
+      check "generated token reuse and restoration" [x,x] [y,lastToken]
+      check "distinct module owners get distinct tokens" True
+        (x >= 0 && z >= 0 && w >= 0 && x/=z && z/=w && x/=w)
+    _ -> fail "unexpected generated dictionary scopes"
+  check "generated module, explicit, local and given improvements"
+    ["Bool","Int","Int","Bool","Int","Int","Bool"] (map (output . snd) sites)
+  -- A public memo may already contain a partial environment. Lexical
+  -- recursive groups inherit it, including at their intermediate flush.
+  let bad = T.ResolvedCandidateEnvironment (error "unused inherited token") []
+      memo = C.ImprovingEnvironments deps (T.ScopeOwnerTable IntMap.empty IntMap.empty (T.Just bad))
+      local = T.CWantedScope "D" (T.CandidateEnvironment T.GlobalScope [])
+      recursive = T.CRec [(T.LexicalRef "f",T.InferRecursive,local)] (T.CInt 0)
+  _ <- checked (C.startImportedGenerationWithCacheUsing True memo ds T.Nothing (\_ _ -> T.Nothing) [] recursive)
+  pure ()
+
 fileImportPrefixChecks = do
   let a = T.XTyVar 83
       identity = T.XForall a T.XBot (T.XArrow (T.XVar a) (T.XVar a))
@@ -5902,6 +6072,39 @@ fileImportPrefixChecks = do
     [("aa",True),("bb",True)] [(H.unpack (X.nameHint n),XT.alphaEq ty expected) |
       ((n,ty),(_,_,expected)) <- zip parameters imports]
   env <- checked (Open.environment [])
+  -- Indexed imports populate declaration slots, never the lexical scope.
+  let direct = ImportedRoot.openIndexed T.NoFunDeps False env imports []
+      use ref = T.SApp ref (T.SIntLit 42)
+  (_, indexed, term) <- checked (direct body)
+  check "indexed imports preserve names including the unused slot"
+    (map (X.nameId . fst) parameters) (map (X.nameId . fst) indexed)
+  check "indexed imports preserve the ordinary checked body"
+    (H.unpack (Pretty.prettyTerm actual)) (H.unpack (Pretty.prettyTerm term))
+  (_, _, bySlot) <- checked (direct (use (T.SGlobal (slot 9) "aa")))
+  (_, _, byHint) <- checked (direct (use (T.SGlobal (slot 9) "bb")))
+  check "the slot determines the value even if the hint names another import"
+    (H.unpack (Pretty.prettyTerm bySlot)) (H.unpack (Pretty.prettyTerm byHint))
+  case direct (use (T.SVar "aa")) of
+    T.Left reason -> check "an indexed import has no lexical alias" "unbound variable: aa" (H.unpack reason)
+    T.Right _ -> fail "a lexical read captured an indexed import"
+  (_, _, shadow) <- checked (direct (T.SLet "aa" (T.SIntLit 42) (T.SVar "aa")))
+  _ <- checked (XCheck.checkClosed shadow)
+  -- Only pick the Int dictionary. The unused Bool contract stays in the
+  -- interface, while the proof has exactly the erasure of a single value read.
+  let ds = [T.DataDecl "Dict" ["a"] [T.ConstructorDecl "MkDict" []]]
+      row i label ty = (slot i, label, T.XCon "Dict" [T.XCon ty []])
+      contracts = [row 4 "spare" "Bool", row 9 "selected" "Int"]
+      refs = [(T.InstanceEvidence, T.DeclRef i label) | (i, label, _) <- contracts]
+      wanted = T.SWantedScope "Dict" (T.CandidateEnvironment (T.ModuleScope (slot 0)) refs)
+      annotated expression = T.SAnn expression (T.SAnnotation [] (T.SCon "Dict" [T.SCon "Int" []]))
+  scope <- checked (Open.environment ds)
+  let resolve inner = checked (ImportedRoot.openIndexed T.NoFunDeps False scope contracts ds inner)
+  (_, ps, proof) <- resolve (annotated wanted)
+  (_, _, value) <- resolve (annotated (T.SGlobal (slot 9) "selected"))
+  check "the scope retains the unused contract" ["spare", "selected"] (map (H.unpack . X.nameHint . fst) ps)
+  check "dictionary search and the ordinary slot read agree" True (X.equalErased (X.erase proof) (X.erase value))
+  let selectedOnly = T.XEnv M.empty (M.fromList X.compareName (drop 1 ps))
+  _ <- checked (XCheck.inferWithData (Open.dataEnvironment scope) selectedOnly proof)
   fragment <- checked (Open.check env parameters actual)
   _ <- checked (Independent.checkClosed (Open.closedTerm fragment))
   forM_ [("swapped slots",rebuild (reverse slots) definitions),
@@ -8790,6 +8993,8 @@ main = do
   preparedPrefixControls
   checkedProjectionSpines
   fileImportPrefixChecks
+  indexedBoundaryChecks
+  dependencyScopeChecks
   namedScriptImportChecks
   declarationStampInventory
   liveDeclarationSpineChecks
@@ -10710,6 +10915,22 @@ applySpineR2ExtendedChecks = do
         _ -> error "P0-1: expected FRecursive [] wrapper from startImportedGenerationWithCacheUsing"
       importNameId (C.ImportedGraph _ (T.XName i _) _) = i
       importNameId (C.ImportedEvidence _ (T.XName i _) _) = i
+  -- The graph starts at 2. Each compact import reserves two leading IDs
+  -- and its width. A graph import (including negative width) consumes three.
+  let policy _ (key, _, _) = case H.unpack key of
+        "graph" -> T.Nothing
+        "fallback" -> T.Just (T.XCon "Int" [], -1, [])
+        "zero" -> T.Just (T.XCon "Int" [], 0, [])
+        _ -> T.Just (T.XCon "Int" [], 2, [])
+      keys = ["zero", "two", "graph", "more", "fallback", "last"]
+      row key = (key, T.CheckRecursive (T.SAnnotation [] (T.SCon "Int" [])), T.CInt 0)
+      describe d = (importNameId d, case d of C.ImportedGraph _ _ i -> Just i; _ -> Nothing)
+  ((_, mixed, _), C.Generation mixedGraph _ _, _) <-
+    checked (C.startImportedGenerationWithCacheUsing True batchedMemo dictDs
+      (T.Just (map slot [0..5])) policy (map row keys) (T.CInt 42))
+  check "compact import batches flush before graph rows and the final body"
+    ([(2,Nothing),(4,Nothing),(8,Just 9),(11,Nothing),(15,Just 16),(18,Nothing)],24)
+    (map describe mixed, Graph.nextId mixedGraph)
   -- Negative guards on sealed runner: reject InferRecursive and open SAnnotation
   case C.startImportedGenerationWithCacheUsing True batchedMemo dictDs (T.Just [slot 900]) (\_ _ -> T.Nothing)
         [("bad", T.InferRecursive, T.CInt 0)] (T.CInt 0) of

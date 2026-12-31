@@ -544,6 +544,67 @@ answer = loop 42
 """
     build('divergent', {'Divergent': divergent}, error='dictionary resolution reduction stack overflow:')
     require(not (root / 'divergent.mlfci').exists(), 'divergent unsigned contract was published')
+    # The list instance improves b via a -> b but cannot supply the final
+    # dictionary: D forces t = Box b. Both declaration orders must work.
+    box = 'instance C (Box Bool) Int Bool'
+    lists = 'instance forall x. C [x] Int Bool'
+    for order, first, second in [('box', box, lists), ('list', lists, box)]:
+        source = LIBERAL + f"""module Determine (answer) where
+import MLF.Primitive
+data Box a = Box a
+class C t a b | a -> b
+{first}
+{second}
+class D b t | b -> t
+instance D x (Box x)
+class Out a c | a -> c where {{ out :: a -> c }}
+instance (C t a b, D b t) => Out [a] Int where {{ out _ = 42 }}
+answer = out [42]
+"""
+        result(build('determine-' + order, {'Determine': source}), 'answer', 'Int')
+
+    # A deferred method reaches a later instance via an unsigned helper.
+    # Removing the provider must replay the original missing-instance error.
+    api = """module API where
+import MLF.Primitive
+class First a where { first :: a -> Int }
+class Second a where { second :: a -> Int }
+data Subject = Subject
+"""
+    impl = """module Impl where
+import MLF.Primitive
+import API
+helper x = second x
+instance First Subject where { first x = helper x }
+"""
+    consumer = """module Use (answer) where
+import MLF.Primitive
+import API
+import Impl ()
+answer = first Subject
+"""
+    modules = {'API': api, 'Impl': impl, 'Use': consumer}
+    provider = 'instance Second Subject where { second _ = 42 }\n'
+    result(build('later-provider', dict(modules, Impl=impl + provider)), 'answer', 'Int')
+    build('missing-provider', modules, error='API.Second API.Subject')
+
+    picks = """module Pick (answer) where
+import MLF.Primitive
+data A = A
+data B = B
+class Pick a where { choose :: a -> Int }
+instance Pick A where { choose _ = 0 }
+instance Pick B where { choose _ = 1 }
+class Give a where { give :: a }
+instance Give A where { give = A }
+instance Give B where { give = B }
+answer :: Int
+"""
+    build('ambiguous-choice', {'Pick': picks + 'answer = choose give\n'}, error='ambiguous uses')
+    # The local choice has an incompatible domain with either instance.
+    shadow = 'answer = let { choose x = 42 } in choose True\n'
+    result(build('local-choice', {'Pick': picks + shadow}), 'answer', 'Int')
+
     # Verify first-error precedence through the file/module compilation path too.
     build('first-error-cross-method-crate', {'Cross': """module Cross (answer) where
 import MLF.Primitive

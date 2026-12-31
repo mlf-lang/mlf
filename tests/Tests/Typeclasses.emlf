@@ -61,10 +61,16 @@ typeclassCases :: [(String, A.Test ())]
 typeclassCases = overlapDiagnosticOrder : H.append derivingViaTests (H.append singleParameterTests (H.append multiParameterTests (H.append classKindInferenceTests constrainedMethodTests)))
 
 overlapDiagnosticOrder :: (String, A.Test ())
-overlapDiagnosticOrder = rejects "overlap diagnostics follow the first declaration"
-  (H.append inspectClass (H.append "class Probe a where { probe :: a -> Bool }; "
-    (H.append inspectBool (H.append "instance Probe Int where { probe = \\x -> True }; instance Probe Int where { probe = \\x -> False }; "
-      (H.append inspectBool "True"))))) Inference "overlapping instances for Inspect"
+overlapDiagnosticOrder = ("class rejection: overlap diagnostics follow the first declaration", do
+  let classes = inspectClass ++ "class Probe a where { probe :: a -> Bool }; "
+  let probe = "instance Probe Int where { probe = \\x -> True }; "
+  let other = "instance Probe Int where { probe = \\x -> False }; "
+  -- Both pairs overlap. The first declaration wins, even when the other
+  -- pair is completed first and neither dictionary is used.
+  S.snd (rejects "Inspect first" (classes ++ inspectBool ++ probe ++ other ++ inspectBool ++ "True")
+    Inference "overlapping instances for Inspect")
+  S.snd (rejects "Probe first" (classes ++ probe ++ inspectBool ++ inspectBool ++ other ++ "True")
+    Inference "overlapping instances for Probe"))
 
 viaValue :: String -> String -> (String, A.Test ())
 viaValue label source = ("class: " ++ label, checkViaValue source Nothing)

@@ -539,13 +539,13 @@ compileFileGroupWithNewtypes newtypes groundOnly = compileFileGroupRoutingWithNe
 compileLocalFileTrialWithNewtypes = compileLocalFileTrialWithDeps NoFunDeps
 
 compileLocalFileTrialWithDeps deps newtypes env =
-  compileIndexedWithDeps
+  compileIndexedPlanWithDeps
     deps
     True
     newtypes
     (\_ fragment -> fragment)
     (Just env)
-    (finishFileGroupUsingDeps deps (Imported.finishLocalFileImportsWithDeps deps) True (Just env))
+    (finishIndexedFile deps True env (finishFileGroupUsingDeps deps (Imported.finishLocalFileImportsWithDeps deps) True (Just env)))
 
 compileFileGroupRoutingIn = compileFileGroupRoutingWith False
 
@@ -556,17 +556,32 @@ compileFileGroupRoutingWithNewtypes = compileFileGroupRoutingWithDeps NoFunDeps
 compileFileGroupWithDeps deps newtypes groundOnly = compileFileGroupRoutingWithDeps deps newtypes groundOnly (\_ fragment -> fragment)
 
 compileFileGroupRoutingWithDeps deps newtypes groundOnly report env =
-  compileIndexedWithDeps deps False newtypes report (Just env) (finishFileGroupWithDeps deps groundOnly (Just env))
+  compileIndexedPlanWithDeps deps False newtypes report (Just env) (finishIndexedFile deps groundOnly env (finishFileGroupWithDeps deps groundOnly (Just env)))
+
+-- A failed shortcut must replay the original authenticated wrapper, including
+-- the local trial's special handling of non-ground evidence.
+finishIndexedFile deps groundOnly env finish direct parameters externalTypes members lowered =
+  let replay = finish parameters externalTypes members lowered
+   in case direct of
+        Nothing -> replay
+        Just (ds, body) -> case Imported.openIndexed deps groundOnly env parameters ds body of
+          Left _ -> replay
+          Right compiled -> case checkGroupBodyIn (Just env) members compiled of
+            Left _ -> replay
+            Right fragment -> Right fragment
 
 -- Ground shortcuts can commit an unsolved dictionary domain before
 -- another wanted determines it. Only dependency-bearing environments
 -- need the graph route, including speculative local evidence trials.
-compileIndexedWithDeps deps trial newtypes report known finish bindMembers name parameters datatypes members =
+compileIndexedWithDeps deps trial newtypes report known finish =
+  compileIndexedPlanWithDeps deps trial newtypes report known (\_ -> finish)
+
+compileIndexedPlanWithDeps deps trial newtypes report known finish bindMembers name parameters datatypes members =
   case deps of
-    NoFunDeps -> compileIndexedRoutingWithLocalTrial trial newtypes report known finish bindMembers name parameters datatypes members
+    NoFunDeps -> compileIndexedPlanRouting trial newtypes report known finish bindMembers name parameters datatypes members
     FunDepEnv _ _ _ -> do
-      (externalTypes, lowered) <- prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members
-      mapEither (report IndexedOrdinary) (finish parameters externalTypes (map snd members) lowered)
+      (externalTypes, lowered, direct) <- prepareIndexedPlan newtypes known bindMembers parameters datatypes members
+      mapEither (report IndexedOrdinary) (finish direct parameters externalTypes (map snd members) lowered)
 
 compileIndexedIn = compileIndexedInWithNewtypes S.empty
 
@@ -576,10 +591,13 @@ compileIndexedRoutingIn = compileIndexedRoutingInWithNewtypes S.empty
 
 compileIndexedRoutingInWithNewtypes = compileIndexedRoutingWithLocalTrial False
 
-compileIndexedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers name parameters datatypes members =
+compileIndexedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish =
+  compileIndexedPlanRouting shortCircuitLocal newtypes report known (\_ -> finish)
+
+compileIndexedPlanRouting shortCircuitLocal newtypes report known finish bindMembers name parameters datatypes members =
   case signedApplicationGroupIn known parameters datatypes members of
     Right fragment -> Right (report IndexedSpecialized fragment)
-    Left _ -> compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members
+    Left _ -> compileElaboratedPlan shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members
 
 compileElaboratedGroup = compileElaboratedGroupWith Surface.bindIndexedMembers
 
@@ -593,8 +611,11 @@ compileElaboratedRoutingIn = compileElaboratedRoutingInWithNewtypes S.empty
 
 compileElaboratedRoutingInWithNewtypes = compileElaboratedRoutingWithLocalTrial False
 
-compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members = do
-  (externalTypes, lowered) <- prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members
+compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known finish =
+  compileElaboratedPlan shortCircuitLocal newtypes report known (\_ -> finish)
+
+compileElaboratedPlan shortCircuitLocal newtypes report known finish bindMembers parameters datatypes members = do
+  (externalTypes, lowered, direct) <- prepareIndexedPlan newtypes known bindMembers parameters datatypes members
   case monomorphicIndexedIn known parameters members lowered of
     Right fragment -> Right (report IndexedSpecialized fragment)
     Left _ -> case signedDataGroupIn known parameters members lowered of
@@ -614,7 +635,7 @@ compileElaboratedRoutingWithLocalTrial shortCircuitLocal newtypes report known f
                   Left ugErr ->
                     if shortCircuitLocal && eqString ugErr "evidence depends on a quantified local type"
                       then Left "non-ground local evidence"
-                      else mapEither (report IndexedOrdinary) (finish parameters externalTypes (map snd members) lowered)
+                      else mapEither (report IndexedOrdinary) (finish direct parameters externalTypes (map snd members) lowered)
 
 -- A closed simply typed lambda spine checks against its declared arrows.
 -- Obtain the export's forall order from the signature graph itself: flexible
@@ -1152,6 +1173,7 @@ data GroundBinding
   | GroundGeneric XName [Int] GroundType
   | GroundImport XName XType
   | GroundQuantifiedImport XName XType GroundEvidencePlan
+  | GroundDeferred XName XType
   | GroundArrowOperand GroundBinding (GroundState -> GroundState -> GroundType -> Maybe (GroundArrowHead, GroundState))
   | GroundPreparedImport XName XType (GroundState -> Either String (GroundTerm, GroundType, GroundState))
   | GroundUnaryImport XName XType XTyVar GroundParameter GroundParameter
@@ -2126,6 +2148,7 @@ groundCandidateReference globals names (role, ref) = case ( case ref of
 groundCandidateWith local imported binding = case binding of
   GroundLocal name ty -> local name ty
   GroundGeneric name _ ty -> local name ty
+  GroundDeferred name scheme -> imported name scheme
   GroundImport name scheme -> imported name scheme
   GroundQuantifiedImport name scheme _ -> imported name scheme
   GroundPreparedImport name scheme _ -> imported name scheme
@@ -2360,6 +2383,7 @@ groundUse state binding = case binding of
   -- The ordinary import instantiation must account for every result bound
   -- and produce a closed proof. A polymorphic remainder still falls back.
   Just (GroundPrincipalSelector name ty _) -> groundUse state (Just (GroundImport name ty))
+  Just (GroundDeferred n ty) -> groundUse state (Just (prepareGroundApplication n ty))
   Just (GroundArrowOperand ordinary _) -> groundUse state (Just ordinary)
   Just (GroundPreparedImport _ _ instantiate) -> instantiate state
   Just (GroundUnaryImport name ty _ _ _) -> groundUse state (Just (GroundImport name ty))
@@ -2844,9 +2868,11 @@ groundInferWith inspect context localLets datatypes givens select globals names 
                       _ -> fallback
               _ -> fallback
         pair binding operand = case binding of
+          Just (GroundDeferred n ty) -> pair (Just (prepareGroundApplication n ty)) operand
           Just (GroundArrowOperand original forward) -> firstOperand original forward operand second ordinary
           _ -> ordinary (bound operand binding)
         bound operand binding = case binding of
+          Just (GroundDeferred n ty) -> bound operand (Just (prepareGroundApplication n ty))
           Just (GroundArrowOperand original forward) -> firstOperand original forward operand partial (\answer -> answer)
           Just (GroundUnaryImport name scheme variable input output) ->
             let allocated = groundFresh state; hole = fst allocated; next = snd allocated
@@ -3988,9 +4014,10 @@ groundIndexedIn = groundIndexedUsing GroundSingleUseLets
 groundIndexedUsing localLets known parameters members lowered = case (members, lowered) of
   ([(identity, (name, Just annotation, original))], (SProgram declarations expression, _)) -> do
     let entries = zip parameters (range 0 (length parameters - 1))
-        binding = \(_, hint, ty) serial -> prepareGroundApplication (XName serial hint) ty
-        globals = M.fromList compareInt (map (\(row@(i, _, _), serial) -> (V.toInt i, binding row serial)) entries)
-        names = M.fromList compareString (map (\(row@(_, n, _), serial) -> (n, binding row serial)) entries)
+        -- Dictionary lookup only needs the closed scheme. Prepare the
+        -- application plan at a value use, without a thunk per import.
+        binding ((i, hint, ty), serial) = (V.toInt i, GroundDeferred (XName serial hint) ty)
+        globals = M.fromList compareInt (map binding entries)
         ps = map (\((_, hint, ty), serial) -> (XName serial hint, ty)) entries
         core =
           if null parameters
@@ -5790,36 +5817,70 @@ prepareIndexedGroupWith = prepareIndexedGroupIn Nothing
 
 prepareIndexedGroupIn = prepareIndexedGroupInWithNewtypes S.empty
 
-prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members = do
+prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members =
+  mapEither (\(types, lowered, _) -> (types, lowered)) (prepareIndexedPlan newtypes known bindMembers parameters datatypes members)
+
+-- selectedContractIdsWith already emits the final winners in spelling order.
+-- Other callers can still supply unordered or conflicting declarations.
+prepareIndexedPlan newtypes known bindMembers parameters datatypes members = do
   ensure (not (null members)) "cannot infer an empty declaration group"
+  -- Check the current type before inspecting its name or the tail.
+  -- On disorder, resume the ordinary merge at the first offending row.
+  let scanExternal acc rows = case rows of
+        [] -> Right (True, M.fromDistinctAscList (reverse acc))
+        (_, n, ty) : rest ->
+          if not (S.null (T.freeVars ty))
+            then Left ("inference dependency has an open type: " ++ n)
+            else case acc of
+              [] -> scanExternal [(n, ty)] rest
+              (lastName, _) : _ ->
+                if compareString lastName n < 0
+                  then scanExternal ((n, ty) : acc) rest
+                  else do
+                    let initial = M.fromDistinctAscList (reverse acc)
+                    bindings <- foldM mergeExternal initial (map (\(_, key, t) -> (key, t)) rows)
+                    Right (False, bindings)
+  (ascending, externalTypes) <- scanExternal [] parameters
   let parameterIds = M.fromList compareString (map (\(i, n, _) -> (n, i)) parameters)
-  externalTypes <- foldM mergeExternal M.empty (map (\(_, n, ty) -> (n, ty)) parameters)
-  ensure (length parameters == M.size parameterIds) "duplicate inference parameter"
+  if ascending
+    then Right ()
+    else ensure (length parameters == M.size parameterIds) "duplicate inference parameter"
   let externalIds = map (\(i, _, _) -> V.toInt i) parameters
   ensure (length externalIds == IS.size (IS.fromList externalIds)) "duplicate inference parameter slot"
   ensure
     (not (any (\(i, _) -> elem eqInt (V.toInt i) externalIds) members))
     "inference group also imports its own binding"
   body <- bindMembers (map (factorUnaryMember parameters) members) (SConstructor "()")
-  let externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes
   dataEnv <- case known of
     Nothing -> Data.validateDeclarations datatypes
     Just _ -> mapEither Open.dataEnvironment (Open.environmentUsing known datatypes)
-  lowered <-
-    Classes.lowerSeparateClassesInEnv
-      dataEnv
-      (Surface.lowerSurfaceInWithNewtypes newtypes dataEnv)
-      M.empty
-      externals
-      []
-      (SProgram datatypes body)
-  let attached = case lowered of
-        (SProgram ds (SLetRec defs rest), registry) ->
-          if M.null externalTypes
-            then lowered
-            else (SProgram ds (SDeclScope (map (\(n, _, _) -> M.get compareString n parameterIds) defs) (SLetRec defs rest)), registry)
-        _ -> lowered
-  Right (externalTypes, attached)
+  surface <- Surface.lowerSurfaceInWithNewtypes newtypes dataEnv (SClassProgram datatypes [] [] body)
+  let lower imports = Classes.lowerSeparateClassesInEnv dataEnv (\_ -> Right surface) M.empty imports [] surface
+      ordinary = do
+        lowered <- lower (M.map (Separate.sourceSchemeIn M.empty False) externalTypes)
+        let attached = case lowered of
+              (SProgram ds (SLetRec defs rest), registry) ->
+                if M.null externalTypes
+                  then lowered
+                  else (SProgram ds (SDeclScope (map (\(n, _, _) -> M.get compareString n parameterIds) defs) (SLetRec defs rest)), registry)
+              _ -> lowered
+        Right (externalTypes, attached, Nothing)
+  -- sourceSchemeIn with qualification disabled cannot emit SQualified.
+  -- With empty conventions managedImports is therefore always false. On
+  -- the plain branch no external is consulted before prefix construction.
+  case surface of
+    SClassProgram _ [] [] core ->
+      if not ascending || null parameters || Classes.needsClassTranslation core
+        then ordinary
+        else do
+          (program, names) <- lower M.empty
+          case program of
+            SProgram ds inner ->
+              let defer (_, n, ty) = Imported.placeholder n ty
+                  wrapper = SDeclScope (map (\(i, _, _) -> i) parameters) (SLetRec (map defer parameters) inner)
+               in Right (externalTypes, (SProgram ds wrapper, names), Just (ds, inner))
+            _ -> ordinary
+    _ -> ordinary
 
 compileGroupBody = compileGroupBodyWith Compiler.finishCompilation
 
