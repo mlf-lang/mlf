@@ -1,0 +1,44 @@
+module Main where
+import Bootstrap.Types
+import Async.Process
+
+requireRight :: forall a. Either AsyncError a -> IO a
+requireRight result = case result of
+  Left error -> do
+    putErr (errorMessage error ++ "\n")
+    exitWith 1
+  Right value -> ioReturn value
+
+launch scope gate count i =
+  if i == count then reap scope count 0 else do
+    let spec = ProcessSpec "./child" [showInt i, gate] "" "/dev/null" ("out-" ++ showInt i) "/dev/null" (ReplaceEnvironment ["LC_ALL=C"]) 0 0
+    result <- submit scope spec
+    case result of
+      Left error -> ioReturn (Left error)
+      Right _ -> launch scope gate count (i + 1)
+
+reap scope count completed =
+  if completed == count then ioReturn (Right completed) else do
+    result <- waitNext scope Forever
+    case result of
+      Right (ProcessEvent _ (Exited 0 0)) -> reap scope count (completed + 1)
+      Right _ -> ioReturn (Left (AsyncError 1 "child or cleanup failed"))
+      Left error -> ioReturn (Left error)
+
+run options count gate remaining =
+  if remaining == 0 then ioReturn () else do
+    token <- getLine
+    if eqString token "go" then ioReturn () else exitWith 1
+    result <- withProcessScope options (\scope -> launch scope gate count 0)
+    completed <- requireRight result
+    putStrLn ("done " ++ showInt completed)
+    run options count gate (remaining - 1)
+
+main = do
+  jobs <- getArg 0
+  count <- getArg 1
+  gate <- getArg 2
+  repeats <- getArg 3
+  let options = ScopeOptions (readInt jobs) (readInt count) (readInt count)
+  putStrLn "ready"
+  run options (readInt count) gate (readInt repeats)
