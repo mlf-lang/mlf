@@ -15,6 +15,7 @@ module Bootstrap.ArtifactTypes
   ( Budget,
     start, allowance, sameBudget, replayLimit, expand, expandBy, expandedWork, frame, directoryKey, putSection, getSection,
     encode,
+    digestTypes,
     decode,
     Output, Input,
     writePayload, writeLinear, readPayload, measurePayload, measureTypes, sizedSection,
@@ -310,17 +311,52 @@ measureTypes budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
       initial <- demand (charge budget (3 + W.varBytes count + count) (Roots count))
       putRoots Measure initial roots
 
+encodeInto :: Int -> Budget -> Int -> [XType] -> IO Budget
+encodeInto buf initial count roots = do
+  byteBufPutUtf8 buf "TY"
+  byteBufPutU8 buf 1
+  byteBufPutVarInt buf count
+  putRoots (Store buf) initial roots
+
 encode :: Budget -> [XType] -> IO (Either String (ByteArray, Budget))
 encode budget@(Budget _ _ _ _ nodes _ _ _ _) roots =
   -- Keep the spine traversal inside the action, before buffer acquisition.
   ioBind (ioReturn ()) (\_ ->
     case W.boundedLength nodes roots of
       Left _ -> ioReturn (Left "type nodes")
-      Right count -> withBuffer budget (3 + W.varBytes count + count) count (\buf initial -> do
-        byteBufPutUtf8 buf "TY"
-        byteBufPutU8 buf 1
-        byteBufPutVarInt buf count
-        putRoots (Store buf) initial roots))
+      Right count -> withBuffer budget (3 + W.varBytes count + count) count (\buf initial -> encodeInto buf initial count roots))
+
+digestTypes :: Budget -> [XType] -> IO (Either String (String, Budget))
+digestTypes budget@(Budget bytes _ _ _ nodes _ _ _ package) roots =
+  ioBind (ioReturn ()) (\_ ->
+    case W.boundedLength nodes roots of
+      Left _ -> ioReturn (Left "type nodes")
+      Right count ->
+        catchIOError
+          (do
+              initial <- demand (charge budget (3 + W.varBytes count + count) (Roots count))
+              buf <- checked (newByteBufOrError 0 (min bytes package))
+              catchIOError
+                (do
+                    final@(Budget left _ _ _ _ _ _ _ _) <- encodeInto buf initial count roots
+                    written <- checked (byteBufLengthOrError buf)
+                    if written /= bytes - left
+                      then demand (Left "type byte accounting")
+                      else do
+                        h <- checked sha256StartOrError
+                        hex <- catchIOError
+                          (do
+                              err <- sha256FeedByteBufOrError h buf
+                              if eqString err "" then checked (sha256FinishOrError h) else demand (Left err))
+                          (\err -> do
+                              sha256Abort h
+                              ioError err)
+                        byteBufAbort buf
+                        ioReturn (Right (hex, final)))
+                (\err -> do
+                    byteBufAbort buf
+                    ioError err))
+          (\err -> ioReturn (Left (textFromChars (ioeGetErrorString err)))))
 
 withBuffer :: Budget -> Int -> Int -> (Int -> Budget -> IO Budget) -> IO (Either String (ByteArray, Budget))
 withBuffer budget@(Budget bytes _ _ _ _ _ _ _ package) size count action =

@@ -49,6 +49,31 @@ module Bootstrap.ArtifactDeps
     decodeMany,
     writeStream,
     foldStream,
+    StreamHeaderV2 (..),
+    OwnerEntryV2 (..),
+    ScopeImportV2 (..),
+    ScopePlanV2 (..),
+    FacetV2 (..),
+    ClassInstV2 (..),
+    AnswerV2 (..),
+    ProbeV2 (..),
+    UseV2 (..),
+    CandidateV2 (..),
+    SiteV2 (..),
+    BodyModeV2 (..),
+    GroupV2 (..),
+    TablesV2 (..),
+    StreamWriterV2,
+    hexToBytes32,
+    bytes32ToHex,
+    withStreamWriterV2,
+    writeOwnerV2,
+    writeScopeV2,
+    writeSymbolV2,
+    writeFacetV2,
+    writeClassInstV2,
+    writeGroupV2,
+    foldStreamV2,
   )
 where
 
@@ -57,6 +82,7 @@ import Bootstrap.ArtifactReader (checked, require)
 import qualified Bootstrap.ArtifactReader as R
 import qualified Bootstrap.BinaryCodec as W
 import qualified Bootstrap.Host as Host
+import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Module as F
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Std as L
@@ -1106,6 +1132,1322 @@ foldStream initial@(Budget cap _ _) limit path step seed =
               digest <- byteArrayFromString seal
               valid <- byteArrayEqual actual digest
               require valid "DP stream checksum"
+              ioReturn result
+          )
+    )
+
+-- Compact versioned streaming dependency protocol DP v2 (MLF-DP-STREAM\0\2\0).
+-- Interns owners, scope plans, symbols (including MethodSelector), facets and
+-- per-class instance digests in definition-before-use order, streaming through
+-- a bounded 64 KiB ByteBuf with intra-record chunking and incremental SHA-256
+-- sealing, paired with a 64 KiB windowed streaming reader that reports
+-- "DP unsupported version" on legacy or unknown stream versions and reserved
+-- flag bits.
+data StreamHeaderV2
+  = StreamHeaderV2 !String !ByteArray !ByteArray !ByteArray !Int
+
+data OwnerEntryV2
+  = OwnerEntryV2 !O.Owner !(T.Maybe ByteArray)
+
+data ScopeImportV2
+  = ScopeImportV2 !String !Bool !String T.Selection
+
+data ScopePlanV2
+  = ScopePlanV2 !Int !Int [ScopeImportV2] [(F.ModuleSpace, String, Int)] [(F.ModuleSpace, String)]
+
+data FacetV2
+  = IdentityV2
+  | ObservedV2 !Aspect !ByteArray !Bool !String
+
+data ClassInstV2
+  = ClassInstV2 !Int !Int !ByteArray
+
+data AnswerV2
+  = MissV2
+  | LocalShadowV2
+  | HitV2 !Int !Int
+  | MultipleV2 [Int] Int
+
+data ProbeV2
+  = ProbeV2 !Int !Stage !F.ModuleSpace !String AnswerV2
+
+data UseV2
+  = UseV2 !Int !Int
+
+data CandidateV2
+  = CandidateV2 !Route !Int !String !Bool !Bool
+
+data SiteV2
+  = SiteV2 !String !String [String] [CandidateV2] Selection
+
+data BodyModeV2
+  = KeepRawV2
+  | AdaptedBodyV2
+  | ModuleOnlyV2
+
+data GroupV2
+  = GroupV2 !Int !Int !BodyModeV2 !Bool !(T.Maybe ByteArray) [String] [ProbeV2] [UseV2] [SiteV2] [Int]
+
+data TablesV2
+  = TablesV2
+      !StreamHeaderV2
+      !(T.IntMap OwnerEntryV2)
+      !(T.IntMap ScopePlanV2)
+      !(T.IntMap O.Symbol)
+      !(T.IntMap FacetV2)
+      !(T.IntMap ClassInstV2)
+      !Int
+      !Int
+      !Int
+      !Int
+      !Int
+
+data StreamWriterV2
+  = StreamWriterV2 !Int !Int !IntArray !(STArray IOWorld (T.IntMap OwnerEntryV2)) !String
+
+maxVarInt62V2 :: Int
+maxVarInt62V2 = 4611686018427387903
+
+varIntLenV2 :: Int -> Int
+varIntLenV2 n =
+  if n < 128
+    then 1
+    else
+      if n < 16384
+        then 2
+        else
+          if n < 2097152
+            then 3
+            else
+              if n < 268435456
+                then 4
+                else
+                  if n < 34359738368
+                    then 5
+                    else
+                      if n < 4398046511104
+                        then 6
+                        else
+                          if n < 562949953421312
+                            then 7
+                            else
+                              if n < 72057594037927936
+                                then 8
+                                else 9
+
+-- Reversible canonical entity reconstruction shared by DP v2 writer and reader.
+-- Builtin primitive entities retain canonical owner "Prelude" while supplied by
+-- "MLF.Primitive"; ordinary entities keep their supplying module as owner.
+reconstructEntityV2 :: String -> String -> F.Role -> T.Either String F.Entity
+reconstructEntityV2 supplierMod spell rl =
+  if eqString supplierMod "MLF.Primitive"
+    then
+      let preludeCand = F.Entity "Prelude" spell rl
+          directCand = F.Entity supplierMod spell rl
+       in if F.isBuiltinPrimitiveEntity preludeCand
+            then T.Right preludeCand
+            else T.Right directCand
+    else
+      let directCand = F.Entity supplierMod spell rl
+       in if eqString (F.supplyingModule directCand) supplierMod
+            then T.Right directCand
+            else T.Left "DP v2 symbol supplier mismatch"
+
+streamHeaderV2 :: IO ByteArray
+streamHeaderV2 = byteArrayFromString "MLF-DP-STREAM\0\2\0"
+
+hexNibbleV2 :: Int -> Int
+hexNibbleV2 c =
+  if c >= 48 && c <= 57
+    then c - 48
+    else if c >= 97 && c <= 102 then c - 87 else 0 - 1
+
+hexToBytes32 :: String -> IO ByteArray
+hexToBytes32 hex = do
+  require (stringLength hex == 64) "DP v2 digest hex length"
+  out <- newByteArray 32 0
+  let fill :: Int -> IO ByteArray
+      fill i =
+        if i == 32
+          then ioReturn out
+          else do
+            let hi = hexNibbleV2 (stringCodeAt hex (i * 2))
+                lo = hexNibbleV2 (stringCodeAt hex (i * 2 + 1))
+            require (hi >= 0 && lo >= 0) "DP v2 digest hex char"
+            writeByteArray out i (hi * 16 + lo)
+            let next = i + 1
+            seq next (fill next)
+  fill 0
+
+bytes32ToHex :: ByteArray -> IO String
+bytes32ToHex bytes = do
+  n <- lengthByteArray bytes
+  require (n == 32) "DP v2 digest byte length"
+  let digit :: Int -> Char
+      digit d = charFromCode (if d < 10 then 48 + d else 87 + d)
+      loop :: Int -> [Char] -> IO String
+      loop i acc =
+        if i < 0
+          then ioReturn (textFromChars acc)
+          else do
+            b <- readByteArray bytes i
+            let next = i - 1
+            seq next (loop next (digit (quotInt b 16) : digit (remInt b 16) : acc))
+  loop 31 []
+
+-- State slots in IntArray (length 12):
+-- 0 = active ByteBuf handle (0 when closed or mid-slice stream)
+-- 1 = remaining byte budget (excluding the 16 B header and 32 B trailing digest)
+-- 2 = remaining item budget
+-- 3 = ownerCount, 4 = scopeCount, 5 = symCount, 6 = facetCount, 7 = groupCount
+-- 8 = widthCap, 9 = classInstCount
+-- 10 = writer state (0 = open, 1 = poisoned, 2 = closed)
+-- 11 = bytes currently buffered in active ByteBuf
+activeCheckV2 :: StreamWriterV2 -> IO ()
+activeCheckV2 (StreamWriterV2 _ _ st _ _) = do
+  state <- readIntArray st 10
+  require (state /= 2) "DP v2 writer closed"
+  require (state == 0) "DP v2 writer poisoned"
+  buf <- readIntArray st 0
+  require (buf /= 0) "DP v2 writer closed"
+
+poisonOnErrorV2 :: forall a. StreamWriterV2 -> IO a -> IO a
+poisonOnErrorV2 (StreamWriterV2 _ _ st _ _) act =
+  catchIOError
+    act
+    ( \err -> do
+        state <- readIntArray st 10
+        if state == 0 then writeIntArray st 10 1 else ioReturn ()
+        ioError err
+    )
+
+chargeItemsV2 :: IntArray -> Int -> IO ()
+chargeItemsV2 st cost = do
+  left <- readIntArray st 2
+  require (cost >= 0 && cost <= left) "DP v2 item budget"
+  writeIntArray st 2 (left - cost)
+
+chargeBoundedAt :: forall a. IntArray -> Int -> Int -> [a] -> IO Int
+chargeBoundedAt st left n ys = case ys of
+  [] -> do
+    writeIntArray st 2 (left - n)
+    ioReturn n
+  _ : rest -> do
+    require (n < left) "DP v2 item budget"
+    let next = n + 1
+    seq next (chargeBoundedAt st left next rest)
+
+chargeBoundedV2 :: forall a. IntArray -> [a] -> IO Int
+chargeBoundedV2 st xs = do
+  left <- readIntArray st 2
+  chargeBoundedAt st left 0 xs
+
+flushWriterV2 :: StreamWriterV2 -> Bool -> IO ()
+flushWriterV2 (StreamWriterV2 file sha st _ _) reopen = do
+  buf <- readIntArray st 0
+  if buf == 0
+    then ioReturn ()
+    else do
+      n <- checked (byteBufLengthOrError buf)
+      tracked <- readIntArray st 11
+      require (n == tracked) "DP v2 buffer accounting"
+      bytesLeft <- readIntArray st 1
+      require (n <= bytesLeft) "DP v2 byte budget"
+      if n > 0
+        then do
+          checkIO (sha256FeedByteBufOrError sha buf)
+          checkIO (writeByteBufOrError file buf)
+        else ioReturn ()
+      let nextBytes = bytesLeft - n
+      writeIntArray st 1 nextBytes
+      byteBufAbort buf
+      writeIntArray st 0 0
+      writeIntArray st 11 0
+      if reopen
+        then do
+          let cap = L.min nextBytes 65536
+              initCap = L.min cap 4096
+          nextBuf <- checked (newByteBufOrError initCap cap)
+          writeIntArray st 0 nextBuf
+        else ioReturn ()
+
+ensureBufV2 :: StreamWriterV2 -> Int -> IO Int
+ensureBufV2 w@(StreamWriterV2 _ _ st _ _) needBytes = do
+  activeCheckV2 w
+  curLen <- readIntArray st 11
+  bytesLeft <- readIntArray st 1
+  require (needBytes >= 0 && needBytes <= bytesLeft - curLen) "DP v2 byte budget"
+  if curLen + needBytes > 65536
+    then do
+      flushWriterV2 w True
+      buf2 <- readIntArray st 0
+      writeIntArray st 11 needBytes
+      ioReturn buf2
+    else do
+      buf <- readIntArray st 0
+      writeIntArray st 11 (curLen + needBytes)
+      ioReturn buf
+
+putU8V2 :: StreamWriterV2 -> Int -> IO ()
+putU8V2 w b = do
+  buf <- ensureBufV2 w 1
+  byteBufPutU8 buf b
+
+putU32LeV2 :: StreamWriterV2 -> Int -> IO ()
+putU32LeV2 w n = do
+  buf <- ensureBufV2 w 4
+  byteBufPutU8 buf (andInt 255 n)
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt n 8))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt n 16))
+  byteBufPutU8 buf (andInt 255 (unsignedShiftRInt n 24))
+
+putVarIntV2 :: StreamWriterV2 -> Int -> IO ()
+putVarIntV2 w n = do
+  require (n >= 0 && n <= maxVarInt62V2) "DP v2 varint range"
+  let vlen = varIntLenV2 n
+  buf <- ensureBufV2 w vlen
+  byteBufPutVarInt buf n
+
+putBytes32V2 :: StreamWriterV2 -> ByteArray -> IO ()
+putBytes32V2 w bytes = do
+  n <- lengthByteArray bytes
+  require (n == 32) "DP v2 raw digest"
+  buf <- ensureBufV2 w 32
+  byteBufPutSlice buf bytes (0, 32)
+
+putTextV2 :: StreamWriterV2 -> Int -> Bool -> String -> IO ()
+putTextV2 w@(StreamWriterV2 file sha st _ _) widthCap allowEmpty s = do
+  let n = stringUtf8Length s
+  require (n <= widthCap && (allowEmpty || n > 0)) "DP v2 text"
+  activeCheckV2 w
+  let vlen = varIntLenV2 n
+  curLen0 <- readIntArray st 11
+  bytesLeft0 <- readIntArray st 1
+  require (vlen + n <= bytesLeft0 - curLen0) "DP v2 byte budget"
+  putVarIntV2 w n
+  if n == 0
+    then ioReturn ()
+    else
+      if n <= 49152
+        then do
+          buf <- ensureBufV2 w n
+          byteBufPutUtf8 buf s
+        else do
+          flushWriterV2 w False
+          raw <- byteArrayFromString s
+          rawLen <- lengthByteArray raw
+          require (rawLen == n) "DP v2 text"
+          let streamChunks off left =
+                if left == 0
+                  then ioReturn ()
+                  else do
+                    let chunk = L.min 65536 left
+                    remNow <- readIntArray st 1
+                    require (chunk <= remNow) "DP v2 byte budget"
+                    checkIO (sha256FeedOrError sha raw (off, chunk))
+                    checkIO (writeByteSliceOrError file raw (off, chunk))
+                    writeIntArray st 1 (remNow - chunk)
+                    let nextOff = off + chunk
+                        nextLeft = left - chunk
+                    seq nextOff (seq nextLeft (streamChunks nextOff nextLeft))
+          streamChunks 0 n
+          remAfter <- readIntArray st 1
+          let cap = L.min remAfter 65536
+              initCap = L.min cap 4096
+          nextBuf <- checked (newByteBufOrError initCap cap)
+          writeIntArray st 0 nextBuf
+          writeIntArray st 11 0
+
+putExportSpecV2 :: StreamWriterV2 -> IntArray -> Int -> T.Export -> IO ()
+putExportSpecV2 w st widthCap item = case item of
+  T.ExportValue n -> do
+    putU8V2 w 0
+    putTextV2 w widthCap False n
+  T.ExportType n members -> case members of
+    T.Abstract -> do
+      putU8V2 w 1
+      putTextV2 w widthCap False n
+    T.AllMembers -> do
+      putU8V2 w 2
+      putTextV2 w widthCap False n
+    T.Members xs -> do
+      cnt <- chargeBoundedV2 st xs
+      putU8V2 w 3
+      putTextV2 w widthCap False n
+      putVarIntV2 w cnt
+      let go ys = case ys of
+            [] -> ioReturn ()
+            y : rest -> do
+              putTextV2 w widthCap False y
+              go rest
+      go xs
+  T.ExportModule n -> do
+    putU8V2 w 4
+    putTextV2 w widthCap False n
+
+putSelectionV2 :: StreamWriterV2 -> IntArray -> Int -> T.Selection -> IO ()
+putSelectionV2 w st widthCap sel = case sel of
+  T.Everything -> putU8V2 w 0
+  T.Only xs -> do
+    cnt <- chargeBoundedV2 st xs
+    putU8V2 w 1
+    putVarIntV2 w cnt
+    let go ys = case ys of
+          [] -> ioReturn ()
+          y : rest -> do
+            putExportSpecV2 w st widthCap y
+            go rest
+    go xs
+  T.Hiding xs -> do
+    cnt <- chargeBoundedV2 st xs
+    putU8V2 w 2
+    putVarIntV2 w cnt
+    let go ys = case ys of
+          [] -> ioReturn ()
+          y : rest -> do
+            putExportSpecV2 w st widthCap y
+            go rest
+    go xs
+
+putEntityRestV2 :: StreamWriterV2 -> Int -> F.Entity -> IO ()
+putEntityRestV2 w widthCap (F.Entity _ spell r) = do
+  putTextV2 w widthCap False spell
+  putU8V2 w (F.roleCode r)
+  case r of
+    F.Constructor parent -> putTextV2 w widthCap False parent
+    F.Method parent -> putTextV2 w widthCap False parent
+    F.FieldSelector parent -> putTextV2 w widthCap False parent
+    F.Boolean b -> putU8V2 w (if b then 1 else 0)
+    F.Primitive p -> putVarIntV2 w (P.primitiveCode p)
+    _ -> ioReturn ()
+
+writeOwnerV2 :: StreamWriterV2 -> O.Owner -> T.Maybe ByteArray -> IO Int
+writeOwnerV2 w@(StreamWriterV2 _ _ st ownersTbl _) owner@(O.Owner pkg modName) maybeSrc =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        chargeItemsV2 st 1
+        widthCap <- readIntArray st 8
+        idx <- readIntArray st 3
+        putU8V2 w 1
+        putTextV2 w widthCap False pkg
+        putTextV2 w widthCap False modName
+        case maybeSrc of
+          T.Nothing -> putU8V2 w 0
+          T.Just digest -> do
+            putU8V2 w 1
+            putBytes32V2 w digest
+        tbl <- stToIO (readSTArray ownersTbl 0)
+        let entry = OwnerEntryV2 owner maybeSrc
+            nextTbl = IM.insert idx entry tbl
+        seq entry (seq nextTbl (stToIO (writeSTArray ownersTbl 0 nextTbl)))
+        writeIntArray st 3 (idx + 1)
+        ioReturn idx
+    )
+
+writeScopeV2 :: StreamWriterV2 -> ScopePlanV2 -> IO Int
+writeScopeV2 w@(StreamWriterV2 _ _ st _ _) (ScopePlanV2 ownerId flags imports exports shadows) =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        owners <- readIntArray st 3
+        syms <- readIntArray st 5
+        require (ownerId >= 0 && ownerId < owners) "DP v2 scope owner"
+        require (flags >= 0 && flags <= 7) "DP v2 scope flags"
+        chargeItemsV2 st 1
+        widthCap <- readIntArray st 8
+        idx <- readIntArray st 4
+        putU8V2 w 2
+        putVarIntV2 w ownerId
+        putU8V2 w flags
+        nImp <- chargeBoundedV2 st imports
+        putVarIntV2 w nImp
+        let putImps xs = case xs of
+              [] -> ioReturn ()
+              ScopeImportV2 prov qual alias sel : rest -> do
+                putTextV2 w widthCap False prov
+                putU8V2 w (if qual then 1 else 0)
+                putTextV2 w widthCap True alias
+                putSelectionV2 w st widthCap sel
+                putImps rest
+            putExps xs = case xs of
+              [] -> ioReturn ()
+              (sp, nm, sid) : rest -> do
+                require (sid >= 0 && sid < syms) "DP v2 scope export sym"
+                putU8V2 w (F.spaceCode sp)
+                putTextV2 w widthCap False nm
+                putVarIntV2 w sid
+                putExps rest
+            putShds xs = case xs of
+              [] -> ioReturn ()
+              (sp, nm) : rest -> do
+                putU8V2 w (F.spaceCode sp)
+                putTextV2 w widthCap False nm
+                putShds rest
+        putImps imports
+        nExp <- chargeBoundedV2 st exports
+        putVarIntV2 w nExp
+        putExps exports
+        nShd <- chargeBoundedV2 st shadows
+        putVarIntV2 w nShd
+        putShds shadows
+        writeIntArray st 4 (idx + 1)
+        ioReturn idx
+    )
+
+writeSymbolV2 :: StreamWriterV2 -> Int -> O.Symbol -> IO Int
+writeSymbolV2 w@(StreamWriterV2 _ _ st ownersTbl _) ownerId sym =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        tbl <- stToIO (readSTArray ownersTbl 0)
+        O.Owner _ omod <- case IM.lookup ownerId tbl of
+          T.Just (OwnerEntryV2 expectedOwner _) -> do
+            require (O.compareOwner expectedOwner (O.origin sym) == 0) "DP v2 symbol owner mismatch"
+            ioReturn expectedOwner
+          T.Nothing -> need (T.Left "DP v2 symbol owner")
+        let checkEnt e = do
+              rebuilt <- need (reconstructEntityV2 omod (F.spelling e) (F.role e))
+              require (F.compareEntity rebuilt e == 0) "DP v2 symbol entity ambiguity"
+        case sym of
+          O.Exposed (O.Key _ e) -> checkEnt e
+          O.Restricted sup -> case sup of
+            O.Layout (O.Key _ e) -> checkEnt e
+            O.Wrapper (O.Key _ e) -> checkEnt e
+            O.DefaultMethod (O.Key _ e) -> checkEnt e
+            O.Superclass (O.Key _ e) slot -> do
+              checkEnt e
+              require (slot >= 0 && slot <= maxVarInt62V2) "DP v2 superclass slot"
+            O.Dictionary _ _ -> ioReturn ()
+            O.MethodSelector (O.Key _ e) -> checkEnt e
+        chargeItemsV2 st 1
+        widthCap <- readIntArray st 8
+        idx <- readIntArray st 5
+        putU8V2 w 3
+        case sym of
+          O.Exposed (O.Key _ e) -> do
+            putU8V2 w 0
+            putVarIntV2 w ownerId
+            putEntityRestV2 w widthCap e
+          O.Restricted sup -> case sup of
+            O.Layout (O.Key _ e) -> do
+              putU8V2 w 1
+              putVarIntV2 w ownerId
+              putEntityRestV2 w widthCap e
+            O.Wrapper (O.Key _ e) -> do
+              putU8V2 w 2
+              putVarIntV2 w ownerId
+              putEntityRestV2 w widthCap e
+            O.DefaultMethod (O.Key _ e) -> do
+              putU8V2 w 3
+              putVarIntV2 w ownerId
+              putEntityRestV2 w widthCap e
+            O.Superclass (O.Key _ e) slot -> do
+              putU8V2 w 4
+              putVarIntV2 w ownerId
+              putEntityRestV2 w widthCap e
+              putVarIntV2 w slot
+            O.Dictionary _ headKey -> do
+              putU8V2 w 5
+              putVarIntV2 w ownerId
+              putTextV2 w widthCap False headKey
+            O.MethodSelector (O.Key _ e) -> do
+              putU8V2 w 6
+              putVarIntV2 w ownerId
+              putEntityRestV2 w widthCap e
+        writeIntArray st 5 (idx + 1)
+        ioReturn idx
+    )
+
+writeFacetV2 :: StreamWriterV2 -> FacetV2 -> IO Int
+writeFacetV2 w@(StreamWriterV2 _ _ st _ _) facet =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        chargeItemsV2 st 1
+        widthCap <- readIntArray st 8
+        idx <- readIntArray st 6
+        putU8V2 w 4
+        case facet of
+          IdentityV2 -> putU8V2 w 0
+          ObservedV2 asp digest prot classes -> do
+            putU8V2 w (aspectCode asp)
+            putBytes32V2 w digest
+            putU8V2 w (if prot then 1 else 0)
+            putTextV2 w widthCap True classes
+        writeIntArray st 6 (idx + 1)
+        ioReturn idx
+    )
+
+writeClassInstV2 :: StreamWriterV2 -> ClassInstV2 -> IO Int
+writeClassInstV2 w@(StreamWriterV2 _ _ st _ _) (ClassInstV2 ownerId classSymId instDigest) =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        owners <- readIntArray st 3
+        syms <- readIntArray st 5
+        require (ownerId >= 0 && ownerId < owners && classSymId >= 0 && classSymId < syms) "DP v2 class inst ref"
+        chargeItemsV2 st 1
+        idx <- readIntArray st 9
+        putU8V2 w 6
+        putVarIntV2 w ownerId
+        putVarIntV2 w classSymId
+        putBytes32V2 w instDigest
+        writeIntArray st 9 (idx + 1)
+        ioReturn idx
+    )
+
+writeGroupV2 :: StreamWriterV2 -> GroupV2 -> IO ()
+writeGroupV2 w@(StreamWriterV2 _ _ st ownersTbl streamPkg) (GroupV2 ownerId scopeRef mode wildcard mAst members probes uses sites queried) =
+  poisonOnErrorV2
+    w
+    ( do
+        activeCheckV2 w
+        tbl <- stToIO (readSTArray ownersTbl 0)
+        case IM.lookup ownerId tbl of
+          T.Just (OwnerEntryV2 (O.Owner opkg _) (T.Just _)) ->
+            require (eqString opkg streamPkg) "DP v2 group package"
+          _ -> require False "DP v2 group owner"
+        scopes <- readIntArray st 4
+        syms <- readIntArray st 5
+        facets <- readIntArray st 6
+        cInsts <- readIntArray st 9
+        require (scopeRef >= 0 && scopeRef <= scopes) "DP v2 group scope"
+        let modeCode = case mode of
+              KeepRawV2 -> 0
+              AdaptedBodyV2 -> 1
+              ModuleOnlyV2 -> 2
+            hasAst = case mAst of
+              T.Nothing -> False
+              T.Just _ -> True
+            gFlags = modeCode + (if wildcard then 4 else 0) + (if hasAst then 8 else 0)
+        chargeItemsV2 st 1
+        widthCap <- readIntArray st 8
+        putU8V2 w 5
+        putVarIntV2 w ownerId
+        putVarIntV2 w scopeRef
+        putU8V2 w gFlags
+        case mAst of
+          T.Nothing -> ioReturn ()
+          T.Just ast32 -> putBytes32V2 w ast32
+        nMem <- chargeBoundedV2 st members
+        require (modeCode == 2 || nMem > 0) "DP v2 empty group"
+        putVarIntV2 w nMem
+        let putMems xs = case xs of
+              [] -> ioReturn ()
+              m : rest -> do
+                putTextV2 w widthCap False m
+                putMems rest
+            putProbes xs = case xs of
+              [] -> ioReturn ()
+              ProbeV2 sid stg sp spell ans : rest -> do
+                require (sid >= 0 && sid < scopes) "DP v2 probe scope"
+                putVarIntV2 w sid
+                putU8V2 w (stageCode stg * 2 + F.spaceCode sp)
+                putTextV2 w widthCap False spell
+                case ans of
+                  MissV2 -> putU8V2 w 0
+                  LocalShadowV2 -> putU8V2 w 1
+                  HitV2 symId fid -> do
+                    require (symId >= 0 && symId < syms && fid >= 0 && fid < facets) "DP v2 probe hit"
+                    putU8V2 w 2
+                    putVarIntV2 w symId
+                    putVarIntV2 w fid
+                  MultipleV2 sids rank -> do
+                    cnt <- chargeBoundedV2 st sids
+                    require (cnt >= 2 && rank >= 0 && rank <= cnt) "DP v2 probe multiple"
+                    putU8V2 w 3
+                    putVarIntV2 w cnt
+                    let putSids ys = case ys of
+                          [] -> ioReturn ()
+                          y : more -> do
+                            require (y >= 0 && y < syms) "DP v2 probe sym"
+                            putVarIntV2 w y
+                            putSids more
+                    putSids sids
+                    putVarIntV2 w rank
+                putProbes rest
+            putUses :: Int -> Int -> [UseV2] -> IO ()
+            putUses prevS prevF xs = case xs of
+              [] -> ioReturn ()
+              UseV2 sid fid : rest -> do
+                require (sid >= 0 && sid < syms && fid >= 0 && fid < facets) "DP v2 use ref"
+                require (sid > prevS || (sid == prevS && fid > prevF)) "DP v2 use order"
+                putVarIntV2 w sid
+                putVarIntV2 w fid
+                putUses sid fid rest
+            putCands xs = case xs of
+              [] -> ioReturn ()
+              CandidateV2 rt sid hkey reach en : rest -> do
+                require (sid >= 0 && sid < syms) "DP v2 cand sym"
+                let fl = routeCode rt + (if reach then 4 else 0) + (if en then 8 else 0)
+                putU8V2 w fl
+                putVarIntV2 w sid
+                putTextV2 w widthCap False hkey
+                putCands rest
+            activeCand :: Int -> [CandidateV2] -> Bool
+            activeCand i cs = case cs of
+              [] -> False
+              CandidateV2 _ _ _ reach en : rest ->
+                if i == 0 then reach && en else activeCand (i - 1) rest
+            putSites xs = case xs of
+              [] -> ioReturn ()
+              SiteV2 sKey ctx gs cs sel : rest -> do
+                putTextV2 w widthCap False sKey
+                putTextV2 w widthCap False ctx
+                nG <- chargeBoundedV2 st gs
+                putVarIntV2 w nG
+                let putGs ys = case ys of
+                      [] -> ioReturn ()
+                      g : more -> do
+                        putTextV2 w widthCap False g
+                        putGs more
+                putGs gs
+                nC <- chargeBoundedV2 st cs
+                putVarIntV2 w nC
+                putCands cs
+                case sel of
+                  Absent -> putU8V2 w 0
+                  Given i -> do
+                    require (i >= 0 && i < nG) "DP v2 site given"
+                    putU8V2 w 1
+                    putVarIntV2 w i
+                  Chosen i -> do
+                    require (i >= 0 && i < nC && activeCand i cs) "DP v2 site chosen"
+                    putU8V2 w 2
+                    putVarIntV2 w i
+                putSites rest
+            putQueried :: Int -> [Int] -> IO ()
+            putQueried prev xs = case xs of
+              [] -> ioReturn ()
+              cid : rest -> do
+                require (cid >= 0 && cid < cInsts && cid > prev) "DP v2 queried class"
+                putVarIntV2 w cid
+                putQueried cid rest
+        putMems members
+        nPrb <- chargeBoundedV2 st probes
+        putVarIntV2 w nPrb
+        putProbes probes
+        nUse <- chargeBoundedV2 st uses
+        putVarIntV2 w nUse
+        putUses (0 - 1) (0 - 1) uses
+        nSit <- chargeBoundedV2 st sites
+        putVarIntV2 w nSit
+        putSites sites
+        nQry <- chargeBoundedV2 st queried
+        putVarIntV2 w nQry
+        putQueried (0 - 1) queried
+        gCount <- readIntArray st 7
+        writeIntArray st 7 (gCount + 1)
+    )
+
+withStreamWriterV2 ::
+  forall a.
+  Budget ->
+  String ->
+  StreamHeaderV2 ->
+  (StreamWriterV2 -> IO a) ->
+  IO (T.Either String (a, Int, Budget))
+withStreamWriterV2 (Budget maxBytes maxItems widthCap) path (StreamHeaderV2 pkg epoch32 relay32 emit32 flags) body =
+  attempt
+    ( do
+        require (maxBytes >= 172 && maxItems >= 1 && flags >= 0 && flags <= 1) "DP v2 stream limits"
+        let pkgLen = stringUtf8Length pkg
+        require (pkgLen > 0 && pkgLen <= widthCap) "DP v2 package"
+        eLen <- lengthByteArray epoch32
+        rLen <- lengthByteArray relay32
+        mLen <- lengthByteArray emit32
+        require (eLen == 32 && rLen == 32 && mLen == 32) "DP v2 header digest"
+        header <- streamHeaderV2
+        atomic
+          path
+          ( \file -> do
+              checkIO (writeByteSliceOrError file header (0, 16))
+              ((res, totalWritten, finalBudget), hex) <-
+                R.withDigest
+                  ""
+                  header
+                  ( \sha -> do
+                      st <- newIntArray 12 0
+                      ownersTbl <- stToIO (newSTArray 1 IM.empty)
+                      writeIntArray st 1 (maxBytes - 48)
+                      writeIntArray st 2 maxItems
+                      writeIntArray st 8 widthCap
+                      let writer = StreamWriterV2 file sha st ownersTbl pkg
+                      catchIOError
+                        ( do
+                            let cap = L.min (maxBytes - 48) 65536
+                                initCap = L.min cap 4096
+                            buf <- checked (newByteBufOrError initCap cap)
+                            writeIntArray st 0 buf
+                            writeIntArray st 11 0
+                            putTextV2 writer widthCap False pkg
+                            putBytes32V2 writer epoch32
+                            putBytes32V2 writer relay32
+                            putBytes32V2 writer emit32
+                            putU8V2 writer flags
+                            res <- body writer
+                            activeCheckV2 writer
+                            gCnt <- readIntArray st 7
+                            oCnt <- readIntArray st 3
+                            sCnt <- readIntArray st 4
+                            yCnt <- readIntArray st 5
+                            fCnt <- readIntArray st 6
+                            cCnt <- readIntArray st 9
+                            require
+                              ( gCnt <= 4294967295
+                                  && oCnt <= 4294967295
+                                  && sCnt <= 4294967295
+                                  && yCnt <= 4294967295
+                                  && fCnt <= 4294967295
+                                  && cCnt <= 4294967295
+                              )
+                              "DP v2 record count overflow"
+                            putU8V2 writer 0
+                            putU32LeV2 writer gCnt
+                            putU32LeV2 writer oCnt
+                            putU32LeV2 writer sCnt
+                            putU32LeV2 writer yCnt
+                            putU32LeV2 writer fCnt
+                            putU32LeV2 writer cCnt
+                            flushWriterV2 writer False
+                            writeIntArray st 10 2
+                            remBytes <- readIntArray st 1
+                            remItems <- readIntArray st 2
+                            ioReturn (res, maxBytes - remBytes, Budget remBytes remItems widthCap)
+                        )
+                        ( \err -> do
+                            buf <- readIntArray st 0
+                            if buf /= 0 then byteBufAbort buf else ioReturn ()
+                            writeIntArray st 0 0
+                            writeIntArray st 10 2
+                            writeIntArray st 11 0
+                            ioError err
+                        )
+                  )
+              raw32 <- hexToBytes32 hex
+              checkIO (writeByteSliceOrError file raw32 (0, 32))
+              ioReturn (res, totalWritten, finalBudget)
+          )
+    )
+
+-- 64 KiB windowed streaming decoder for DP v2.
+data CursorV2
+  = CursorV2 !Int !Int !Int !Int !ByteArray !Int !Int !Int !Int
+
+refillV2 :: CursorV2 -> IO CursorV2
+refillV2 c@(CursorV2 file sha pos end _ _ avail items cap) =
+  if avail > 0
+    then ioReturn c
+    else do
+      require (pos < end) "DP v2 truncated"
+      let n = L.min 65536 (end - pos)
+      win <- checked (readByteRangeOrError file pos n)
+      checkIO (sha256FeedOrError sha win (0, n))
+      ioReturn (CursorV2 file sha pos end win 0 n items cap)
+
+readU8V2 :: CursorV2 -> IO (Int, CursorV2)
+readU8V2 c0 = do
+  CursorV2 file sha pos end buf idx avail items cap <- refillV2 c0
+  b <- readByteArray buf idx
+  let nextPos = pos + 1
+      nextIdx = idx + 1
+      nextAvail = avail - 1
+  seq nextPos (seq nextIdx (seq nextAvail (ioReturn (b, CursorV2 file sha nextPos end buf nextIdx nextAvail items cap))))
+
+readU32LeV2 :: CursorV2 -> IO (Int, CursorV2)
+readU32LeV2 c0 = do
+  (b0, c1) <- readU8V2 c0
+  (b1, c2) <- readU8V2 c1
+  (b2, c3) <- readU8V2 c2
+  (b3, c4) <- readU8V2 c3
+  let v = orInt b0 (orInt (shiftLInt b1 8) (orInt (shiftLInt b2 16) (shiftLInt b3 24)))
+  seq v (ioReturn (v, c4))
+
+readNatV2 :: CursorV2 -> IO (Int, CursorV2)
+readNatV2 = go 0 0
+  where
+    go :: Int -> Int -> CursorV2 -> IO (Int, CursorV2)
+    go shift acc c0 = do
+      (b, c1) <- readU8V2 c0
+      -- Keep unsigned LEB128 strictly below 2^62 so 64-bit GHC and 63-bit
+      -- tagged native MLF Int agree identically on every valid and invalid input.
+      require (shift < 56 || b < 64) "DP v2 varint overflow"
+      require (shift == 0 || b /= 0) "DP v2 nonminimal varint"
+      let v = orInt acc (shiftLInt (andInt b 127) shift)
+      if b < 128 then seq v (ioReturn (v, c1)) else seq v (go (shift + 7) v c1)
+
+readExactBytesV2 :: Int -> CursorV2 -> IO (ByteArray, CursorV2)
+readExactBytesV2 total c0@(CursorV2 _ _ pos end _ _ _ _ _) = do
+  require (total >= 0 && total <= end - pos) "DP v2 truncated bytes"
+  out <- newByteArray total 0
+  let copy :: Int -> Int -> CursorV2 -> IO (ByteArray, CursorV2)
+      copy off left cur =
+        if left == 0
+          then ioReturn (out, cur)
+          else do
+            CursorV2 file sha p e buf idx avail items cap <- refillV2 cur
+            let chunk = L.min left avail
+            checkIO (copyByteArraySliceOrError (out, off) (buf, idx) chunk)
+            let nextOff = off + chunk
+                nextLeft = left - chunk
+                nextPos = p + chunk
+                nextIdx = idx + chunk
+                nextAvail = avail - chunk
+            seq nextOff (seq nextLeft (copy nextOff nextLeft (CursorV2 file sha nextPos e buf nextIdx nextAvail items cap)))
+  copy 0 total c0
+
+readTextV2 :: Bool -> CursorV2 -> IO (String, CursorV2)
+readTextV2 allowEmpty c0 = do
+  (n, c1@(CursorV2 file sha pos end buf idx avail items cap)) <- readNatV2 c0
+  require ((allowEmpty || n > 0) && n <= cap && n <= end - pos) "DP v2 text"
+  if n == 0
+    then ioReturn ("", c1)
+    else
+      if n <= avail
+        then do
+          res <- W.readUtf8StrictIO buf idx (idx + n)
+          txt <- need res
+          let nextPos = pos + n
+              nextIdx = idx + n
+              nextAvail = avail - n
+          seq nextPos (ioReturn (txt, CursorV2 file sha nextPos end buf nextIdx nextAvail items cap))
+        else do
+          (raw, c2) <- readExactBytesV2 n c1
+          res <- W.strictUtf8 cap raw
+          txt <- need res
+          ioReturn (txt, c2)
+
+spendItemsV2 :: Int -> CursorV2 -> IO CursorV2
+spendItemsV2 cost (CursorV2 file sha pos end buf idx avail items cap) = do
+  require (cost >= 0 && cost <= items) "DP v2 item budget"
+  let left = items - cost
+  seq left (ioReturn (CursorV2 file sha pos end buf idx avail left cap))
+
+readVecV2 :: forall a. (CursorV2 -> IO (a, CursorV2)) -> CursorV2 -> IO ([a], CursorV2)
+readVecV2 elemRead c0 = do
+  (cnt, c1@(CursorV2 _ _ pos end _ _ _ _ _)) <- readNatV2 c0
+  require (cnt <= end - pos) "DP v2 count"
+  c2 <- spendItemsV2 cnt c1
+  let loop n acc cur =
+        if n == 0
+          then let out = L.reverse acc in seq out (ioReturn (out, cur))
+          else do
+            (x, next) <- elemRead cur
+            let more = x : acc
+                remN = n - 1
+            seq x (seq more (seq remN (loop remN more next)))
+  loop cnt [] c2
+
+readExportSpecV2 :: CursorV2 -> IO (T.Export, CursorV2)
+readExportSpecV2 c0 = do
+  (t, c1) <- readU8V2 c0
+  case t of
+    0 -> do
+      (n, c2) <- readTextV2 False c1
+      ioReturn (T.ExportValue n, c2)
+    1 -> do
+      (n, c2) <- readTextV2 False c1
+      ioReturn (T.ExportType n T.Abstract, c2)
+    2 -> do
+      (n, c2) <- readTextV2 False c1
+      ioReturn (T.ExportType n T.AllMembers, c2)
+    3 -> do
+      (n, c2) <- readTextV2 False c1
+      (ms, c3) <- readVecV2 (readTextV2 False) c2
+      ioReturn (T.ExportType n (T.Members ms), c3)
+    4 -> do
+      (n, c2) <- readTextV2 False c1
+      ioReturn (T.ExportModule n, c2)
+    _ -> need (T.Left "DP v2 export spec")
+
+readSelectionV2 :: CursorV2 -> IO (T.Selection, CursorV2)
+readSelectionV2 c0 = do
+  (t, c1) <- readU8V2 c0
+  case t of
+    0 -> ioReturn (T.Everything, c1)
+    1 -> do
+      (xs, c2) <- readVecV2 readExportSpecV2 c1
+      ioReturn (T.Only xs, c2)
+    2 -> do
+      (xs, c2) <- readVecV2 readExportSpecV2 c1
+      ioReturn (T.Hiding xs, c2)
+    _ -> need (T.Left "DP v2 selection")
+
+readRoleV2 :: CursorV2 -> IO (F.Role, CursorV2)
+readRoleV2 c0 = do
+  (t, c1) <- readU8V2 c0
+  case t of
+    0 -> ioReturn (F.Value, c1)
+    1 -> ioReturn (F.Datatype, c1)
+    2 -> ioReturn (F.Class, c1)
+    3 -> do
+      (p, c2) <- readTextV2 False c1
+      ioReturn (F.Constructor p, c2)
+    4 -> do
+      (p, c2) <- readTextV2 False c1
+      ioReturn (F.Method p, c2)
+    5 -> ioReturn (F.BuiltinType, c1)
+    6 -> do
+      (code, c2) <- readNatV2 c1
+      case L.find (\p -> P.primitiveCode p == code) P.allPrimitives of
+        T.Just prim -> ioReturn (F.Primitive prim, c2)
+        T.Nothing -> need (T.Left "DP v2 primitive")
+    7 -> do
+      (b, c2) <- readU8V2 c1
+      require (b <= 1) "DP v2 bool role"
+      ioReturn (F.Boolean (b == 1), c2)
+    8 -> ioReturn (F.ManagedConstraint, c1)
+    9 -> ioReturn (F.TypeSynonym, c1)
+    10 -> do
+      (p, c2) <- readTextV2 False c1
+      ioReturn (F.FieldSelector p, c2)
+    _ -> need (T.Left "DP v2 role")
+
+decodeAspectV2 :: Int -> IO Aspect
+decodeAspectV2 n = case n of
+  1 -> ioReturn Scheme
+  2 -> ioReturn Nominal
+  3 -> ioReturn Layout
+  4 -> ioReturn Field
+  5 -> ioReturn Synonym
+  6 -> ioReturn Method
+  7 -> ioReturn Class
+  8 -> ioReturn Instance
+  9 -> ioReturn Fixities
+  10 -> ioReturn Projection
+  _ -> need (T.Left "DP v2 aspect")
+
+decodeStageV2 :: Int -> IO Stage
+decodeStageV2 n = case n of
+  0 -> ioReturn Ordinary
+  1 -> ioReturn Implicit
+  2 -> ioReturn Fixity
+  3 -> ioReturn Child
+  4 -> ioReturn Metadata
+  5 -> ioReturn Export
+  6 -> ioReturn Generated
+  _ -> need (T.Left "DP v2 stage")
+
+decodeRouteV2 :: Int -> IO Route
+decodeRouteV2 n = case n of
+  0 -> ioReturn Superclass
+  1 -> ioReturn Dictionary
+  2 -> ioReturn Default
+  3 -> ioReturn Derived
+  _ -> need (T.Left "DP v2 route")
+
+foldStreamV2 ::
+  forall a.
+  Budget ->
+  String ->
+  (TablesV2 -> a -> GroupV2 -> T.Either String a) ->
+  a ->
+  IO (T.Either String (StreamHeaderV2, TablesV2, a, Budget))
+foldStreamV2 (Budget maxBytes maxItems widthCap) path step seed =
+  attempt
+    ( do
+        require (maxBytes >= 16 && maxItems >= 1) "DP v2 read limits"
+        (file, size) <- checked (openByteReaderOrError path maxBytes)
+        withFile
+          file
+          ( do
+              require (size >= 16) "DP v2 stream truncated"
+              magicBytes <- checked (readByteRangeOrError file 0 16)
+              prefixMatch <- byteArrayFromString "MLF-DP-STREAM\0"
+              let checkPrefix :: Int -> IO Bool
+                  checkPrefix i =
+                    if i == 14
+                      then ioReturn True
+                      else do
+                        a <- readByteArray magicBytes i
+                        b <- readByteArray prefixMatch i
+                        if a == b then checkPrefix (i + 1) else ioReturn False
+              isDp <- checkPrefix 0
+              require isDp "DP v2 stream header"
+              vMajor <- readByteArray magicBytes 14
+              vMinor <- readByteArray magicBytes 15
+              require (vMajor == 2 && vMinor == 0) "DP unsupported version"
+              require (maxBytes >= 172) "DP v2 read limits"
+              require (size >= 172) "DP v2 stream truncated"
+              let end = size - 32
+              (result, expectedHex) <-
+                R.withDigest
+                  ""
+                  magicBytes
+                  ( \sha -> do
+                      emptyBuf <- newByteArray 0 0
+                      let c0 = CursorV2 file sha 16 end emptyBuf 0 0 maxItems widthCap
+                      (pkg, c1) <- readTextV2 False c0
+                      (epoch32, c2) <- readExactBytesV2 32 c1
+                      (relay32, c3) <- readExactBytesV2 32 c2
+                      (emit32, c4) <- readExactBytesV2 32 c3
+                      (flags, c5) <- readU8V2 c4
+                      require (flags == 0 || flags == 1) "DP unsupported version"
+                      let hdr = StreamHeaderV2 pkg epoch32 relay32 emit32 flags
+                          initTables = TablesV2 hdr IM.empty IM.empty IM.empty IM.empty IM.empty 0 0 0 0 0
+                          loop cur tbl@(TablesV2 _ owners scopes syms facets cInsts oCnt sCnt yCnt fCnt cCnt) gCnt acc = do
+                            (recTag, cur1) <- readU8V2 cur
+                            case recTag of
+                              0 -> do
+                                (eg, k1) <- readU32LeV2 cur1
+                                (eo, k2) <- readU32LeV2 k1
+                                (es, k3) <- readU32LeV2 k2
+                                (ey, k4) <- readU32LeV2 k3
+                                (ef, k5) <- readU32LeV2 k4
+                                (ec, CursorV2 _ _ finalPos finalEnd _ _ _ remItems _) <- readU32LeV2 k5
+                                require (finalPos == finalEnd) "DP v2 trailing bytes"
+                                require (eg == gCnt && eo == oCnt && es == sCnt && ey == yCnt && ef == fCnt && ec == cCnt) "DP v2 record counts"
+                                ioReturn (hdr, tbl, acc, Budget (maxBytes - size) remItems widthCap)
+                              1 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (opkg, k2) <- readTextV2 False k1
+                                (omod, k3) <- readTextV2 False k2
+                                (hasSrc, k4) <- readU8V2 k3
+                                require (hasSrc <= 1) "DP v2 owner flag"
+                                (mSrc, k5) <-
+                                  if hasSrc == 1
+                                    then do
+                                      (d, kNext) <- readExactBytesV2 32 k4
+                                      ioReturn (T.Just d, kNext)
+                                    else ioReturn (T.Nothing, k4)
+                                let entry = OwnerEntryV2 (O.Owner opkg omod) mSrc
+                                    nextOwners = IM.insert oCnt entry owners
+                                    nextCnt = oCnt + 1
+                                seq entry (seq nextOwners (seq nextCnt (loop k5 (TablesV2 hdr nextOwners scopes syms facets cInsts nextCnt sCnt yCnt fCnt cCnt) gCnt acc)))
+                              2 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (oid, k2) <- readNatV2 k1
+                                require (oid < oCnt) "DP v2 scope owner"
+                                (sFlags, k3) <- readU8V2 k2
+                                require (sFlags <= 7) "DP unsupported version"
+                                let readImp x0 = do
+                                      (prov, x1) <- readTextV2 False x0
+                                      (q, x2) <- readU8V2 x1
+                                      require (q <= 1) "DP v2 import qual"
+                                      (al, x3) <- readTextV2 True x2
+                                      (sel, x4) <- readSelectionV2 x3
+                                      ioReturn (ScopeImportV2 prov (q == 1) al sel, x4)
+                                    readExp x0 = do
+                                      (sp, x1) <- readU8V2 x0
+                                      require (sp <= 1) "DP v2 scope space"
+                                      (nm, x2) <- readTextV2 False x1
+                                      (sid, x3) <- readNatV2 x2
+                                      require (sid < yCnt) "DP v2 scope export sym"
+                                      ioReturn ((if sp == 0 then F.Terms else F.Types, nm, sid), x3)
+                                    readShd x0 = do
+                                      (sp, x1) <- readU8V2 x0
+                                      require (sp <= 1) "DP v2 shadow space"
+                                      (nm, x2) <- readTextV2 False x1
+                                      ioReturn ((if sp == 0 then F.Terms else F.Types, nm), x2)
+                                (imps, k4) <- readVecV2 readImp k3
+                                (exps, k5) <- readVecV2 readExp k4
+                                (shds, k6) <- readVecV2 readShd k5
+                                let entry = ScopePlanV2 oid sFlags imps exps shds
+                                    nextScopes = IM.insert sCnt entry scopes
+                                    nextCnt = sCnt + 1
+                                seq entry (seq nextScopes (seq nextCnt (loop k6 (TablesV2 hdr owners nextScopes syms facets cInsts oCnt nextCnt yCnt fCnt cCnt) gCnt acc)))
+                              3 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (stag, k2) <- readU8V2 k1
+                                require (stag <= 6) "DP v2 symbol tag"
+                                (oid, k3) <- readNatV2 k2
+                                OwnerEntryV2 ownerObj@(O.Owner opkg omod) _ <- case IM.lookup oid owners of
+                                  T.Just o -> ioReturn o
+                                  T.Nothing -> need (T.Left "DP v2 symbol owner")
+                                (symObj, k4) <-
+                                  if stag == 5
+                                    then do
+                                      (hk, kNext) <- readTextV2 False k3
+                                      ioReturn (O.Restricted (O.Dictionary ownerObj hk), kNext)
+                                    else do
+                                      (spell, x1) <- readTextV2 False k3
+                                      (rl, x2) <- readRoleV2 x1
+                                      ent <- need (reconstructEntityV2 omod spell rl)
+                                      let kObj = O.Key opkg ent
+                                      case stag of
+                                        0 -> ioReturn (O.Exposed kObj, x2)
+                                        1 -> ioReturn (O.Restricted (O.Layout kObj), x2)
+                                        2 -> ioReturn (O.Restricted (O.Wrapper kObj), x2)
+                                        3 -> ioReturn (O.Restricted (O.DefaultMethod kObj), x2)
+                                        4 -> do
+                                          (slot, x3) <- readNatV2 x2
+                                          ioReturn (O.Restricted (O.Superclass kObj slot), x3)
+                                        6 -> ioReturn (O.Restricted (O.MethodSelector kObj), x2)
+                                        _ -> need (T.Left "DP v2 symbol tag")
+                                require (O.compareOwner ownerObj (O.origin symObj) == 0) "DP v2 symbol owner mismatch"
+                                let nextSyms = IM.insert yCnt symObj syms
+                                    nextCnt = yCnt + 1
+                                seq symObj (seq nextSyms (seq nextCnt (loop k4 (TablesV2 hdr owners scopes nextSyms facets cInsts oCnt sCnt nextCnt fCnt cCnt) gCnt acc)))
+                              4 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (atag, k2) <- readU8V2 k1
+                                (facetObj, k3) <-
+                                  if atag == 0
+                                    then ioReturn (IdentityV2, k2)
+                                    else do
+                                      asp <- decodeAspectV2 atag
+                                      (d32, x1) <- readExactBytesV2 32 k2
+                                      (prot, x2) <- readU8V2 x1
+                                      require (prot <= 1) "DP v2 facet flag"
+                                      (cls, x3) <- readTextV2 True x2
+                                      ioReturn (ObservedV2 asp d32 (prot == 1) cls, x3)
+                                let nextFacets = IM.insert fCnt facetObj facets
+                                    nextCnt = fCnt + 1
+                                seq facetObj (seq nextFacets (seq nextCnt (loop k3 (TablesV2 hdr owners scopes syms nextFacets cInsts oCnt sCnt yCnt nextCnt cCnt) gCnt acc)))
+                              6 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (oid, k2) <- readNatV2 k1
+                                (csid, k3) <- readNatV2 k2
+                                require (oid < oCnt && csid < yCnt) "DP v2 class inst ref"
+                                (d32, k4) <- readExactBytesV2 32 k3
+                                let entry = ClassInstV2 oid csid d32
+                                    nextInsts = IM.insert cCnt entry cInsts
+                                    nextCnt = cCnt + 1
+                                seq entry (seq nextInsts (seq nextCnt (loop k4 (TablesV2 hdr owners scopes syms facets nextInsts oCnt sCnt yCnt fCnt nextCnt) gCnt acc)))
+                              5 -> do
+                                k1 <- spendItemsV2 1 cur1
+                                (oid, k2) <- readNatV2 k1
+                                case IM.lookup oid owners of
+                                  T.Just (OwnerEntryV2 (O.Owner opkg _) (T.Just _)) ->
+                                    require (eqString opkg pkg) "DP v2 group package"
+                                  _ -> need (T.Left "DP v2 group owner")
+                                (sref, k3) <- readNatV2 k2
+                                require (sref <= sCnt) "DP v2 group scope"
+                                (gfl, k4) <- readU8V2 k3
+                                require (gfl < 16) "DP unsupported version"
+                                let mtag = andInt gfl 3
+                                    wild = andInt gfl 4 /= 0
+                                    hasAst = andInt gfl 8 /= 0
+                                modeObj <- case mtag of
+                                  0 -> ioReturn KeepRawV2
+                                  1 -> ioReturn AdaptedBodyV2
+                                  2 -> ioReturn ModuleOnlyV2
+                                  _ -> need (T.Left "DP v2 body mode")
+                                (mAst, k4b) <-
+                                  if hasAst
+                                    then do
+                                      (d32, kNext) <- readExactBytesV2 32 k4
+                                      ioReturn (T.Just d32, kNext)
+                                    else ioReturn (T.Nothing, k4)
+                                (mems, k5) <- readVecV2 (readTextV2 False) k4b
+                                require (mtag == 2 || L.not (L.null mems)) "DP v2 empty group"
+                                let readPrb x0 = do
+                                      (sid, x1) <- readNatV2 x0
+                                      require (sid < sCnt) "DP v2 probe scope"
+                                      (code, x2) <- readU8V2 x1
+                                      stg <- decodeStageV2 (quotInt code 2)
+                                      let sp = if remInt code 2 == 0 then F.Terms else F.Types
+                                      (spell, x3) <- readTextV2 False x2
+                                      (at, x4) <- readU8V2 x3
+                                      (ans, x5) <- case at of
+                                        0 -> ioReturn (MissV2, x4)
+                                        1 -> ioReturn (LocalShadowV2, x4)
+                                        2 -> do
+                                          (sy, y1) <- readNatV2 x4
+                                          (fa, y2) <- readNatV2 y1
+                                          require (sy < yCnt && fa < fCnt) "DP v2 probe hit"
+                                          ioReturn (HitV2 sy fa, y2)
+                                        3 -> do
+                                          (sids, y1) <- readVecV2 readNatV2 x4
+                                          let checkS ys = case ys of
+                                                [] -> ioReturn ()
+                                                y : more -> do
+                                                  require (y < yCnt) "DP v2 probe mult sym"
+                                                  checkS more
+                                          checkS sids
+                                          (rk, y2) <- readNatV2 y1
+                                          let cnt = L.length sids
+                                          require (cnt >= 2 && rk <= cnt) "DP v2 probe mult"
+                                          ioReturn (MultipleV2 sids rk, y2)
+                                        _ -> need (T.Left "DP v2 probe answer")
+                                      ioReturn (ProbeV2 sid stg sp spell ans, x5)
+                                    readUses x0 = do
+                                      (cnt, x1@(CursorV2 _ _ pU eU _ _ _ _ _)) <- readNatV2 x0
+                                      require (cnt <= eU - pU) "DP v2 use count"
+                                      x2 <- spendItemsV2 cnt x1
+                                      let goU :: Int -> Int -> Int -> [UseV2] -> CursorV2 -> IO ([UseV2], CursorV2)
+                                          goU n prevS prevF accU curU =
+                                            if n == 0
+                                              then let out = L.reverse accU in seq out (ioReturn (out, curU))
+                                              else do
+                                                (sy, y1) <- readNatV2 curU
+                                                (fa, y2) <- readNatV2 y1
+                                                require (sy < yCnt && fa < fCnt) "DP v2 use ref"
+                                                require (sy > prevS || (sy == prevS && fa > prevF)) "DP v2 use order"
+                                                let u = UseV2 sy fa
+                                                    more = u : accU
+                                                    remN = n - 1
+                                                seq u (seq more (seq remN (goU remN sy fa more y2)))
+                                      goU cnt (0 - 1) (0 - 1) [] x2
+                                    readCand x0 = do
+                                      (fl, x1) <- readU8V2 x0
+                                      require (fl < 16) "DP unsupported version"
+                                      rt <- decodeRouteV2 (andInt fl 3)
+                                      let reach = andInt fl 4 /= 0
+                                          en = andInt fl 8 /= 0
+                                      (sy, x2) <- readNatV2 x1
+                                      require (sy < yCnt) "DP v2 cand sym"
+                                      (hk, x3) <- readTextV2 False x2
+                                      ioReturn (CandidateV2 rt sy hk reach en, x3)
+                                    activeAt :: Int -> [CandidateV2] -> Bool
+                                    activeAt i cs = case cs of
+                                      [] -> False
+                                      CandidateV2 _ _ _ reach en : rest ->
+                                        if i == 0 then reach && en else activeAt (i - 1) rest
+                                    readSit x0 = do
+                                      (sk, x1) <- readTextV2 False x0
+                                      (ctx, x2) <- readTextV2 False x1
+                                      (gs, x3) <- readVecV2 (readTextV2 False) x2
+                                      (cs, x4) <- readVecV2 readCand x3
+                                      (st, x5) <- readU8V2 x4
+                                      (sel, x6) <- case st of
+                                        0 -> ioReturn (Absent, x5)
+                                        1 -> do
+                                          (idx, y1) <- readNatV2 x5
+                                          require (idx < L.length gs) "DP v2 site given"
+                                          ioReturn (Given idx, y1)
+                                        2 -> do
+                                          (idx, y1) <- readNatV2 x5
+                                          require (idx < L.length cs && activeAt idx cs) "DP v2 site chosen"
+                                          ioReturn (Chosen idx, y1)
+                                        _ -> need (T.Left "DP v2 site selection")
+                                      ioReturn (SiteV2 sk ctx gs cs sel, x6)
+                                    readQueried x0 = do
+                                      (cnt, x1@(CursorV2 _ _ pQ eQ _ _ _ _ _)) <- readNatV2 x0
+                                      require (cnt <= eQ - pQ) "DP v2 queried count"
+                                      x2 <- spendItemsV2 cnt x1
+                                      let goQ :: Int -> Int -> [Int] -> CursorV2 -> IO ([Int], CursorV2)
+                                          goQ n prev accQ curQ =
+                                            if n == 0
+                                              then let out = L.reverse accQ in seq out (ioReturn (out, curQ))
+                                              else do
+                                                (cid, y1) <- readNatV2 curQ
+                                                require (cid < cCnt && cid > prev) "DP v2 queried class"
+                                                let more = cid : accQ
+                                                    remN = n - 1
+                                                seq more (seq remN (goQ remN cid more y1))
+                                      goQ cnt (0 - 1) [] x2
+                                (prbs, k6) <- readVecV2 readPrb k5
+                                (uses, k7) <- readUses k6
+                                (sits, k8) <- readVecV2 readSit k7
+                                (qrys, k9) <- readQueried k8
+                                let grp = GroupV2 oid sref modeObj wild mAst mems prbs uses sits qrys
+                                nextAcc <- need (step tbl acc grp)
+                                let nextG = gCnt + 1
+                                seq nextAcc (seq nextG (loop k9 tbl nextG nextAcc))
+                              _ -> need (T.Left "DP v2 unknown tag")
+                      loop c5 initTables 0 seed
+                  )
+              expectedRaw <- hexToBytes32 expectedHex
+              actualRaw <- checked (readByteRangeOrError file end 32)
+              same <- byteArrayEqual expectedRaw actualRaw
+              require same "DP v2 stream checksum"
               ioReturn result
           )
     )
