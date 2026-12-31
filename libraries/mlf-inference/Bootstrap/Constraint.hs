@@ -237,6 +237,8 @@ replaceCandidateTable memo table = case memo of
   BatchedEnvironments _ -> BatchedEnvironments table
   SeparateEnvironments -> SeparateEnvironments
 
+-- Force each cache update where it is produced. Deferring the fourth
+-- field of a Generate result retains one test per graph edit until flush.
 data FlushCache = NoFlushCache | FlushedSolver Solver Int [Int]
 
 data GraphSolver
@@ -387,9 +389,10 @@ setGraphPreservingFrom start graph =
                 nextCache = case cache of
                   NoFlushCache -> NoFlushCache
                   FlushedSolver _ base _ -> if start >= base then cache else NoFlushCache
-             in seq strict (Right ((), Generation strict eqs es, memo, nextCache))
+             in seq strict (seq nextCache (Right ((), Generation strict eqs es, memo, nextCache)))
     )
 
+setGraphWithExports :: [Int] -> Graph -> Generate ()
 setGraphWithExports exports graph =
   WithCandidates
     ( \_ _ memo cache state ->
@@ -400,9 +403,15 @@ setGraphWithExports exports graph =
                   NoFlushCache -> NoFlushCache
                   FlushedSolver solved base previous ->
                     if all (\k -> k < base) exports
-                      then FlushedSolver solved base (append exports previous)
+                      then case exports of
+                        [] -> cache
+                        _ ->
+                          -- Construct only the new prefix, in order. The
+                          -- previous export list may still be unevaluated.
+                          let merged = foldlStrict (\acc x -> x : acc) previous (reverse exports)
+                           in seq merged (FlushedSolver solved base merged)
                       else NoFlushCache
-             in seq strict (Right ((), Generation strict eqs es, memo, nextCache))
+             in seq strict (seq nextCache (Right ((), Generation strict eqs es, memo, nextCache)))
     )
 
 newNode tag parent flag =
@@ -423,7 +432,7 @@ setNode identity node =
                 nextCache = case cache of
                   NoFlushCache -> NoFlushCache
                   FlushedSolver _ base _ -> if identity >= base then cache else NoFlushCache
-             in seq strict (Right ((), Generation strict eqs es, memo, nextCache))
+             in seq strict (seq nextCache (Right ((), Generation strict eqs es, memo, nextCache)))
     )
 
 -- Source names remain hygienic environment keys. Only the target display
@@ -480,16 +489,17 @@ flushGenerationFor useCatalog pending =
                       continueGraph previous exports graph (reverse eqs) (reverse es)
                   solved <- improveGraph useCatalog continueGraph (memoFunDeps memo) roots (reverse es) initial
                   let nextGraph = Solver.solverGraph solved
+                      nextId = G.nextId nextGraph
                       nextCache =
                         if IM.size (G.nodes nextGraph) >= 256
-                          then FlushedSolver solved (G.nextId nextGraph) []
+                          then seq nextId (FlushedSolver solved nextId [])
                           else NoFlushCache
-                  Right ((), Generation nextGraph [] [], memo, nextCache)
+                  seq nextGraph (seq nextCache (Right ((), Generation nextGraph [] [], memo, nextCache)))
                 else do
                   initial <- solveGraph graph (reverse eqs) (reverse es)
                   solved <- improveGraph useCatalog continueGraph (memoFunDeps memo) roots (reverse es) initial
                   finished <- Solver.finish solved
-                  Right ((), Generation finished [] [], memo, NoFlushCache)
+                  seq finished (Right ((), Generation finished [] [], memo, NoFlushCache))
         )
 
 equality a b =
@@ -4017,12 +4027,7 @@ depRound useCatalog ds deps children initial holes previous =
               _ -> Nothing
             rows = mapMaybe instanceRow bindings
             relevant = depReach ds source deps rows
-            byClass = foldlStrict (\m row@(c, _, _) -> M.insertWith compareString append c [row] m) M.empty rows
-            lookupClass cls =
-              if useCatalog
-                then reverse (M.findWithDefault compareString [] cls byClass)
-                else filter (\(c, _, _) -> eqString c cls) rows
-         in (relevant, lookupClass)
+         in (relevant, rows, M.empty)
       localInstance b = case depRole b of InstanceEvidence -> True; _ -> False
       -- Only reached module scopes can share an index in this round.
       -- Explicit rows and local instances never use the directory.
@@ -4040,45 +4045,61 @@ depRound useCatalog ds deps children initial holes previous =
                 map (depBindingType ds) (filter (\b -> role (depRole b) && depOrdinaryBinding graph children b) allBindings)
               given = select (\r -> case r of GivenEvidence -> True; _ -> False)
               supers = mapIndexed (\i s -> (i, s)) (select (\r -> case r of SuperclassEvidence -> True; _ -> False))
-              (nextDirectory, (relevant, lookupClass)) =
-                -- Public constraints need not define a token until depScopeEq.
-                if not useCatalog || token == (-1) || any localInstance locals
-                  then (directory, index (depGraph work) allBindings)
-                  else case IM.lookup token directory of
+              -- Public constraints need not define a token until depScopeEq.
+              sharedScope = useCatalog && token /= (-1) && not (any localInstance locals)
+              scopeIndex =
+                if sharedScope
+                  then case IM.lookup token directory of
                     Just cached -> (directory, cached)
                     Nothing ->
                       let entry = index graph candidates
                        in (IM.insert token entry directory, entry)
-              insts = filter (\(_, xs, _) -> length xs == length args) (lookupClass cls)
+                  else (directory, index (depGraph work) allBindings)
               combine = depPair ds gen rules args
-          if not (relevant cls)
-            then visit nextDirectory seen expansions charged rest
-            else do
-              (checked, duplicate) <- depFind ds charged compareGoal seen
-              if isJust duplicate
-                then visit nextDirectory seen expansions checked rest
+          case scopeIndex of
+            (nextDirectory, (relevant, rows, perClass)) ->
+              if not (relevant cls)
+                then visit nextDirectory seen expansions charged rest
                 else do
-                  (projected, givens) <- depGivenClosure ds gen checked supers given
-                  let local = map snd (filter (\(c, ys) -> eqString c cls && length ys == length args) givens)
-                  (tested, supplied) <- depFind ds projected (\ys -> Just (zip args ys)) local
-                  improved <-
-                    if null rules
-                      then Right tested
-                      else do
-                        withGivens <- foldEither combine tested local
-                        withInstances <- foldEither (depFromInstance ds gen rules args) withGivens insts
-                        foldEither (\acc (DepGoal _ _ _ ys) -> combine acc ys) withInstances (filter same seen)
-                  -- A local proof wins over a global instance, even when
-                  -- only the latter's prerequisites have dependencies.
-                  (next, children) <- case supplied of
-                    Just _ -> Right (improved, [])
-                    Nothing -> do
-                      (searched, cached) <- depFind ds improved (compose compareGoal fst) previous
-                      case cached of
-                        Just (_, saved) -> Right (searched, saved)
-                        Nothing -> depChildren ds gen scope relevant args insts searched
-                  let remembered = if null children then expansions else (goal, children) : expansions
-                  visit nextDirectory (goal : seen) remembered next (append children rest)
+                  (checked, duplicate) <- depFind ds charged compareGoal seen
+                  if isJust duplicate
+                    then visit nextDirectory seen expansions checked rest
+                    else do
+                      -- Cache the lazy selection, never a pre-scan. An earlier
+                      -- row can exhaust the budget before a later class is read.
+                      let matched = filter (\(c, _, _) -> eqString c cls) rows
+                          selectClass =
+                            if sharedScope
+                              then case M.lookup compareString cls perClass of
+                                Just saved -> (nextDirectory, saved)
+                                Nothing ->
+                                  let classes = M.insert compareString cls matched perClass
+                                   in (IM.insert token (relevant, rows, classes) nextDirectory, matched)
+                              else (nextDirectory, matched)
+                      case selectClass of
+                        (updated, selected) -> do
+                          let insts = filter (\(_, xs, _) -> length xs == length args) selected
+                          (projected, givens) <- depGivenClosure ds gen checked supers given
+                          let local = map snd (filter (\(c, ys) -> eqString c cls && length ys == length args) givens)
+                          (tested, supplied) <- depFind ds projected (\ys -> Just (zip args ys)) local
+                          improved <-
+                            if null rules
+                              then Right tested
+                              else do
+                                withGivens <- foldEither combine tested local
+                                withInstances <- foldEither (depFromInstance ds gen rules args) withGivens insts
+                                foldEither (\acc (DepGoal _ _ _ ys) -> combine acc ys) withInstances (filter same seen)
+                          -- A local proof wins over a global instance, even when
+                          -- only the latter's prerequisites have dependencies.
+                          (next, children) <- case supplied of
+                            Just _ -> Right (improved, [])
+                            Nothing -> do
+                              (searched, cached) <- depFind ds improved (compose compareGoal fst) previous
+                              case cached of
+                                Just (_, saved) -> Right (searched, saved)
+                                Nothing -> depChildren ds gen scope relevant args insts searched
+                          let remembered = if null children then expansions else (goal, children) : expansions
+                          visit updated (goal : seen) remembered next (append children rest)
    in visit IM.empty [] [] initial (mapMaybe makeGoal holes)
 
 -- Explicit frames replace, rather than extend, the current lexical givens.
