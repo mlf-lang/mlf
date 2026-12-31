@@ -129,6 +129,7 @@ run = do
   callbackKeys
   callbackCache
   doublePrimitives
+  doubleArrayWorkers
   let int = T.XCon "Int" []
       unit = T.XCon "()" []
       ioUnit = T.XCon "IO" [unit]
@@ -655,6 +656,114 @@ doublePrimitives = do
     length (calls "mlf_box_int64" conversions) == depth
       && length (calls "mlf_int_to_double" conversions) == depth
       && null (calls "mlf_prim1" conversions)
+
+-- Check both complete paths of a read followed by a write, including
+-- every trap edge. A NaN takes the original boxed path without a reread.
+doubleArrayWorkers :: IO ()
+doubleArrayWorkers = do
+  let [a, x, y, z, u] = [T.XName i "slot" | i <- [1 .. 5]]
+      var = IR.CVar
+      op p = IR.mkApp (IR.CPrim p)
+      bind act n rep body = op T.PIOBind [act, IR.CLam n rep body]
+      readAt = op T.PReadDoubleArray [var a, IR.CInt 0]
+      write i d = op T.PWriteDoubleArray [var a, IR.CInt i, d]
+      start = bind readAt x IR.RepDouble
+      copy = start (write 1 (var x))
+      context rep =
+        let reps = IM.fromList [(2, rep), (3, IR.RepDouble), (4, IR.RepDouble)]
+            info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty reps
+         in Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+      scope vs = Closure.localScope [a] vs [0]
+      ctx = context IR.RepDouble
+      plan c e = case Lower.doubleArrayRun c (scope [LReg 0]) e of
+        T.Just _ -> True
+        T.Nothing -> False
+      lower e = checked (Closure.entryFunction "copy" False [LGc] [LGc] (\vs -> Lower.lower ctx (scope vs) Lower.DirectWorker e) Closure.initial)
+      bounds i ix test ops = case ops of
+        [LLoad len LI64 (LReg 0) 0, LUnary bits LI64 (LBitcast LGc) (LImm literal), LBin k LI64 LAShr (LReg bits1) (LImm 1), LUnary small LI1 (LTrunc LI64) (LReg bits2), LCmp ok LI64 LULt (LReg k1) (LReg len1), LBin both LI1 LAnd (LReg small1) (LReg ok1)] ->
+          [literal, k, k1, len1, bits1, bits2, small1, ok1, both] == [2 * i + 1, ix, ix, len, bits, bits, small, ok, test]
+        _ -> False
+      cell ix addr ops = case ops of
+        [LLoad ptr LPtr (LReg 0) 8, LBin off LI64 LShl (LReg k) (LImm 3), LBin dest LPtr LAdd (LReg ptr1) (LReg off1)] ->
+          [k, dest, ptr1, off1] == [ix, addr, ptr, off]
+        _ -> False
+      trap label block = case block of
+        LowBlock l [] [LCall [] (LSymbol f) []] LTrap -> l == label && H.unpack f == "mlf_bounds_failure"
+        _ -> False
+      store d ix ops = case splitAt 3 ops of
+        (ptr, [LStore LF64 (LReg value) (LReg addr) 0]) -> value == d && cell ix addr ptr
+        _ -> False
+  (fn@(LowFunction _ _ _ _ blocks), _) <- lower copy
+  checked (verifyLow runtimeSignature fn)
+  checkHelperPaths (checked . verifyLow runtimeSignature) fn
+  case blocks of
+    [ LowBlock 0 [] rs (LBranch (LReg rc) (LowEdge r []) (LowEdge re [])),
+      rt,
+      LowBlock r1 [] load (LBranch (LReg ordered) (LowEdge fast []) (LowEdge slow [])),
+      LowBlock s [] (LCall [(box, LGc)] (LSymbol wrap) [(LF64, LReg raw)] : bs) (LBranch (LReg bc) (LowEdge b []) (LowEdge be [])),
+      bt,
+      LowBlock b1 [] (LLoad d LF64 (LReg box1) 0 : boxed) (LRet [LImm 12]),
+      LowBlock f [] fs (LBranch (LReg fc) (LowEdge w []) (LowEdge we [])),
+      wt,
+      LowBlock w1 [] unboxed (LRet [LImm 12])
+      ] -> do
+        assert "all three bounds failures terminate before deriving any address" $
+          [r, slow, b, fast, w] == [r1, s, b1, f, w1] && trap re rt && trap be bt && trap we wt
+        case splitAt 3 load of
+          (ptr, [LLoad v LF64 (LReg addr) 0, LCmp ok LF64 LFOEq (LReg l) (LReg h)]) ->
+            assert "one load, ordered self-test and original value on both edges" $
+              [ok, l, h, raw] == [ordered, v, v, v]
+                && H.unpack wrap == "mlf_double"
+                && box1 == box
+                && or [bounds 0 k rc rs && cell k addr ptr | LBin k LI64 LAShr _ _ <- rs]
+          _ -> fail "unexpected read or guard"
+        assert "both stores use their own checked index and exact value" $
+          or [bounds 1 k bc bs && store d k boxed | LBin k LI64 LAShr _ _ <- bs]
+            && or [bounds 1 k fc fs && store raw k unboxed | LBin k LI64 LAShr _ _ <- fs]
+    _ -> fail "unexpected Double array control flow"
+
+  let shared = IR.CLet y IR.RepDouble (op T.PSqrtDouble [var x])
+      first = IR.CLet z IR.RepDouble (op T.PSubDouble [var y, IR.CDouble (-0.0)]) (write 1 (var z))
+      twice = start (shared (bind first u IR.RepPtr (write 2 (var y))))
+  (LowFunction _ _ _ _ both, _) <- lower twice
+  -- The only guarded successor with these two stores is the fast arm.
+  case reverse both of
+    LowBlock lastOk [] final (LRet [LImm 12]) : err2
+      : LowBlock firstOk [] (LUnary root LF64 LFSqrt (LReg source) : LBin next LF64 LFSub (LReg left) (LBits zero) : ops) (LBranch (LReg c2) (LowEdge ok2 []) (LowEdge bad2 []))
+      : err1
+      : LowBlock fast [] initial (LBranch (LReg c1) (LowEdge ok1 []) (LowEdge bad1 []))
+      : _ -> do
+        let (saved, second) = splitAt 4 ops
+        assert "shared let runs once, after its first bounds check, preserving negative zero" $
+          firstOk == ok1
+            && lastOk == ok2
+            && trap bad1 err1
+            && trap bad2 err2
+            && left == root
+            && zero == P.doubleToBits (-0.0)
+            && or
+              [ guard == fast && v == source
+              | LowBlock _ _ xs (LBranch _ (LowEdge guard []) _) <- both,
+                LCmp _ LF64 LFOEq (LReg v) _ <- xs
+              ]
+            && or [bounds 1 k c1 initial && store next k saved | LBin k LI64 LAShr _ _ <- initial]
+            && or [bounds 2 k c2 second && store root k final | LBin k LI64 LAShr _ _ <- second]
+    _ -> fail "unexpected shared Double array control flow"
+  assert "a hint or a different slot representation cannot prove a Double" $
+    all (\rep -> not (plan (context rep) copy)) [IR.RepInt, IR.RepPtr]
+  let bottom = op T.PPanic [IR.CString "bottom"]
+      escape = op T.PIOReturn [var x]
+  forM_
+    [ bind readAt x IR.RepPtr (write 1 (var x)),
+      start (IR.CLet y IR.RepDouble bottom (write 1 (var x))),
+      start (write 1 (op T.PIfThenElse [IR.CBool True, var x, bottom])),
+      start (write 1 (IR.CDouble (0 / 0))),
+      start (write 1 (var z)),
+      start (bind (write 1 (var x)) u IR.RepPtr escape),
+      start (op T.PWriteDoubleArray [var a, var x, var x]),
+      start (write 1 (foldl' (\d _ -> op T.PSqrtDouble [d]) (var x) [1 .. 50000 :: Int]))
+    ]
+    $ \term -> assert "reject unproved, escaping, conditional and deep runs" (not (plan ctx term))
 
 -- Code sharing must not identify independent environments, hints or workers.
 callbackKeys :: IO ()
