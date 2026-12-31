@@ -32,6 +32,7 @@ import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.NewtypeErasure as NE
 import qualified Bootstrap.Native.Prepare as N
+import qualified Bootstrap.NCG as NCG
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.IntMap as IM
@@ -10299,6 +10300,344 @@ wave3OptimizeChecks = do
   check "W3 spineCanSpecialize False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecialize spSelf spSelfVal spSelfSpine)
   check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
 
+-- Exercise product forwarding on the checked, unique-identity call walk.
+-- Compare with the independently built sequence of demanded fields, not
+-- just an allocation count. Both input and output retain the worker bodies.
+productForwardingChecks :: IO ()
+productForwardingChecks = do
+  let trivial = letE (name 1) (intLit 10) (intLit 11)
+      flag = error "unused scope flag"
+      original (out, end) = end == 200 && O.sameStableInput trivial out
+  check
+    "public scope leaves an unused flag lazy"
+    True
+    (original (O.runFresh (O.scopeSharedCalls flag IM.empty trivial) 200))
+  case O.runFresh (O.scopeWorkerCalls flag IM.empty trivial) 200 of
+    (([], out), end) -> check "public worker preserves the same laziness" True (original (out, end))
+    _ -> fail "unexpected floating calls"
+  let alt c fields body = IR.CoreAlt (T.XConstructorPattern c (map (T.Just . name) fields)) body
+      unpack r v c fields body = IR.CCase (var v) T.Nothing r [alt c fields body]
+      row = unpack IR.RepPtr
+      strict v = IR.mkSeqCore IR.RepPtr (var v)
+      dbl v = IR.CLet (name v) IR.RepDouble
+      pair a b = IR.mkApp (IR.CCon "Sample") [a, b]
+      add a b = prim T.PAddDouble [a, b]
+      mul a b = prim T.PMulDouble [a, b]
+      fun ns body = foldr (lamE . name) body ns
+      make order result =
+        fun [11]
+          $ row 11 "Input" [12, 13]
+          $ dbl 14 (add (var 12) (dblLit 0.5))
+          $ dbl 15 (mul (var 13) (dblLit 1.5))
+          $ foldr strict result order
+      build = make [14, 15] (pair (var 14) (var 15))
+      consume tag =
+        fun [21, 22]
+          $ unpack IR.RepDouble 21 tag [23, 24]
+          $ unpack IR.RepDouble 22 tag [25, 26]
+          $ add (var 23) (var 26)
+      readBoth = consume "Sample"
+      call a b = IR.mkApp (var 20) [var a, var b]
+      productRhs = appE (var 10) (var 1)
+      scope producer consumer = letE (name 10) producer . letE (name 20) consumer . fun [1, 2, 3]
+      use body = letE (name 30) productRhs body
+      program = scope build readBoth . use
+      runAt seed t = O.runFresh (O.scopeCheckedCalls minBound (O.Products (O.ownedConstructorArities t) IM.empty) False IM.empty t) seed
+      reduce = runAt 60000
+      reject label t = do
+        let (result, next) = reduce t
+        check (label ++ " unchanged") True (O.sameStableInput t result)
+        check (label ++ " no speculative names") 60000 next
+      sq x = mul x x
+      final arg = add (sq (var 32)) (mul (var 3) arg)
+      end = prim T.PIfThenElse [prim T.PLtDouble [var 33, dblLit 0], var 1, var 2]
+      chain =
+        dbl 31 (mul (call 30 30) (dblLit 0.25))
+          $ letE (name 32) (call 30 2)
+          $ dbl 33 (final (var 31)) end
+      expected =
+        scope build readBoth
+          $ row 1 "Input" [42, 43]
+          $ dbl 44 (add (var 42) (dblLit 0.5))
+          $ dbl 45 (mul (var 43) (dblLit 1.5))
+          $ strict 44
+          $ strict 45
+          $ row 2 "Sample" [46, 47]
+          $ letE (name 32) (add (var 44) (var 47))
+          $ dbl 33 (final (mul (add (var 44) (var 45)) (dblLit 0.25))) end
+      (actualCore, _) = reduce (program chain)
+      panic = prim T.PPanic [strLit "earlier"]
+  check
+    "share forced components and sink only the single-use result after its left sibling"
+    True
+    (Core.alphaEqCore expected actualCore)
+  check "product forwarding CoreLint" True (case Core.coreLint actualCore of T.Right () -> True; _ -> False)
+  let dense t = fst (O.copyIntAt IM.empty t 0)
+      once = dense actualCore
+  check "no further forwarding after the dense copy" True (O.sameStableInput once (fst (reduce once)))
+  let rawNegative = fst (O.copyIntAt IM.empty (program chain) minBound)
+      rawPositive = fst (O.copyIntAt IM.empty (program chain) 100)
+      external = lamE (name 99) (appE (IR.CCon "Box") (var minBound))
+  check "a minBound input binder cannot capture a temporary" True (O.sameStableInput (O.optimizeChecked rawPositive) (O.optimizeChecked rawNegative))
+  check "negative free identities remain external" [minBound] (IS.toList (O.coreFreeIdsStrict (O.optimizeChecked external)))
+  case O.checkedLive external of
+    (_, closed, _) -> check "open input cannot reserve the negative range" False closed
+  let demand x = dbl 35 (call 30 30) x
+  reject "unselected bottom" (program (demand (prim T.PIfThenElse [var 3, var 35, panic])))
+  reject "earlier exception" (program (demand (add panic (var 35))))
+  reject "earlier free thunk" (program (demand (add (var 2) (var 35))))
+  reject "effectful continuation" (program (demand (prim T.PIOBind [var 1, lamE (name 39) (var 35)])))
+  reject "reentrant demand" (program (demand (lamE (name 36) (add (var 35) (var 36)))))
+  reject "escape after demand" (program (demand (strict 35 (pair (var 30) (var 30)))))
+  reject "nested closure escape" (program (demand (strict 35 (lamE (name 37) (var 30)))))
+  reject "partial consumer" (program (letE (name 36) (appE (var 20) (var 30)) (var 36)))
+  reject "different constructor" (scope build (consume "Other") (use chain))
+  reject "layout conflict" (scope build (fun [21, 22] (row 21 "Sample" [23] (var 23))) (use chain))
+  reject "unforced sibling" (scope (make [14] (pair (var 14) (var 15))) readBoth (use chain))
+  reject "reversed strict order" (scope (make [15, 14] (pair (var 14) (var 15))) readBoth (use chain))
+  reject "nested product" (scope (make [14, 15] (pair (var 14) (pair (var 15) (var 14)))) readBoth (use chain))
+  let intResult x = prim T.PAddInt [x, intLit 1]
+      slot v rest = row v "Measure" [v + 1] rest
+      makeOne =
+        fun [40]
+          $ row 40 "Holder" [41]
+          $ IR.CLet (name 42) IR.RepInt (intResult (var 41))
+          $ strict 42 (appE (IR.CCon "Measure") (var 42))
+      getOne = fun [50] (slot 50 (intResult (var 51)))
+      useOne =
+        scope makeOne getOne
+          $ use
+          $ letE (name 60) (appE (var 20) (var 30))
+          $ prim T.PAddInt [var 60, var 60]
+      expectedOne =
+        scope makeOne getOne
+          $ row 1 "Holder" [51]
+          $ IR.CLet (name 52) IR.RepInt (intResult (var 51))
+          $ strict 52
+          $ letE (name 60) (intResult (var 52))
+          $ prim T.PAddInt [var 60, var 60]
+  check
+    "different field count and representation retain a shared scalar"
+    True
+    (Core.alphaEqCore expectedOne (fst (reduce useOne)))
+  let withDead = letE (name 71) panic (demand (var 35))
+      expectedDead =
+        scope build readBoth
+          $ row 1 "Input" [42, 43]
+          $ dbl 44 (add (var 42) (dblLit 0.5))
+          $ dbl 45 (mul (var 43) (dblLit 1.5))
+          $ strict 44
+          $ strict 45
+          $ letE (name 71) panic
+          $ dbl 35 (add (var 44) (var 45)) (var 35)
+  check "unrelated bottom stays lazy" True (Core.alphaEqCore expectedDead (fst (reduce (program withDead))))
+  reject "effect before product" (program (demand (IR.mkSeqCore IR.RepPtr (prim T.PRunST [var 2]) (var 35))))
+  reject
+    "a product captured inside a returned function"
+    (program (demand (strict 35 (pair (var 35) (lamE (name 90) (call 30 90))))))
+  reject
+    "non-atomic producer argument remains shared"
+    (scope build readBoth (letE (name 30) (appE (var 10) (appE (var 1) (var 2))) chain))
+  -- The unused middle field can still be bottom. Preserve every force.
+  let triple = IR.mkApp (IR.CCon "Triple") (map var [41, 42, 43])
+      producer = fun [40] $ row 40 "Holder" [41, 42, 43] $ foldr strict triple [41, 42, 43]
+      consumer = fun [50] $ row 50 "Triple" [51, 52, 53] $ add (var 51) (var 53)
+      three body = scope producer consumer $ use $ dbl 60 (appE (var 20) (var 30)) body
+      expectedThree =
+        scope producer consumer
+          $ row 1 "Holder" [71, 72, 73]
+          $ foldr strict (dbl 60 (add (var 71) (var 73)) (var 60)) [71, 72, 73]
+  check
+    "three strict fields including a discarded slot"
+    True
+    (Core.alphaEqCore expectedThree (fst (reduce (three (var 60)))))
+  reject "no fields to forward"
+    $ scope
+      (fun [11] (row 11 "Input" [12] (IR.CCon "Empty")))
+      (fun [21] (row 21 "Empty" [] (intLit 1)))
+    $ use
+    $ letE (name 60) (appE (var 20) (var 30)) (var 60)
+  reject "dead consumer" (three (intLit 0))
+  reject "unknown demand ahead of the consumer" (three (strict 2 (var 60)))
+  reject "exception ahead of the consumer" (three (IR.mkSeqCore IR.RepPtr panic (var 60)))
+  reject "non-atomic consumer argument" $
+    program (dbl 35 (IR.mkApp (var 20) [var 30, appE (var 2) (var 3)]) (var 35))
+  let cells = [100 .. 164]
+      wide = fun [11] $ row 11 "Wide" cells $ strict 100 (appE (IR.CCon "Measure") (var 100))
+  reject "one pattern exceeds the binder budget"
+    $ scope wide getOne
+    $ use
+    $ letE (name 60) (appE (var 20) (var 30)) (var 60)
+  -- A wildcard costs a slot even though it introduces no binder. The
+  -- poison tail detects a full scan during registration. The independent
+  -- wide worker is reused at thousands of saturated, otherwise eligible sites.
+  let sparse fields =
+        fun [11] $
+          IR.CCase
+            (var 11)
+            T.Nothing
+            IR.RepPtr
+            [IR.CoreAlt (T.XConstructorPattern "Wide" (T.Just (name 100) : fields)) (strict 100 (appE (IR.CCon "Measure") (var 100)))]
+      emptyScope = O.Products (O.ownedConstructorArities useOne) IM.empty
+      register fn = O.productBinding emptyScope (name 10) fn
+      rejected fn = case register fn of O.Products _ table -> IM.null table
+      wildcards n = replicate n T.Nothing
+  check "formal plus 63 slots fits" False (rejected (sparse (wildcards 62)))
+  check "formal plus 64 slots exceeds the budget" True (rejected (sparse (wildcards 63)))
+  check "registration stops before a sparse tail" True (rejected (sparse (wildcards 64 ++ error "over-read pattern")))
+  check "all formal arguments count" True (rejected (lamE (name 11) (fun [12 .. 75] (row 11 "Wide" [100] (var 100)))))
+  let many tailBody = foldr (\i b -> letE (name i) productRhs b) tailBody [1000 .. 30999]
+      count i (IR.CLet n _ v b)
+        | O.nameId n == i && O.sameStableInput v productRhs = count (i + 1) b
+      count i (IR.CInt 0) = i - 1000
+      count _ _ = error "expanded an ineligible worker"
+  forM_ [sparse (wildcards 50000), fun [11] (row 11 "Wide" [40000 .. 89999] (var 40000))] $ \fn -> do
+    let table@(O.Products _ registered) = register fn
+    check "wide worker discarded once" True (IM.null registered)
+    let active = O.productBinding table (name 20) getOne
+        (out, after) = O.runFresh (O.scopeCheckedCalls minBound active True IM.empty (many (intLit 0))) 60000
+    check "30000 calls never re-open a wide worker" (30000, 60000) (count 1000 out, after)
+  -- In source order the productive left branch precedes a callback that
+  -- needs the last ordinary identity. B2 either skipped the first rewrite
+  -- or exhausted the supply, depending on the starting identity.
+  let late = lamE (name 80) (appE (var 70) (var 90))
+      both = pair (program chain) late
+      available = IM.singleton 70 1
+      initial = O.Products (O.ownedConstructorArities (program chain)) IM.empty
+      joint seed = O.runFresh (O.scopeCheckedCalls minBound initial False available both) seed
+      want seed = pair expected (letE (name seed) (appE (var 70) (var 90)) (lamE (name 80) (var seed)))
+  forM_ [60000, maxBound - 8256, maxBound - 1] $ \seed -> do
+    let (out, after) = joint seed
+    check "positive forwarding and a later float have independent supplies" (True, seed + 1) (Core.alphaEqCore (want seed) out, after)
+  -- Exactly B2's entire guard interval remains, and all of it is
+  -- required by the right sibling. Each floated call has its own name.
+  let width = 64 * 129
+      start = maxBound - width
+      later = appE (var 70) (var 90)
+      calls = foldr (\i b -> letE (name i) later b) (intLit 0) [1000 .. 999 + width]
+      full = pair (program chain) (lamE (name 80) calls)
+      floats i (IR.CLet n IR.RepPtr v b)
+        | O.nameId n == i && O.sameStableInput v later = floats (i + 1) b
+      floats i (IR.CLam _ _ b) | i == maxBound = uses start b
+      floats _ _ = False
+      uses i (IR.CLet _ _ (IR.CVar n) b) | O.nameId n == i = uses (i + 1) b
+      uses i (IR.CInt 0) = i == maxBound
+      uses _ _ = False
+  case O.runFresh (O.scopeCheckedCalls minBound initial False available full) start of
+    (IR.CApp (IR.CApp _ left) right, next) ->
+      check "all 8256 names remain available after an earlier product" (True, True, maxBound) (Core.alphaEqCore expected left, floats start right, next)
+    _ -> fail "lost a sibling at the identity boundary"
+  let (out, after) = runAt maxBound (program chain)
+  check "ordinary supply may be empty on a hit" (True, maxBound) (Core.alphaEqCore expected out, after)
+  let (miss, afterMiss) = runAt maxBound (three (intLit 0))
+  check "no speculative allocation on a miss" (True, maxBound) (O.sameStableInput (three (intLit 0)) miss, afterMiss)
+  let dead = letE (name (maxBound - 2)) (program chain) (intLit 7)
+  check "checked dead worker near maxBound" True (O.sameStableInput (intLit 7) (O.optimizeChecked dead))
+  let tree 0 = var 60
+      tree i = let t = tree (i - 1) in add t t
+  reject "a shallow balanced continuation stays balanced" (three (tree (11 :: Int)))
+  let spine tailTerm = foldr (\i acc -> letE (name i) (var 2) acc) tailTerm [1000 .. 30999]
+      workers = O.productBinding (O.productBinding initial (name 10) build) (name 20) readBoth
+      large = O.forwardProduct workers (name 30) IR.RepPtr productRhs (spine chain)
+      trim 31000 term = term
+      trim i (IR.CLet n _ (IR.CVar v) b) | O.nameId n == i && O.nameId v == 2 = trim (i + 1) b
+      trim _ _ = error "broken let spine"
+  case O.runFresh large minBound of
+    (IR.CLet n _ _ _, endId) -> check "bounded guard before a 30000-let chain" (30, minBound) (O.nameId n, endId)
+    _ -> fail "product guard crossed its bounded region"
+  let walk t = O.runFresh (O.scopeCheckedCalls minBound workers True IM.empty t) 60000
+      (tailCore, endId) = walk (use chain)
+      (longCore, longId) = walk (spine (use chain))
+  check
+    "30000 frames find exactly the same productive tail"
+    (True, True, endId)
+    (O.occurrences 1 (name 30) tailCore == 0, O.sameStableInput tailCore (trim 1000 longCore), longId)
+  -- The callback collector and both checked walks must cross the same
+  -- mixed spine, with real arities and a float at the very bottom.
+  let mixed = foldr (\i b -> if even i then letE (name i) (var 2) b else letRecE [(name i, var 2)] b)
+      strip 31000 (IR.CVar v) = O.nameId v
+      strip i (IR.CLet n _ (IR.CVar v) b) | O.nameId n == i && O.nameId v == 2 = strip (i + 1) b
+      strip i (IR.CLetRec [(n, _, IR.CVar v)] b) | odd i && O.nameId n == i && O.nameId v == 2 = strip (i + 1) b
+      strip _ _ = error "broken callback spine"
+      stable = appE (var 70) (var 90)
+  forM_ [spine stable, mixed stable [1000 .. 30999]] $ \body ->
+    case O.runFresh (O.scopeCheckedCalls minBound initial True available (lamE (name 80) body)) (maxBound - 1) of
+      (IR.CLet n IR.RepPtr value (IR.CLam _ _ rest), next) ->
+        check "nonempty arities preserve the sole float across 30000 frames" (maxBound - 1, True, maxBound - 1, maxBound) (O.nameId n, O.sameStableInput value stable, strip 1000 rest, next)
+      _ -> fail "deep callback did not float"
+  productCacheChecks
+
+-- Checked aliases on opposite sides of B2's old supply cutoff. Export
+-- both workers as values in addition to their uses in the third closure.
+productCacheChecks :: IO ()
+productCacheChecks = do
+  let int = T.XCon "Int" []
+      holder = T.XCon "Holder" []
+      measure = T.XCon "Measure" []
+      unary tag = T.DataDecl tag [] [T.ConstructorDecl tag [T.Applied "Int" []]]
+      exports = T.DataDecl "Workers" ["a", "b", "c"] [T.ConstructorDecl "Workers" (map T.Parameter ["a", "b", "c"])]
+      fixture offset =
+        let n i = name (offset + i)
+            v = T.XVarTerm . n
+            add a b = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) a) b
+            match i ty tag j body = T.XCase (v i) ty [T.XAlternative (T.XConstructorPattern tag [T.Just (n j)]) body]
+            make =
+              T.XAbs (n 11) holder
+                $ match 11 measure "Holder" 12
+                $ T.XLet (n 13) (add (v 12) (T.XIntTerm 1))
+                $ T.XApp (T.XApp (T.XPrimitive T.PSeq [int, measure]) (v 13)) (T.XApp (T.XConstructor "Measure" []) (v 13))
+            readOne = T.XAbs (n 21) measure $ match 21 int "Measure" 22 (add (v 22) (T.XIntTerm 1))
+            use =
+              T.XAbs (n 1) holder
+                $ T.XLet (n 30) (T.XApp (v 10) (v 1))
+                $ T.XLet (n 31) (T.XApp (v 20) (v 30)) (add (v 31) (v 31))
+            pack = T.XConstructor "Workers" [T.XArrow holder measure, T.XArrow measure int, T.XArrow holder int]
+         in T.XWithData [unary "Holder", unary "Measure", exports]
+              $ T.XLet (n 10) make
+              $ T.XLet (n 20) readOne (foldl T.XApp pack [v 10, v 20, use])
+      right (T.Right result) = pure result
+      right (T.Left message) = fail (H.unpack message)
+      cold offset = do
+        let source = fixture offset
+            raw = X.erase source
+            numbered = fst (O.copyIntAt IM.empty raw 0)
+            scope = O.Products (O.ownedConstructorArities numbered) IM.empty
+            parameter = name (offset + 90)
+            tracked = IS.fromList [offset + 10, offset + 20, offset + 90]
+            witness = lamE parameter (IR.mkApp (IR.CCon "(,)") [IR.CVar parameter, raw])
+            (protected, origins) = O.optimizeCheckedWithProtectedOrigins tracked witness
+        c <- right (Checked.check source)
+        key <- right (LLVM.checkedInputKey False c)
+        prepared <- right (LLVM.prepareChecked False c)
+        case O.runFresh (O.scopeCheckedCalls minBound scope False IM.empty numbered) (offset + 32) of
+          (IR.CLet maker _ _ (IR.CLet reader _ _ body), next) ->
+            check "checked fixture forwards both calls but keeps the exports" (1, 1, offset + 32) (O.occurrences 3 maker body, O.occurrences 3 reader body, next)
+          _ -> fail "checked fixture lost a worker"
+        N.NativeObject bytes _ _ <- right =<< NCG.emitObject (LLVM.preparedNativeUnit prepared)
+        digest <- Prim.byteArrayDigest bytes
+        let old = [(i, j - offset) | (i, j) <- IM.toList origins]
+        pure (c, key, LLVM.preparedKey prepared, protected, old, bytes, digest)
+      verify dir hit (c, _, _, _, _, bytes, digest) = do
+        let lower unit = if hit then fail "unexpected cache miss for alpha-renamed input" else NCG.emitObject unit
+        CrateCodegen.ObjectResult obj hash reused prepared _ _ _ <-
+          right =<< CrateCodegen.emitCachedObject lower [] (H.literal (replicate 64 'a')) "products" (H.literal dir) c
+        check "product cache level" (hit, False) (reused, prepared)
+        check "product cache digest agrees with cold" True (hash == digest)
+        Prim.byteArrayEqual obj bytes >>= check "product cache bytes agree with cold" True
+  a@(_, k, p, core, origins, bs, digest) <- cold 100
+  b@(_, k', p', core', origins', bs', digest') <- cold (maxBound - 4096)
+  check "alpha-renamed checked and prepared keys" (True, True) (k == k', p == p')
+  check "protected Core is independent of the raw identities" True (O.sameStableInput core core')
+  check "the surviving parameter retains its source" (Just 90) (lookup 0 origins)
+  check "only original protected identities survive" True (origins == origins' && all (\(_, j) -> j `elem` [10, 20, 90]) origins)
+  check "cold product digests" True (digest == digest')
+  Prim.byteArrayEqual bs bs' >>= check "cold product bytes" True
+  forM_ [(a, b), (b, a)] $ \(first, second) ->
+    withTempCache "products" $ \dir -> do
+      verify dir False first
+      verify dir True second
+      verify dir True first
+
 localSlotChecks :: IO ()
 localSlotChecks = do
   let optimize = O.compactLocalCalls IS.empty
@@ -10459,7 +10798,7 @@ localSlotChecks = do
   check "protect only f" [20] (IM.elems keptOrigins)
 
 run :: IO ()
-run = localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = productForwardingChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
