@@ -476,56 +476,101 @@ delayedPrimitive ctx@(Context _ _ _ constructors _ _ _ _) scope@(Scope locals _)
                 ifReady (LReg (base + 2)) (evaluate ctx (addLocal scope name v True) term) ordinary
               else ordinary
 
--- In the deferred case neither the record's source identity nor its
--- type is needed at runtime. Share a unary projection thunk per offset.
-projectThunk :: LowValue -> Int -> Build Supply LowValue
-projectThunk base offset = do
-  let code = "mlf.project." ++ showInt offset
+-- Every step must select the scrutinee of the next case, or the final
+-- variable. Prove the whole path before emitting any loads or captures.
+projectionPath :: Context -> IR.CoreExpr -> Maybe [Int]
+projectionPath (Context _ _ _ tags _ _ _ (UnitInfo _ _ layouts _ _ _)) term =
+  let find :: XName -> Int -> [Maybe XName] -> Maybe Int
+      find selected i fields = case fields of
+        [] -> Nothing
+        field : rest ->
+          let matches = case field of
+                Just n -> nameId n == nameId selected
+                Nothing -> False
+              next = i + 1
+           in if matches then Just i else seq next (find selected next rest)
+      select name fields body = do
+        (tag, arity) <- M.lookup compareString name tags
+        case M.lookup L.compareInt tag layouts of
+          Just (_, 1, ABI.SingleCase) ->
+            if arity == L.length fields
+              then case body of
+                IR.CVar n -> find n 0 fields
+                IR.CCase (IR.CVar n) _ _ _ -> find n 0 fields
+                _ -> Nothing
+              else Nothing
+          _ -> Nothing
+      walk acc expr = case expr of
+        IR.CVar _ -> Just (L.reverse acc)
+        IR.CCase (IR.CVar _) _ _ [IR.CoreAlt (XConstructorPattern name fields) body] ->
+          case select name fields body of
+            Just index -> walk (index : acc) body
+            Nothing -> Nothing
+        _ -> Nothing
+   in walk [] term
+
+-- Use the same interned static list representation as constantChars.
+-- The two captures are the shared base and a list of tagged field indices.
+-- Only handles cross force. mlf.field handles both packed and wide layouts.
+projectThunk :: LowValue -> [Int] -> Build Supply LowValue
+projectThunk base path = do
+  let code = "mlf.project"
+      nil = 20
+      cons rest index = do
+        name <- constantConstructor 3 [Immediate (2 * index + 1), rest]
+        result (StaticValue name)
       enter args = case args of
         [env, _] -> do
-          record <- load LGc env 8 >>= force
-          field <- load LGc record offset >>= force
+          value <- load LGc env 8
+          indices <- load LGc env 16
+          loop <- label
+          done <- label
+          r <- reserve 2
+          jump loop [value, indices]
+          begin loop [(r, LGc), (r + 1, LGc)]
+          record <- force (LReg r)
+          let cursor = LReg (r + 1)
+          tagged <- load LI64 cursor 0
+          index <- binary LI64 LAShr tagged (LImm 1)
+          field <- helper "mlf.field" [record, index]
+          rest <- load LGc cursor 8
+          end <- compareValue LGc LEq rest (LImm nil)
+          close (LBranch end (edge done) (LowEdge loop [field, rest]))
+          begin done []
+          -- Leave the leaf to the iterative thunk update loop. Forcing it
+          -- here would stack one callback per composed projection.
           close (LRet [field])
         _ -> failure "invalid projection callback"
-  shareEntry code (Job code [LPtr, LGc] enter) []
-  closure True code [base]
+  plan <- L.foldM cons (Immediate nil) (L.reverse path)
+  case plan of
+    Immediate _ -> result base
+    StaticValue name -> do
+      indices <- handle name
+      shareEntry code (Job code [LPtr, LGc] enter) []
+      closure True code [base, indices]
 
--- For a single-constructor family the only effect of delaying a field
--- projection is to defer the demand on its base. When the base is
--- already in WHNF, return the original field pointer without forcing it.
-delayedProjection :: Context -> Scope -> IR.CoreExpr -> XName -> String -> [Maybe XName] -> XName -> Build Supply LowValue
-delayedProjection ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope@(Scope locals _) term base name fields selected =
+-- Peel a ready outer record without demanding the selected field. An
+-- empty remaining path returns its original handle, even if it is bottom.
+delayedProjection :: Context -> Scope -> IR.CoreExpr -> XName -> String -> [Maybe XName] -> Build Supply LowValue
+delayedProjection ctx scope@(Scope locals _) term base name fields =
   let ordinary = suspend ctx scope Nothing term term
-      find i rest = case rest of
-        [] -> Nothing
-        field : more -> case field of
-          Nothing -> find (i + 1) more
-          Just n -> if nameId n == nameId selected then Just i else find (i + 1) more
-   in case (IM.lookup (nameId base) locals, find 0 fields) of
-        (Just (UnpackedProd ctor arity fieldMap), Just index) ->
+   in case (IM.lookup (nameId base) locals, projectionPath ctx term) of
+        (Just (UnpackedProd ctor arity fieldMap), Just (index : rest)) ->
           if eqString ctor name && arity == L.length fields
             then case IM.lookup index fieldMap of
-              Just (FieldBoxed fv _) -> result fv
-              Just (FieldDouble d) -> boxDouble d
+              Just (FieldBoxed fv _) -> projectThunk fv rest
+              Just (FieldDouble d) -> if L.null rest then boxDouble d else ordinary
               Nothing -> ordinary
             else ordinary
-        (Just place, Just index) -> do
-          (tag, arity) <- constructor ctx name
-          case M.lookup L.compareInt tag layouts of
-            Just (_, 1, ABI.SingleCase) ->
-              if arity == L.length fields
-                then do
-                  v <- operand place
-                  let offset = Case.fieldOffset arity index
-                      project = load LGc v offset
-                  if knownBinding place
-                    then project
-                    else do
-                      start <- reserve 3
-                      L.mapM_ emit (H.readyTest start v)
-                      ifReady (LReg (start + 2)) project (projectThunk v offset)
-                else ordinary
-            _ -> ordinary
+        (Just place, Just path@(index : rest)) -> do
+          v <- operand place
+          let project = load LGc v (Case.fieldOffset (L.length fields) index) >>= (\field -> projectThunk field rest)
+          if knownBinding place
+            then project
+            else do
+              start <- reserve 3
+              L.mapM_ emit (H.readyTest start v)
+              ifReady (LReg (start + 2)) project (projectThunk v path)
         _ -> ordinary
 
 -- Only form a lazy application node for a single application when the
@@ -545,8 +590,8 @@ delay ctx@(Context _ _ _ _ (NativeBindings _ factories direct _) _ facts _) scop
      in if count <= 32 then constantChars text count else suspend ctx scope Nothing term term
   IR.CApp (IR.CPrim PTextFromChars) (IR.CApp (IR.CPrim PTextToChars) (IR.CString text)) -> stringValue text
   IR.CCase (IR.CVar _) Nothing _ [IR.CoreAlt (XDefaultPattern Nothing) _] -> delayedRecord ctx scope term
-  IR.CCase (IR.CVar base) _ _ [IR.CoreAlt (XConstructorPattern name fields) (IR.CVar selected)] ->
-    delayedProjection ctx scope term base name fields selected
+  IR.CCase (IR.CVar base) _ _ [IR.CoreAlt (XConstructorPattern name fields) _] ->
+    delayedProjection ctx scope term base name fields
   IR.CApp _ _ -> case IR.applications term of
     (IR.CPrim PIOBind, [act, IR.CLam _ _ body]) ->
       if directIO ctx act

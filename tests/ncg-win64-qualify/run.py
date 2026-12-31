@@ -766,10 +766,8 @@ def check_fixture_symbols(rel: str, data: bytes) -> None:
         require(codes == [8, 9, 48] and ctor_cnt >= 2,
                 f"{rel}: unexpected primitive dictionaries codes={codes} ctors={ctor_cnt}")
     elif rel == "ncg-constants/Projection.o":
-        for off in (0, 16):
-            target = f"mlf.project.{off}"
-            cnt = sum(1 for n in defined_names if n == target)
-            require(cnt == 1, f"{rel}: missing or duplicated field projection {target}: {cnt}")
+        projections = [n for n in defined_names if n.startswith("mlf.project")]
+        require(projections == ["mlf.project"], f"{rel}: expected one shared projection callback, got {projections}")
 
 
 def validate_coff64_structure(name: str, data: bytes, *, strict_ncg: bool = True) -> dict:
@@ -2251,8 +2249,8 @@ def run_windows(args):
             # 6.6 Projection
             exe = link_rt_exe("ncg-constants/Projection.o", "const-projection")
             src = ROOT / "tests/ncg-constants/Projection.hs"
-            compare_const(exe, src, 0, b"0\n3\n7\n")
-            compare_const(exe, src, 21, b"21\n24\n21\n")
+            compare_const(exe, src, 0, b"0\n3\n7\n1\n1\n", stress=True)
+            compare_const(exe, src, 21, b"21\n24\n21\n22\n22\n", stress=True)
             const_cases["Projection"] = "PASS"
 
             results["suites"]["ncg-constants"] = {"status": "PASS", "objects": list(const_rels), "cases": const_cases}
