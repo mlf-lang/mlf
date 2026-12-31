@@ -23,14 +23,28 @@ with tempfile.TemporaryDirectory(prefix='mlf-digest-') as tmp:
                             str(root/'runtime/mlf_process_supervisor.c'), '-o', str(out/name)], check=True)
         check_probe([out/(variant + '-streams'), out/'new', out/'moved'], 0,
                     b'PASS byte streams: retirement, capacity, ULEB128, open identity, exact ranges\n')
+    # Fixed SHA-256 answers also exercise padding over a second block and
+    # repeated 64 KiB reads. Keep the other inputs independent via hashlib.
+    known = {
+        'nist-56': (b'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq',
+                    '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1'),
+        'nist-112': (b'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn'
+                     b'hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu',
+                     'cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1'),
+        'nist-million-a': (b'a' * 1_000_000,
+                           'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'),
+    }
     cases = {'empty': b'', 'abc': b'abc', 'allbytes': bytes(range(256))}
+    cases.update((name, data) for name, (data, _) in known.items())
     rng = random.Random(94821)
-    for size in [55, 56, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537, 131127, 131128, 131137, 1048579]:
+    for size in [55, 56, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537, 131127, 131128, 131137, 1048579,
+                 119, 120, 127, 128, 1088, 1151]:
         cases[str(size)] = bytes(rng.randrange(256) for _ in range(size))
     for name, data in cases.items():
         path = out/name
         path.write_bytes(data)
-        want = hashlib.sha256(data).hexdigest().encode('ascii') + b'\n'
+        digest = known[name][1] if name in known else hashlib.sha256(data).hexdigest()
+        want = digest.encode('ascii') + b'\n'
         for variant in ['native', 'portable']:
             check_probe([out/(variant + '-streams'), path], 0, stdout=want)
             for mode in [[], ['--bytes']]:
