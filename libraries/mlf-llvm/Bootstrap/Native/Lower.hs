@@ -50,6 +50,7 @@ data Exit
   | ContinueDouble Int
   | StateResult StateDepth Exit
   | DirectResult Exit
+  | DirectWorker
   | IOAction (Maybe Int) Exit
 
 data StateDepth = StateEntry | StateFrame Int LowValue
@@ -67,6 +68,7 @@ finish dest value = case dest of
     jump k [d]
   StateResult _ outer -> finish outer value
   DirectResult outer -> finish outer value
+  DirectWorker -> finish Return value
   IOAction _ outer -> finish outer value
 
 finishDouble :: Exit -> LowValue -> Build Supply ()
@@ -1483,6 +1485,7 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _ _)) scope d
       letCpr = case dest of
         StateResult _ _ -> Nothing
         DirectResult _ -> Nothing
+        DirectWorker -> Nothing
         IOAction _ _ -> Nothing
         _ -> matchLetParts ctx scope dest name rhs body
       forwardTail =
@@ -1837,12 +1840,14 @@ ioSymbol n = "mlf.io.worker." ++ showInt (nameId n)
 -- that of the ordinary worker, but only explicitly executing callers can
 -- use it. Other callers still receive a reusable action descriptor.
 callIO :: Context -> Scope -> Exit -> XName -> A.WorkerFunction -> Core.DirectIOMode -> [IR.CoreExpr] -> Build Supply ()
-callIO ctx scope next n f mode args = do
+callIO ctx@(Context _ _ _ _ _ entry _ _) scope next n f mode args = do
   let target = ioSymbol n
       names = L.append (A.captures f) (A.parameters f)
       count = L.length names
       dest = case mode of
-        Core.DirectIOVal -> DirectResult Return
+        Core.DirectIOVal -> case entry of
+          FusedEntry _ -> DirectWorker
+          _ -> DirectResult Return
         Core.DirectIOAct -> IOAction (Just count) Return
       enter values =
         lower ctx (localScope names values (W.order f)) dest (A.functionBody f)
@@ -1850,6 +1855,132 @@ callIO ctx scope next n f mode args = do
   shareEntry target job []
   values <- workerArgs ctx scope f args
   invoke next target values
+
+-- Only the executing entry may consume a straight-line run. All array
+-- operands and the final transfer come from outside the run. The only
+-- uses of the new names are strict arithmetic and stores: no new value
+-- reaches a closure, callback, branch, join or worker argument.
+doubleArrayRun :: Context -> Scope -> IR.CoreExpr -> Maybe (Build Supply ())
+doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root =
+  let outside n = IM.member (nameId n) locals
+      freshName n = L.not (outside n || IS.member (nameId n) excluded || L.isJust (worker ctx n))
+      scalar n = freshName n && declaredRep ctx n IR.RepDouble
+      simple expr = case expr of
+        IR.CVar n -> outside n
+        IR.CInt _ -> True
+        _ -> False
+      index expr = case expr of
+        IR.CApp (IR.CApp (IR.CPrim PAddInt) a) b -> simple a && simple b
+        _ -> simple expr
+      array expr = case expr of
+        IR.CVar n -> outside n
+        _ -> False
+      terminal expr = case IR.applications expr of
+        (IR.CPrim PIOReturn, [IR.CCon _]) -> True
+        (IR.CVar n, args) -> case worker ctx n of
+          Just f -> L.length args == L.length (A.parameters f) && L.all index args && L.all outside (A.captures f)
+          Nothing -> False
+        _ -> False
+      total ready expr = case expr of
+        IR.CVar n -> IS.member (nameId n) ready
+        IR.CDouble d -> eqDouble d d
+        IR.CApp (IR.CPrim PSqrtDouble) a -> total ready a
+        IR.CApp (IR.CApp (IR.CPrim op) a) b -> L.isJust (doubleBinOp op) && total ready a && total ready b
+        _ -> False
+      write ready act =
+        let check a i d = if array a && index i && total ready d then Just (a, i, d) else Nothing
+         in case act of
+              IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteDoubleArray) a) i) d -> check a i d
+              IR.CLet n IR.RepDouble d (IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteDoubleArray) a) i) (IR.CVar v)) ->
+                if nameId n == nameId v && scalar n then check a i d else Nothing
+              _ -> Nothing
+      stores ready acc expr = case expr of
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) act) (IR.CLam unit _ body) ->
+          if freshName unit
+            then do
+              step <- write ready act
+              stores ready (step : acc) body
+            else Nothing
+        _ -> case write ready expr of
+          Just step -> Just (L.reverse (step : acc), finish Return (LImm 12))
+          Nothing ->
+            if L.not (L.null acc) && terminal expr
+              then Just (L.reverse acc, lower ctx outer (DirectResult Return) expr)
+              else Nothing
+      gather ready reads lets expr = case expr of
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) a) i)) (IR.CLam n IR.RepDouble body) ->
+          if scalar n && array a && index i
+            then gather (IS.insert (nameId n) ready) ((n, a, i) : reads) lets body
+            else Nothing
+        IR.CLet n IR.RepDouble d body ->
+          if scalar n && total ready d
+            then gather (IS.insert (nameId n) ready) reads ((n, d) : lets) body
+            else Nothing
+        _ -> do
+          plan <- stores ready [] expr
+          case plan of
+            (steps, done) -> Just (execute (L.reverse reads) lets expr steps done)
+      checkedIndex a i = do
+        base <- evaluate ctx outer a
+        ix <- evaluate ctx outer i
+        k <- E.indexValue base ix
+        result (base, k)
+      readOne (values, ordered) (n, a, i) = do
+        at <- checkedIndex a i
+        case at of
+          (base, k) -> do
+            address <- E.cell base k False
+            d <- load LF64 address 0
+            ok <- compareValue LF64 LFOEq d d
+            both <- case ordered of
+              Nothing -> result ok
+              Just prior -> binary LI1 LAnd prior ok
+            result ((n, d) : values, Just both)
+      -- A shared let is evaluated once, after the bounds check of its
+      -- first demanding write. Walk definitions backwards for dependencies.
+      demand (need, now, later) def@(n, rhs) =
+        if IS.member (nameId n) need
+          then (Core.freeCoreIds IS.empty need rhs, def : now, later)
+          else (need, now, def : later)
+      bind sc (n, rhs) = do
+        d <- evaluateDouble ctx sc rhs
+        result (addBinding sc n (UnboxedDouble d))
+      storeOne (sc, pending) (a, i, rhs) = do
+        at <- checkedIndex a i
+        case L.foldlStrict demand (Core.freeCoreIds IS.empty IS.empty rhs, [], []) pending of
+          (_, now, later) -> do
+            local <- L.foldM bind sc now
+            d <- evaluateDouble ctx local rhs
+            case at of
+              (base, k) -> do
+                address <- E.cell base k False
+                emit (LStore LF64 d address 0)
+                result (local, L.reverse later)
+      boxedRead sc (n, d) = do
+        value <- boxDouble d
+        result (addLocal sc n value True)
+      -- SSE2 can exchange operands for add/mul. With ordered leaves,
+      -- invalid operations can introduce only the target's default NaN.
+      -- Otherwise resume the original boxed suffix, without replaying IO.
+      execute reads lets suffix steps done = do
+        loaded <- L.foldM readOne ([], Nothing) reads
+        case loaded of
+          (values, Just ok) -> do
+            fast <- label
+            slow <- label
+            branch ok fast slow
+            begin slow []
+            boxedScope <- L.foldM boxedRead outer (L.reverse values)
+            lower ctx boxedScope (DirectResult Return) (L.foldlStrict (\body (n, d) -> IR.CLet n IR.RepDouble d body) suffix lets)
+            begin fast []
+            let raw = L.foldlStrict (\sc (n, d) -> addBinding sc n (UnboxedDouble d)) outer values
+            _ <- L.foldM storeOne (raw, lets) steps
+            done
+          _ -> failure "empty Double array run"
+   in case root of
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) _) _)) _ ->
+          if Core.remainingCoreSize 512 root >= 0 then gather IS.empty [] [] root else Nothing
+        _ -> Nothing
 
 returnIO :: Exit -> LowValue -> Build Supply ()
 returnIO next value = do
@@ -2645,6 +2776,9 @@ lower ctx scope dest term =
         StateResult depth next -> stepState ctx scope depth next expr
         IOAction width next -> stepIO ctx scope width next False expr
         DirectResult next -> stepIO ctx scope Nothing next True expr
+        DirectWorker -> case doubleArrayRun ctx scope expr of
+          Just runArray -> runArray
+          Nothing -> stepIO ctx scope Nothing Return True expr
         _ ->
           if wantDouble
             then case IR.applications expr of
