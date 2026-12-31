@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Frozen complete emlf closure, exact-child guard and explicit endpoint audit."""
 from pathlib import Path
-import argparse,inspect,json,os,re,subprocess,sys,time,types
+import argparse,hashlib,inspect,json,os,re,subprocess,sys,time,types
 import fused_plan
 from crate_workload import read_manifest, shared_sources_name
 ROOT=Path(__file__).resolve().parents[3]
@@ -66,6 +66,40 @@ def target_inventory(workload, H):
     return source, manifest_path, manifest, closure
 
 
+def load_guard(helper_path):
+    H = types.ModuleType('guard')
+    H.__file__ = str(helper_path)
+    exec(compile(helper_path.read_bytes(), str(helper_path), 'exec'), H.__dict__)
+    return H
+
+
+def target_version_info(source, H):
+    source = Path(source).resolve(strict=True)
+    version_path = H.regular(source / 'VERSION')
+    H.require(version_path.is_relative_to(source), 'target checkout VERSION resolves inside checkout')
+    raw = version_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if raw.endswith(b'\r\n'):
+        body = raw[:-2]
+    elif raw.endswith(b'\n'):
+        body = raw[:-1]
+    else:
+        body = raw
+    H.require(bool(body) and all(33 <= byte <= 126 for byte in body),
+              'clean single-line ASCII target checkout VERSION')
+    return version_path, body.decode('ascii'), digest
+
+
+def verify_native_cli(out, source, lane, limits, target_version, H, commands):
+    identity = b'MLF/shared-haskell-v1 ' + (b'GHC' if lane.startswith('ghc-') else b'native-MLF') + b'\n'
+    expected_version = f'emlf {target_version}\n'.encode('utf-8')
+    for name, args, expected in [('version', ['--version'], expected_version),
+                                 ('identity', ['--implementation-identity'], identity)]:
+        check = H.Runner(out, limits).run([out / 'program', *args], source, out / name)
+        commands.append(check)
+        H.require((out / name / 'stdout').read_bytes() == expected, 'independent authored CLI result ' + name)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--workload',type=Path,required=True);p.add_argument('--setup',type=Path,required=True)
@@ -88,7 +122,7 @@ def main():
     if a.match_split_endpoint and (not a.fused_plan or a.lane != 'mlf-native'):
         p.error('--match-split-endpoint requires --fused-plan and --lane mlf-native')
     w=json.loads(a.workload.read_text());setup=json.loads(a.setup.read_text());out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
-    hp=ROOT/'tools/performance/a1-private-index/helper.py';H=types.ModuleType('guard');H.__file__=str(hp);exec(compile(hp.read_bytes(),str(hp),'exec'),H.__dict__)
+    hp=ROOT/'tools/performance/a1-private-index/helper.py';H=load_guard(hp)
     limits={'address_space_per_process_bytes':6*1024**3,'disk_free_floor_bytes':5*1024**3,'host_available_floor_bytes':3*1024**3,'max_work_bytes':4*1024**3,'process_tree_rss_bytes':5*1024**3,'wall_seconds':a.wall_seconds}
     record={'complete':False,'lane':a.lane,'performance_samples':0,'workload_sha256':H.sha(a.workload),'commands':[]};save=lambda:H.save(out/'receipt.json',record);save()
     if a.audit_guard:
@@ -105,8 +139,9 @@ def main():
         with H.SerialLock(ROOT/'.mlf-build'):
             auth=H.authenticate(a.producer,a.producer_source)
             source, manifest_path, manifest, compiled_modules = target_inventory(w, H)
+            version_path, target_version, version_sha256 = target_version_info(source, H)
             roots=[str(source/x) for x in manifest['source_roots'] if x!='host/ghc'];wrapper=source/'host/ghc/app/emlf/Main.hs'
-            inputs={**w['input_files'],**{str(x):H.sha(x) for x in [a.workload.resolve(),a.setup.resolve(),Path(__file__),HERE/'worker.py',HERE.parent/'compiler-shapes/crate_cli.py',hp,wrapper,manifest_path]}}
+            inputs={**w['input_files'],str(version_path):version_sha256,**{str(x):H.sha(x) for x in [a.workload.resolve(),a.setup.resolve(),Path(__file__),HERE/'worker.py',HERE.parent/'compiler-shapes/crate_cli.py',hp,wrapper,manifest_path]}}
             if a.reference_prefix:
                 reference = a.reference_prefix.resolve()
                 for suffix in ('.mlfci', '.mlfco', '.queries'):
@@ -197,10 +232,7 @@ def main():
                 if a.fused_plan:
                     record['ghc_reported_phase_ms'] = ghc_reported_phase_ms(log)
             if a.lane.endswith('native'):
-                for name,args in [('version',['--version']),('identity',['--implementation-identity'])]:
-                    check=H.Runner(out,limits).run([out/'program',*args],source,out/name);record['commands'].append(check)
-                    identity=b'MLF/shared-haskell-v1 '+(b'GHC' if a.lane.startswith('ghc-') else b'native-MLF')+b'\n'
-                    H.require((out/name/'stdout').read_bytes()==(b'emlf 0.3.0\n' if name=='version' else identity),'independent authored CLI result '+name)
+                verify_native_cli(out, source, a.lane, limits, target_version, H, record['commands'])
                 record['native_cli_checks']=True
             H.check_pins(inputs);H.require(H.authenticate(a.producer,a.producer_source)==auth,'ordinary producer unchanged');record.update(complete=True,endpoint_wall_seconds=result['wall_seconds']);save();print('PASS',a.lane,record.get('fresh',record.get('fresh_shared_modules')),result['wall_seconds'],flush=True)
     except BaseException as e:record['error']=repr(e);save();raise
