@@ -46,7 +46,7 @@ long mlf_wait_test_syscall(long number, ...) {
 }
 
 int mlf_wait_test_poll(struct pollfd *fds, nfds_t count, int timeout) {
-    if (count != 1 || timeout != 10 || owned < 0 ||
+    if (count != 1 || timeout <= 0 || timeout > 3000 || owned < 0 ||
         fds[0].fd != owned || fds[0].events != POLLIN) abort();
     ++polls;
     return poll(fds, count, timeout);

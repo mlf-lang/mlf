@@ -1187,7 +1187,7 @@ jobs:
         run: |
           report=.mlf-build/test-framework/linux-pidfd.json
           python3 -B tools/testing/run.py python-process-readiness-linux-pidfd --report "$report"
-          jq -e '.complete == true and .status == "pass" and (.expected_ids | length) == 21
+          jq -e '.complete == true and .status == "pass" and (.expected_ids | length) == 25
                  and .expected_ids == .started_ids and .expected_ids == [.results[].id]
                  and all(.results[]; .status == "pass")' "$report"
       - name: Check Linux host process and file transport

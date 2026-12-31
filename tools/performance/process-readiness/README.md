@@ -2,7 +2,21 @@
 
 For the separately qualified macOS extension, see [Darwin controls](darwin/README.md)
 and [its independent measurements](darwin/MEASUREMENTS.md). The W1 study below
-remains the historical Linux study with its original fixtures and expectations.
+remains the historical Linux study. Its controller selects `MLF_W1_CONTROLS`
+in the shared fault fixture to retain the exact original 10 ms expectations.
+The source pins for the historical runtime and the expectation blocks stay fixed.
+
+## Current Linux controls
+
+Run `test_linux_pidfd.py` for the current host. A usable pidfd waits for the
+remaining monotonic budget. The deterministic fixture checks a 1 s deadline,
+750 ms after interruption, a final nanosecond rounded up to 1 ms and a long
+finite wait clamped to INT_MAX. Broken sources close once before a fresh
+waitpid check. An uncovered child uses at most 5 ms per retry, shortened to
+the remaining budget. The current GHC test uses `fixtures/EligibilityStrict.c`
+with real 3 s requests. The frozen W1 study uses `fixtures/EligibilityHooks.c`.
+
+## Historical implementation
 
 W1 changes only `host/ghc/cbits/host.c` and `runtime/mlf_system.h`. On an eligible
 Linux host it uses a CLOEXEC pidfd for the child just created and polls for up to

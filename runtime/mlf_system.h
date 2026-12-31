@@ -11,6 +11,7 @@
 #define MLF_NOINLINE
 #endif
 #endif
+#include "mlf_reactor.h"
 #ifdef _WIN32
 #include "mlf_system_windows.h"
 #else
@@ -20,8 +21,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #if defined(__linux__)
-#include <poll.h>
-#include <sys/syscall.h>
 /* Modern glibc reports setup and exec failures to the caller. This lets
  * us fall back to execvp for executable text and preserve 126 vs 127.
  * Use __USE_MISC (_DEFAULT_SOURCE) rather than _GNU_SOURCE so glibc does not
@@ -44,7 +43,6 @@ extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *rest
 #endif
 #endif
 #elif defined(__APPLE__)
-#include <sys/event.h>
 #include <crt_externs.h>
 #include <spawn.h>
 #endif
@@ -238,72 +236,35 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
     MLF_KEEP_ALIVE(dir_obj);
     MLF_KEEP_ALIVE(spec_obj);
 #endif
-    struct timespec start,now,pause = {0,10000000};
-    if (clock_gettime(CLOCK_MONOTONIC,&start)) { kill(-pid,SIGKILL); kill(pid,SIGKILL); waitpid(pid,NULL,0); fail("IO error: runProcess failed"); }
-    /* Readiness only shortens the existing pause. waitpid remains the sole
-     * status/reaping authority; unsupported hosts retain the old path. */
-    int ready_fd = -1;
-#if defined(__linux__) && defined(SYS_pidfd_open)
-    struct sigaction child_action;
-    if (!sigaction(SIGCHLD,NULL,&child_action) &&
-        child_action.sa_handler == SIG_DFL && !(child_action.sa_flags & SA_NOCLDWAIT))
-        ready_fd = (int)syscall(SYS_pidfd_open,(long)pid,0L);
-#elif defined(__APPLE__)
-    struct sigaction child_action;
-    if (!sigaction(SIGCHLD,NULL,&child_action) &&
-        child_action.sa_handler == SIG_DFL && !(child_action.sa_flags & SA_NOCLDWAIT)) {
-        ready_fd = kqueue();
-        if (ready_fd>=0) {
-            struct kevent change;
-            EV_SET(&change,(uintptr_t)pid,EVFILT_PROC,EV_ADD|EV_ONESHOT,NOTE_EXIT,0,NULL);
-            if (fcntl(ready_fd,F_SETFD,FD_CLOEXEC)<0 ||
-                kevent(ready_fd,&change,1,NULL,0,NULL)<0) {
-                close(ready_fd); ready_fd = -1;
-            }
-        }
-    }
-#endif
-    int status;
+    struct timespec start,now;
+    int status,source = -1;
+    if (clock_gettime(CLOCK_MONOTONIC,&start)) goto clock_error;
+    source = mlf_rx_child_open(pid);
     for (;;) {
         pid_t done = waitpid(pid,&status,WNOHANG);
         if (done == pid) break;
         if (done<0 && errno!=EINTR) {
-            if (ready_fd>=0) close(ready_fd);
+            if (source>=0) close(source);
             fail("IO error: runProcess failed");
         }
-        clock_gettime(CLOCK_MONOTONIC,&now);
-        if (now.tv_sec-start.tv_sec >= seconds && (now.tv_sec-start.tv_sec>seconds || now.tv_nsec>=start.tv_nsec)) {
+        if (clock_gettime(CLOCK_MONOTONIC,&now)) goto clock_error;
+        int ms = mlf_rx_child_ms(start,now,seconds);
+        if (!ms) {
             /* A timed-out supervised subprocess invalidates the whole action.
              * Killing its enclosing scope also stops grandchildren. */
-            if (ready_fd>=0) close(ready_fd);
+            if (source>=0) close(source);
             kill(supervised ? -getpgrp() : -pid,SIGKILL); kill(pid,SIGKILL); while (waitpid(pid,&status,0)<0 && errno==EINTR) {}
             return small(124);
         }
-#if defined(__linux__) && defined(SYS_pidfd_open)
-        if (ready_fd>=0) {
-            struct pollfd event = {ready_fd,POLLIN,0};
-            int ready = poll(&event,1,10);
-            if (ready>=0 && !(event.revents & (POLLERR|POLLNVAL))) continue;
-            if (ready<0 && errno==EINTR) continue;
-            /* Disable an unusable wake source, without repeated-error spins.
-             * Linux close is not retried: its fd number may already be free. */
-            close(ready_fd); ready_fd = -1;
-        }
-#elif defined(__APPLE__)
-        if (ready_fd>=0) {
-            struct kevent event;
-            int ready = kevent(ready_fd,NULL,0,&event,1,&pause);
-            if (ready==0 || (ready==1 && event.ident==(uintptr_t)pid &&
-                event.filter==EVFILT_PROC && !(event.flags&EV_ERROR) &&
-                (event.fflags&NOTE_EXIT))) continue;
-            if (ready<0 && errno==EINTR) continue;
-            close(ready_fd); ready_fd = -1;
-        }
-#endif
-        nanosleep(&pause,NULL);
+        mlf_rx_child_wait(&source,ms);
     }
-    if (ready_fd>=0) close(ready_fd);
+    if (source>=0) close(source);
     return small(WIFEXITED(status) ? WEXITSTATUS(status) : 128+WTERMSIG(status));
+clock_error:
+    if (source>=0) close(source);
+    kill(-pid,SIGKILL); kill(pid,SIGKILL);
+    while (waitpid(pid,NULL,0)<0 && errno==EINTR) {}
+    fail("IO error: runProcess failed");
 }
 
 #endif

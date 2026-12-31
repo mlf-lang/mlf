@@ -25,7 +25,7 @@ FAILURE = b'1 0 27 494f206572726f723a2072756e50726f63657373206661696c6564\n'
 OPEN = 'fork,clock,sigaction,open,'
 IMMEDIATE = OPEN + 'wait,close'
 POLL = OPEN + 'wait,clock,poll,wait,close'
-BAD_POLL = OPEN + 'wait,clock,poll,close,sleep,wait'
+BAD_POLL = OPEN + 'wait,clock,poll,close,wait,clock,sleep,wait'
 BAD_OPEN = OPEN + 'wait,clock,sleep,wait'
 NO_OPEN = 'fork,clock,sigaction,wait,clock,sleep,wait'
 
@@ -180,6 +180,23 @@ class LinuxPidfdTests(unittest.TestCase):
         self.check_probe('missing', None, b'0 0 0 \n', b'')
         self.check_probe('missing-mock', 'ready', EXIT7,
                          b'MOCK fork,clock,wait,clock,sleep,wait\n')
+
+    def test_22_positive_tail(self):
+        self.fault('tail', POLL)
+        self.fault('fallback-tail', BAD_OPEN)
+
+    def test_23_eintr_remaining_budget(self):
+        self.fault('retry', OPEN + 'wait,clock,poll,wait,clock,poll,wait,close')
+
+    def test_24_clock_error_after_registration(self):
+        self.fault('later-clock-fail', OPEN + 'wait,clock,close,kill-group,kill-child,reap', FAILURE)
+
+    def test_25_long_finite_deadline(self):
+        (self.work / 'spec').write_bytes(b'2147483647\0\0\0\0/bin/true\0')
+        try:
+            self.fault('long', POLL)
+        finally:
+            (self.work / 'spec').write_bytes(b'1\0\0\0\0/bin/true\0')
 
 
 if __name__ == '__main__':

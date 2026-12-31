@@ -81,13 +81,13 @@ def main():
         value=message.encode();return f'{int(bool(message))} {0 if message else code} {len(value)} {value.hex()}\n'.encode()
     cc=before['cc']['path'];fixtures=ROOT/'tools/performance/process-readiness/fixtures'
     pins={str(x):H.sha(x) for x in [Path(__file__),HERE/'SpawnFaults.c',HERE/'SpawnUnavailable.c',hp,
-        ROOT/'runtime/mlf_system.h',base/'runtime/mlf_system.h',fixtures/'Probe.c',
+        ROOT/'runtime/mlf_system.h',ROOT/'runtime/mlf_reactor.h',base/'runtime/mlf_system.h',fixtures/'Probe.c',
         ROOT/'tools/performance/process-readiness/darwin/Faults.c',
         HERE/'SpawnHooks.c',HERE/'Eligibility.hs',HERE/'ChildState.c',HERE/'CwdCapability.c']}
     record['inputs']=pins;save()
     with H.SerialLock(ROOT/'.mlf-build'):
         run('build-cwd-capability',[cc,'-O2','-std=c11',HERE/'CwdCapability.c','-o',out/'cwd-capability'])
-        cwd_supported=cwd_capability(run('cwd-capability',[out/'cwd-capability']))
+        cwd_supported=cwd_capability(run('check-cwd-capability',[out/'cwd-capability']))
         record['cwd_spawn_supported']=cwd_supported;save()
         for side,source,producer in [('base',base,old),('candidate',ROOT,a.producer)]:
             run('host-'+side,[cc,'-O2','-std=c11','-I'+str(source/'runtime'),'-c',source/'host/ghc/cbits/host.c','-o',out/(side+'.o')])
@@ -125,8 +125,8 @@ def main():
             cases.append(('ineligible-'+name,'ok','immediate',None,first,wire,expected(),'fork,'+ready+'wait,close'))
         for fault,tail,wanted in [('deadline-ready','wait,close',expected()),
             ('timeout','wait,clock,close,kill-group,kill-child,reap',expected(124)),
-            ('wait-eintr','wait,clock,event,wait,close',expected()),
-            ('event-error','wait,clock,event,close,sleep,wait',expected())]:
+            ('wait-eintr','wait,clock,event,close,wait',expected()),
+            ('event-error','wait,clock,event,close,wait,clock,sleep,wait',expected())]:
             cases.append((fault,'ok',fault,None,b'',spec('/usr/bin/true',timeout='1'),wanted,spawn+ready+tail))
         cases.append(('initial-clock-error','ok','start-clock-fail',None,b'',spec('/usr/bin/true'),
             expected(message='IO error: runProcess failed'),spawn+'clock,kill-group,kill-child,reap'))

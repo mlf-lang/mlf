@@ -42,7 +42,7 @@ def main(extra_fault_flags=(), extra_fault_sources=(), extra_pins=()):
     require(before[0]['ghc'] == before[1]['ghc'] and before[0]['cc'] == before[1]['cc'], 'same toolchains')
     out.mkdir(parents=True)
     pins = {str(f): H.sha(f) for f in [helper, Path(__file__), HERE/'Faults.c', HERE/'Eligibility.hs',
-            HERE/'EligibilityHooks.c', HERE/'NativeProbe.c', ROOT/'runtime/mlf_system.h',
+            HERE/'EligibilityHooks.c', HERE/'NativeProbe.c', ROOT/'runtime/mlf_system.h', ROOT/'runtime/mlf_reactor.h',
             base/'runtime/mlf_system.h', old/'receipt.json', new/'receipt.json']}
     pins.update({str(f): H.sha(f) for f in extra_pins})
     fixtures = HERE.parent / 'fixtures'
@@ -108,25 +108,30 @@ def main(extra_fault_flags=(), extra_fault_sources=(), extra_pins=()):
         flags=['-D'+n+'=mlf_mock_'+n for n in macros]+['-Dsigaction(...)=mlf_mock_sigaction(__VA_ARGS__)']+list(extra_fault_flags)
         run('mock-host',[cc,'-O2','-std=c11','-I'+str(ROOT/'runtime'),*flags,'-c',ROOT/'host/ghc/cbits/host.c','-o',out/'mock-host.o'])
         run('mock-probe',[cc,'-O2','-std=c11',fixtures/'Probe.c',HERE/'Faults.c',*extra_fault_sources,out/'mock-host.o',new/'supervisor.o','-o',out/'mock-probe'])
-        (out/'a').write_bytes(b'');(out/'b').write_bytes(spec('/usr/bin/true',timeout='1'))
+        (out/'a').write_bytes(b'')
         prefix='fork,clock,sigaction,open,cloexec,register,'
         cases={name:(expected(0,7),prefix+'wait,close') for name in ['immediate','deadline-ready']}
-        for name in ['ready','event-timeout','event-eintr','wait-eintr','close-eintr']:
+        for name in ['ready','tail','long','wait-eintr','close-eintr']:
+            cases[name]=(expected(0,7),prefix+'wait,clock,event,close,wait')
+        cases['retry']=(expected(0,7),prefix+'wait,clock,event,wait,clock,event,close,wait')
+        for name in ['event-timeout','event-eintr']:
             cases[name]=(expected(0,7),prefix+'wait,clock,event,wait,close')
-        for name in ['event-error','event-ev-error','event-wrong-pid','event-wrong-filter','event-no-exit','event-count']:
-            cases[name]=(expected(0,7),prefix+'wait,clock,event,close,sleep,wait')
+        for name in ['early-exit','event-error','event-ev-error','event-wrong-pid','event-wrong-filter','event-no-exit','event-count']:
+            cases[name]=(expected(0,7),prefix+'wait,clock,event,close,wait,clock,sleep,wait')
         for name in ['register-esrch','register-eintr','register-eperm']:
             cases[name]=(expected(0,7),prefix+'close,wait,clock,sleep,wait')
         cases['cloexec-fail']=(expected(0,7),'fork,clock,sigaction,open,cloexec,close,wait,clock,sleep,wait')
-        for name in ['open-emfile','open-enomem']:
+        for name in ['open-emfile','open-enomem','fallback-tail']:
             cases[name]=(expected(0,7),'fork,clock,sigaction,open,wait,clock,sleep,wait')
         for name in ['sig-ignore','sig-custom','sig-no-wait','sig-query-fail']:
             cases[name]=(expected(0,7),'fork,clock,sigaction,wait,clock,sleep,wait')
         cases['timeout']=(expected(0,124),prefix+'wait,clock,close,kill-group,kill-child,reap')
         cases['wait-error']=(expected(1,0,'IO error: runProcess failed'),prefix+'wait,close')
         cases['start-clock-fail']=(expected(1,0,'IO error: runProcess failed'),'fork,clock,kill-group,kill-child,reap')
+        cases['later-clock-fail']=(expected(1,0,'IO error: runProcess failed'),prefix+'wait,clock,close,kill-group,kill-child,reap')
         cases['fork-fail']=(expected(1,0,'IO error: runProcess failed'),'fork')
         for name,(wanted,trace) in cases.items():
+            (out/'b').write_bytes(spec('/usr/bin/true',timeout='2147483647' if name=='long' else '1'))
             env=H.env();env.pop('MLF_BUILD_SCOPE',None);env['MLF_WAIT_FAULT']=name
             got=run('fault-'+name,[out/'mock-probe','7',out/'a',out/'b'],env)
             require(got==wanted and (out/('fault-'+name+'.stderr')).read_text()=='MOCK '+trace+'\n','fault trace: '+name)
