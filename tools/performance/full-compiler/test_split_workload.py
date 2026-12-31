@@ -3,7 +3,12 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 from split_run import report_evidence
 from split_workload import partition, prepare, project, source_roots
@@ -25,10 +30,10 @@ class FrozenWorkload(unittest.TestCase):
             (lib / 'Extra.hs').write_text('module Extra where\n')
             library = dict(name='support', version='1', dependencies={},
                            library=dict(modules={'Leaf': 'Leaf.hs', 'Extra': 'Extra.hs'}))
-            (lib / 'mlf-package.json').write_text(json.dumps(library))
+            manifest_toml.write(lib / 'mlf.toml', library)
             manifest = dict(name='root', version='1', dependencies={'support': {'path': 'lib'}},
                             executables={'emlf': dict(main='src/MLF/Entry/Emlf.hs', modules={})})
-            (source / 'mlf-package.json').write_text(json.dumps(manifest))
+            manifest_toml.write(source / 'mlf.toml', manifest)
             modules = [{'module': n, 'path': p} for n, p in
                        [('MLF.Entry.Emlf', 'src/MLF/Entry/Emlf.hs'), ('Leaf', 'lib/Leaf.hs'),
                         ('Extra', 'lib/Extra.hs')]]
@@ -45,11 +50,11 @@ class FrozenWorkload(unittest.TestCase):
             out = base / 'projection'
             data = prepare(source, out, ref)
             self.assertEqual(data['module_count'], 2)
-            for name in ('mlf-package.json', 'lib/mlf-package.json', 'workload.json'):
+            for name in ('mlf.toml', 'lib/mlf.toml', 'workload.json'):
                 encoded = (out / name).read_bytes()
                 self.assertTrue(encoded.endswith(b'\n'))
                 self.assertNotIn(b'\r', encoded)
-            self.assertEqual(json.loads((out / 'mlf-package.json').read_bytes())['executables']['emlf']['main'],
+            self.assertEqual(tomllib.loads((out / 'mlf.toml').read_text('utf-8'))['executables']['emlf']['main'],
                              'src/MLF/Entry/Emlf.hs')
             self.assertEqual(data['crates'][-1]['dependencies'], ['support/1/library'])
             self.assertFalse((out / 'lib/Extra.hs').exists())
@@ -74,14 +79,14 @@ class FrozenWorkload(unittest.TestCase):
             entry.write_text('module MLF.Entry.Emlf where\nimport qualified Leaf\n')
             leaf = lib / 'Leaf.hs'
             leaf.write_text('module Leaf where\nvalue = 42\n')
-            (lib / 'mlf-package.json').write_text(json.dumps(dict(
+            manifest_toml.write(lib / 'mlf.toml', dict(
                 name='support', version='1', dependencies={},
                 library=dict(modules={'Leaf': 'Leaf.hs'}),
-            )))
-            (real_source / 'mlf-package.json').write_text(json.dumps(dict(
+            ))
+            manifest_toml.write(real_source / 'mlf.toml', dict(
                 name='root', version='1', dependencies={'support': {'path': 'lib'}},
                 executables={'emlf': dict(main='src/MLF/Entry/Emlf.hs', modules={})},
-            )))
+            ))
             link_source = base / 'link-source'
             link_source.symlink_to(real_source, target_is_directory=True)
             link_entry = link_source / 'src/MLF/Entry/Emlf.hs'
@@ -100,7 +105,7 @@ class FrozenWorkload(unittest.TestCase):
             rows, manifests = partition(link_source, workload)
             out = base / 'projection'
             identity = project(link_source, out, workload, rows, [
-                link_source / 'mlf-package.json', link_source / 'lib/mlf-package.json',
+                link_source / 'mlf.toml', link_source / 'lib/mlf.toml',
             ])
             link_out = base / 'link-projection'
             link_out.symlink_to(out, target_is_directory=True)

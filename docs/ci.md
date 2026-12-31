@@ -128,26 +128,30 @@ Route ratios therefore cover the entire build strategy. All target directories
 are fresh. The runner checks query reuse, crate inventories, tool identities,
 artifacts and the linked compiler's response to a type query outside the timer.
 
-The split legs use **frozen-split-projection-v2**. The frozen commit, 108
+The split legs use **frozen-split-projection-v3**. The frozen commit, 108
 sources, 10 crate boundaries and source-tree digest do not change. After
 verifying the frozen tree and projecting the closure into a private directory,
-the benchmark sets only the projected root's `executables.emlf.profile` to
+the benchmark writes TOML manifests and sets only the projected root's `executables.emlf.profile` to
 `compact-gc`. The original spelling was an alias for the same runtime, not a
 different code generation option. The package reader still rejects that alias.
 All split legs, including both revisions in compare mode and the optional
 native lane, must match the same `split_projection` pins in `config.json`.
+A manual `--full-matrix` comparison needs both revisions to support `mlf.toml`
+and `frozen-split-projection-v3`. The benchmark checks this before preparing
+either seed. The regular PR gate and single-revision trends do not need a
+TOML-capable baseline.
 
-For verification, hash `mlf-package.json` in the frozen archive, in the output
+For verification, hash the original JSON package manifest in the frozen archive, then `mlf.toml` in the output
 of `full-compiler/split_workload.py` for that revision, and in the reported
 `cold-*/source/` respectively. The SHA-256 prefixes are `b6e5742a2ba0`,
-`e99285104c16` and `88dd1fa8c90a`. The manifest-set hash covers sorted
+`aab8c6f3ef46` and `824dba54d86b`. The manifest-set hash covers sorted
 `[relative POSIX path, SHA-256]` pairs encoded as compact JSON; the separate
 `workload.json` digest covers the ordered source and crate inventory.
 To replay the post-timing PR check from an isolated copy of the latter
 directory, use the authenticated HEAD manager:
 
 ```sh
-"$producer/bin/mlfpkg" --manifest "$PWD/mlf-package.json" --locked --jobs 1 \
+"$producer/bin/mlfpkg" --manifest "$PWD/mlf.toml" --locked --jobs 1 \
   --crate-layout multi --schedule split --link-mode native plan
 ```
 
@@ -160,6 +164,8 @@ source digest cannot distinguish the two projections.
 
 Use manual dispatch on the candidate branch with mode `compare` and
 `base_ref=origin/main` (or an exact SHA) to run two interleaved rounds.
+If the main branch predates the migration, select a compatible baseline SHA
+instead of comparing across the manifest change.
 Each round measures GHC and four base/candidate pairs. The second round reverses
 the pairs and their order. The original hosted thresholds use the first pair,
 and the report includes all samples and medians of matched wall ratios.

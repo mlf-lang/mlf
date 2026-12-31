@@ -130,15 +130,15 @@ With the native compiler and package manager configured as described in the
 repository README:
 
 ```sh
-./mlfpkg --manifest tests/mlf-package.json run int-set-unions -- --list
-./mlfpkg --manifest tests/mlf-package.json run int-set-unions -- \
+./mlfpkg --manifest tests/mlf.toml run int-set-unions -- --list
+./mlfpkg --manifest tests/mlf.toml run int-set-unions -- \
   --exact int-set/union-sorted-list --format json
-./mlfpkg --manifest tests/mlf-package.json run int-set-unions -- \
+./mlfpkg --manifest tests/mlf.toml run int-set-unions -- \
   --group runtime-library --level component --input exhaustive \
   --oracle independent-reference --purpose conformance --format json
-./mlfpkg --manifest tests/mlf-package.json run test-framework
+./mlfpkg --manifest tests/mlf.toml run test-framework
 MLF_TEST_HOST_SUPPORT=/absolute/path/to/host-support \
-  ./mlfpkg --manifest tests/mlf-package.json test --target framework-cli
+  ./mlfpkg --manifest tests/mlf.toml test --target framework-cli
 ./mlfpkg --timeout 21600 test --target unit
 ```
 

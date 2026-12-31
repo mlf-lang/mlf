@@ -86,7 +86,7 @@ try {
         Assert-Release ($build.toolchain.clang.sha256 -eq $report.clang_sha256) "Build used a different Clang: $directory"
         foreach ($package in $build.packages.packages) {
             $packageRoot = Join-Path $root $package.path
-            Assert-Release ((Get-ReleaseHash "$packageRoot/mlf-package.json") -eq $package.manifest) "Build manifest changed: $packageRoot"
+            Assert-Release ((Get-ReleaseHash "$packageRoot/mlf.toml") -eq $package.manifest) "Build manifest changed: $packageRoot"
             foreach ($entry in $package.sources.GetEnumerator()) {
                 Assert-Release ((Get-ReleaseHash (Join-Path $packageRoot $entry.Key)) -eq $entry.Value) "Build source changed: $packageRoot/$($entry.Key)"
             }
@@ -176,7 +176,7 @@ try {
     Write-ReleaseTestEvent $suite $testCase pass @{receipt="$Output/runtime-verification.json"}
     $testCase = 'release/windows/package-evidence'
     Write-Output "Windows qualification ($Backend): build the test-owned compiler campaign runner"
-    $null = Invoke-ReleaseCommand $manager (@('--manifest',"$root/mlf-package.json",'--compiler',$compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--build-dir',"$Output/campaign-build") + $backendArgs + @('--timeout','21600','--locked','build','--target','compiler-tests')) "$Output/campaign-build.log" $root
+    $null = Invoke-ReleaseCommand $manager (@('--manifest',"$root/mlf.toml",'--compiler',$compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--build-dir',"$Output/campaign-build") + $backendArgs + @('--timeout','21600','--locked','build','--target','compiler-tests')) "$Output/campaign-build.log" $root
     $runner = "$Output/campaign-build/bin/compiler-tests.exe"
     $runnerHash = Get-ReleaseHash $runner
     $report.runner_sha256 = $runnerHash

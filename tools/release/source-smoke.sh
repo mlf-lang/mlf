@@ -77,7 +77,7 @@ include_args=(-i "$PWD/tests")
 if [ "$source_extension" = hs ]; then
   include_args+=(-i "$PWD/tests/shared")
 fi
-for manifest in "$PWD"/libraries/*/mlf-package.json; do
+for manifest in "$PWD"/libraries/*/mlf.toml; do
   test -f "$manifest"
   include_args+=(-i "$(dirname -- "$manifest")")
 done

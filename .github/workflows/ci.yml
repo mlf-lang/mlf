@@ -270,7 +270,7 @@ jobs:
           . tools/release/native-environment.sh
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf.toml" --compiler "$toolset/emlf" \
             --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build" \
             --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 2 build --target backends
       - name: Authenticate and pack the backend suite
@@ -654,7 +654,7 @@ jobs:
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           MLF_PACKAGE_MANAGER="$toolset/mlfpkg" MLF_BUILD_RUNNER="$toolset/mlf-build-runner" "$toolset/mlfpkg" \
             "--backend=$MLF_CI_BACKEND" \
-            --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+            --manifest testing/tools/mlf.toml --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       - name: Run native core-solver suite with hosted tools
         id: native_core_solver
@@ -666,7 +666,7 @@ jobs:
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           export MLF_TEST_WORK="$PWD/.mlf-build/compiler-tests/core-solver/work"
-          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf.toml" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/core-solver/build" --cache-dir "$PWD/.mlf-build/cache" \
             --timeout 600 --jobs 2 build --target core-solver
           "$PWD/.mlf-build/compiler-tests/core-solver/build/bin/core-solver" \
@@ -684,7 +684,7 @@ jobs:
           export MLF_PACKAGE_MANAGER="$toolset/mlfpkg"
           export MLF_TEST_SOURCE_ROOT="$PWD"
           export MLF_TEST_WORK="$PWD/.mlf-build/compiler-tests/base-library/work"
-          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+          "$toolset/mlfpkg" "--backend=$MLF_CI_BACKEND" --manifest "$PWD/tests/mlf.toml" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/base-library/build" --cache-dir "$PWD/.mlf-build/cache" \
             --timeout 600 --jobs 2 build --target base-library
           "$PWD/.mlf-build/compiler-tests/base-library/build/bin/base-library" \
@@ -1475,7 +1475,7 @@ jobs:
           python3 -B tools/testing/run.py fast-language-smoke \
             --report .mlf-build/test-framework/llvm-control-fast-smoke.json \
             -- --backend=llvm "$toolset/emlf" "$PWD/.mlf-build/llvm-control/examples"
-          "$toolset/mlfpkg" --backend=llvm --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
+          "$toolset/mlfpkg" --backend=llvm --manifest "$PWD/tests/mlf.toml" --compiler "$toolset/emlf" \
             --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/llvm-control/backends/selected/backends/suite-build" \
             --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 2 build --target backends

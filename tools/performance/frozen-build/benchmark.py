@@ -1650,7 +1650,7 @@ def _native_contract_ok(run: dict[str, Any], report: dict[str, Any], config: dic
         and run.get('link_mode') == 'native'
         and run.get('jobs') == 1
         and isinstance(run.get('split_projection'), dict)
-        and run['split_projection'].get('schema') == 'frozen-split-projection-v2'
+        and run['split_projection'].get('schema') == 'frozen-split-projection-v3'
         and run['split_projection'] == config.get('split_projection')
         and run.get('crate_count') == config['frozen_source']['crate_count']
     )
@@ -2127,6 +2127,22 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
     return '\n'.join(lines)
 
 
+def require_matrix_revisions(repo_root: Path, base: str, head: str) -> None:
+    """Both native seeds must read the projected TOML packages."""
+    schema = 'frozen-split-projection-v3'
+    for side, revision in (('baseline', base), ('candidate', head)):
+        message = (f'--full-matrix comparison requires mlf.toml and {schema} on both revisions; '
+                   f'incompatible {side} {revision}')
+        try:
+            kind = git_output(repo_root, 'cat-file', '-t', f'{revision}:mlf.toml')
+            raw = git_output(repo_root, 'show', f'{revision}:tools/performance/frozen-build/config.json')
+            projection = json.loads(raw)['split_projection']['schema']
+        except (ContractError, ValueError, KeyError, TypeError) as exc:
+            raise ContractError(f'{message}: {exc}') from exc
+        if kind != 'blob' or projection != schema:
+            raise ContractError(message)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     config_path = args.config.resolve(strict=True)
     config = load_json_unique(config_path)
@@ -2227,6 +2243,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     save_json_atomic(report_path, report)
 
     try:
+        if args.full_matrix and base_info:
+            require_matrix_revisions(repo_root, base_info['base_sha'], head_sha)
         # 1. Authenticate HEAD O2 producer (read-only).
         head_receipt_before = sha256_file(head_producer / 'receipt.json')
         head_auth = helper.authenticate(head_producer, repo_root)

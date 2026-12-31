@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Private return conventions must preserve lazy values and closure entry."""
 import argparse
-import json
 import os
 from pathlib import Path
 import platform
@@ -9,6 +8,10 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/shared'))
+import manifest_toml
 
 
 def host_target_args():
@@ -89,13 +92,13 @@ def exercise_open_world_split(compiler, runtime, clang, work):
         + 'ignoreOpenBox :: OpenBox -> Int\n'
         + 'ignoreOpenBox b = case b of { OpenBox _ -> 99 }\n'
     )
-    (proj / 'lib' / 'mlf-package.json').write_text(json.dumps({
+    manifest_toml.write(proj / 'lib' / 'mlf.toml', {
         'format': 1,
         'name': 'openbox',
         'version': '0.1.0',
         'source-syntax': 'shared-haskell-v1',
         'library': {'modules': {'OpenBox': 'OpenBox.hs'}},
-    }))
+    })
     (proj / 'root' / 'Main.hs').write_text(
         header
         + 'module Main where\n'
@@ -110,14 +113,14 @@ def exercise_open_world_split(compiler, runtime, clang, work):
         + '      forced = if eqInt mode 0 then addInt eager (addInt lazyVal ignored) else readOpenBox (OpenBox (panic "lazy-forced"))\n'
         + '   in printInt forced)\n'
     )
-    (proj / 'root' / 'mlf-package.json').write_text(json.dumps({
+    manifest_toml.write(proj / 'root' / 'mlf.toml', {
         'format': 1,
         'name': 'openroot',
         'version': '0.1.0',
         'source-syntax': 'shared-haskell-v1',
         'dependencies': {'openbox': {'path': '../lib'}},
         'executables': {'app': {'main': 'Main.hs'}},
-    }))
+    })
     env = dict(os.environ, MLF_BUILD_RUNNER=str(runner))
     for lib_be, root_be in (('mlf-ncg', 'mlf-ncg'), ('mlf-ncg', 'llvm'), ('llvm', 'mlf-ncg')):
         tag = f'{lib_be}_to_{root_be}'
@@ -125,7 +128,7 @@ def exercise_open_world_split(compiler, runtime, clang, work):
         cdir = proj / f'cache-{tag}'
         cmd = [
             str(mlfpkg),
-            '--manifest', str(proj / 'root' / 'mlf-package.json'),
+            '--manifest', str(proj / 'root' / 'mlf.toml'),
             '--build-dir', str(bdir),
             '--cache-dir', str(cdir),
             '--compiler', str(compiler),

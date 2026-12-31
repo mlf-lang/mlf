@@ -10,7 +10,7 @@ its source dependencies participate in the integrity checks.
 ## Current shared compiler and native runner
 
 The existing runner and positional CLI below are unchanged. Build the current
-shared compiler and package manager with GHC 9.14.1 (Python 3 is used only for
+shared compiler and package manager with GHC 9.14.1 (Python 3.11+ is used only for
 this build helper), or supply an already qualified shared-native pair. The public
 `tools/shared/build.py` installation supports the qualified macOS and Linux host
 paths and requires Clang plus GMP development dependencies. Its normal
@@ -56,7 +56,7 @@ export COMPILER="$PWD/.mlf-build/shared-ghc-o2/bin/emlf"
   -o "$PWD/.mlf-build/shared-ghc-o2/bin/mlf-build-runner"
 export MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc-o2/bin/mlf-build-runner"
 "$MLF_BUILD_RUNNER" --protocol-version # must print 1
-./mlfpkg --manifest tools/bench/mlf-package.json \
+./mlfpkg --manifest tools/bench/mlf.toml \
   --compiler "$COMPILER" --clang "$CLANG" --runtime "$PWD/runtime/mlf_runtime.c" \
   --build-dir "$PWD/.mlf-build/native-bench-driver" --timeout 21600 build --target bench
 # Use a second compatible compiler for a real before/after comparison.
@@ -223,7 +223,7 @@ To avoid an intermediate bitcode file and a second LLVM process, build the
 optional LLVM C-API helper through the native MLF package manager and builder:
 
 ```sh
-./mlfpkg --manifest tools/bench/mlf-package.json \
+./mlfpkg --manifest tools/bench/mlf.toml \
   --compiler /path/to/native/emlf \
   --build-dir "$PWD/.mlf-build/backend-builder" --timeout 21600 \
   build --target build-backend
@@ -283,7 +283,7 @@ To initialize the linker early as well, build its native helper and configure a
 fresh backend directory with that helper:
 
 ```sh
-./mlfpkg --manifest tools/bench/mlf-package.json \
+./mlfpkg --manifest tools/bench/mlf.toml \
   --compiler /path/to/native/emlf \
   --build-dir "$PWD/.mlf-build/linker-builder" --timeout 21600 \
   build --target build-linker

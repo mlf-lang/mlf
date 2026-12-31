@@ -13,7 +13,7 @@ extensions such as `forall (a >= Type).` or `exists`).
 It formats isolated copies and leaves the working sources untouched.
 
 Both parses use the original logical path and source origin. With
-`--include-pure-emlf`, the runner verifies `libraries/mlf-base/mlf-package.json`
+`--include-pure-emlf`, the runner verifies `libraries/mlf-base/mlf.toml`
 and its source hashes against the input snapshot. Only its declared
 `Prelude` module receives permission to define `Prelude`. In
 `tests/fixtures/base-library/`, `PrimitiveOnly.emlf` and `ReexportMain.emlf`

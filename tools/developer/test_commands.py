@@ -64,7 +64,7 @@ class DeveloperCommands(unittest.TestCase):
             command, cwd = build.call_args.args
             self.assertEqual(cwd, dev.ROOT)
             self.assertEqual(command[-3:], ['build', '--target', 'bench'])
-            self.assertEqual(command[command.index('--manifest') + 1], 'tools/bench/mlf-package.json')
+            self.assertEqual(command[command.index('--manifest') + 1], 'tools/bench/mlf.toml')
             self.assertEqual(launch.call_args.args[0][1:3], [compiler.resolve(), directory / 'out'])
             self.assertEqual(launch.call_args.args[0][-1], '--check-only')
             self.assertEqual(Path.cwd(), dev.ROOT)

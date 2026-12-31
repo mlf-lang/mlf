@@ -20,6 +20,10 @@ import sys
 import time
 import types
 
+if sys.version_info < (3, 11):
+    raise SystemExit("Building from mlf.toml requires Python 3.11 or later")
+import tomllib
+
 ROOT = Path(__file__).resolve().parents[2]
 GHC_VERSION = '9.14.1'
 DEMAND_FLAGS = ['-fpedantic-bottoms', '-fno-state-hack']
@@ -510,7 +514,7 @@ def load_manifest():
     by_name = {item['module']: (ROOT / item['path']).resolve() for item in modules}
     native_paths, packages = set(), {}
     for path in builtin_verifier().native_manifests(ROOT):
-        data = json.loads(path.read_text())
+        data = tomllib.loads(path.read_text(encoding='utf-8'))
         packages[path.resolve()] = data
         maps = [data.get('library', {}).get('modules', {})]
         for target in data.get('executables', {}).values():
@@ -530,7 +534,7 @@ def load_manifest():
     if native_paths != set(by_path):
         raise RuntimeError('native/shared closed module inventories disagree')
     for item in executables:
-        path = ROOT / ('tests/shared/mlf-package.json' if item.get('role') == 'direct-test' else 'mlf-package.json')
+        path = ROOT / ('tests/shared/mlf.toml' if item.get('role') == 'direct-test' else 'mlf.toml')
         target = packages[path.resolve()].get('executables', {}).get(item['name'])
         if target is None or (path.parent / target['main']).resolve() != by_name[item['module']]:
             raise RuntimeError('native/shared executable entry disagrees: ' + item['name'])
@@ -542,7 +546,7 @@ def load_manifest():
         result = set(data.get('library', {}).get('modules', {}))
         for name, dependency in data.get('dependencies', {}).items():
             if selected is None or name in selected:
-                child = (path.parent / dependency['path'] / 'mlf-package.json').resolve()
+                child = (path.parent / dependency['path'] / 'mlf.toml').resolve()
                 if child not in packages:
                     raise RuntimeError('native shared dependency outside inventory: ' + str(child))
                 result.update(packages[child].get('library', {}).get('modules', {}))

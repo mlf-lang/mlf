@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
@@ -36,7 +37,7 @@ def main() -> None:
     source_manifest = (ROOT / "shared-sources.json").resolve(strict=True)
     library_manifest = args.library_manifest.resolve(strict=True)
     source_description = json.loads(source_manifest.read_text())
-    library_description = json.loads(library_manifest.read_text())
+    library_description = tomllib.loads(library_manifest.read_text(encoding='utf-8'))
     if source_description.get("format") != 1 or library_description.get("format") != 1:
         raise ValueError("unsupported source/library manifest format")
     inventory = library_description.get("library", {}).get("modules", {})
@@ -80,7 +81,7 @@ def main() -> None:
                  ROOT / "runtime/mlf_process_supervisor.c", *sorted((ROOT / "runtime").glob("*.h")),
                  *sorted(HERE.rglob("*.py")), *sorted(HERE.rglob("*.hs")),
                  *sorted(HERE.rglob("*.emlf")), *sorted(HERE.rglob("*.json")),
-                 *sorted(HERE.rglob("*.md"))]:
+                 *sorted(HERE.rglob("*.toml")), *sorted(HERE.rglob("*.md"))]:
         copy(path)
     libraries = []
     lexical_root = args.lexical_root if args.lexical_root is not None else str(library_manifest.parent)

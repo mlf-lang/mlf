@@ -117,7 +117,7 @@ if [ "$backend" = mlf-ncg ]; then
  backend_args=("--backend=$backend")
  lib_stage=library-object
 fi
-args=(--manifest "$source/tests/async-package/mlf-package.json" --compiler "$compiler" --runtime "$source/runtime/mlf_runtime.c" --clang "$clang" --timeout "$timeout_seconds" --jobs 1 --build-dir "$work/build" --cache-dir "$work/cache" ${backend_args[@]+"${backend_args[@]}"})
+args=(--manifest "$source/tests/async-package/mlf.toml" --compiler "$compiler" --runtime "$source/runtime/mlf_runtime.c" --clang "$clang" --timeout "$timeout_seconds" --jobs 1 --build-dir "$work/build" --cache-dir "$work/cache" ${backend_args[@]+"${backend_args[@]}"})
 if mlf_case_selected async-package/fresh-and-cached; then mlf_case_start async-package/fresh-and-cached; fi
 for phase in initial cached; do
  run "$phase.build" "$manager" "${args[@]}" build --target answer || fail "$phase package build failed"

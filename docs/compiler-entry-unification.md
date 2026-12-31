@@ -170,7 +170,7 @@ drivers are package targets with their own runtime and link requirements.
 
 [Query storage](../libraries/mlf-sessions/Bootstrap/QueryGraph.hs) ·
 [package scheduler](../libraries/mlf-package-core/Package/Scheduler.hs) ·
-[backend driver targets](../bootstrap/mlf-package.json)
+[backend driver targets](../bootstrap/mlf.toml)
 
 ### Checking a plan with typed artifact pairs
 

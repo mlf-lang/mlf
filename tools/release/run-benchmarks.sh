@@ -54,7 +54,7 @@ sysctl -n hw.model hw.ncpu hw.memsize > "$output/hardware.txt"
 # Candidate MLF uses the generic optimized LLVM/link transport;
 # C always invokes real Clang with the unchanged manifest flags.
 tools/release/time-command.sh "$output/timing" prepare \
-  "$manager" --manifest tools/bench/mlf-package.json --compiler "$candidate" \
+  "$manager" --manifest tools/bench/mlf.toml --compiler "$candidate" \
   --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$output/driver" \
   --timeout 21600 build --target bench --target build-backend --target build-linker
 # Build fingerprinted precompiled runtime static libraries (MLF-RUNTIME-LIBS-1)

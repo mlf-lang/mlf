@@ -8,6 +8,7 @@ import qualified Bootstrap.Separate as Separate
 import MLF.Primitive
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Package.OS as O
 import qualified Test.Case as C
 import qualified Tests.Basic as H
@@ -18,14 +19,14 @@ resolveRepoRoot = do
   if stringLength configured > 0
     then canonicalPath configured
     else do
-      hereHasBase <- fileExists "libraries/mlf-base/mlf-package.json"
+      hereHasBase <- fileExists "libraries/mlf-base/mlf.toml"
       if hereHasBase
         then canonicalPath "."
         else do
-          parentHasBase <- fileExists "../libraries/mlf-base/mlf-package.json"
+          parentHasBase <- fileExists "../libraries/mlf-base/mlf.toml"
           if parentHasBase
             then canonicalPath ".."
-            else O.fatal "cannot locate repository root containing libraries/mlf-base/mlf-package.json"
+            else O.fatal "cannot locate repository root containing libraries/mlf-base/mlf.toml"
 
 withBaseScratch :: forall a. (String -> IO a) -> IO a
 withBaseScratch action = do
@@ -96,8 +97,8 @@ writeConsumerProject scratch repoRoot = do
   let app = scratch ++ "/consumer"
   O.mkdir app
   let baseRel = repoRoot ++ "/libraries/mlf-base"
-  J.write
-    (app ++ "/mlf-package.json")
+  H.writeManifest
+    (app ++ "/mlf.toml")
     ( J.Object
         [ ("format", J.num 1),
           ("name", J.str "mlf-base-consumer"),
@@ -379,7 +380,7 @@ writeBytes scratch (name, bytes) = do
 
 buildProject scratch repoRoot compiler manager app backend dir = do
   (code, out, err) <- execCapture scratch
-    [ manager, "--manifest", app ++ "/mlf-package.json", "--compiler", compiler,
+    [ manager, "--manifest", app ++ "/mlf.toml", "--compiler", compiler,
       "--runtime", repoRoot ++ "/runtime/mlf_runtime.c", "--backend=" ++ backend,
       "--build-dir", dir, "build"
     ] (dir ++ "-cmd")
@@ -467,8 +468,8 @@ reservationAndNoPreludeCase =
         -- 1. Non-mlf-base package attempting allow-prelude-module: true is rejected
         let rogue1 = scratch ++ "/rogue-flag"
         O.mkdir rogue1
-        J.write
-          (rogue1 ++ "/mlf-package.json")
+        H.writeManifest
+          (rogue1 ++ "/mlf.toml")
           ( J.Object
               [ ("format", J.num 1),
                 ("name", J.str "not-mlf-base"),
@@ -481,7 +482,7 @@ reservationAndNoPreludeCase =
         (c1, _, e1) <-
           execCapture
             scratch
-            [manager, "--manifest", rogue1 ++ "/mlf-package.json", "--compiler", compiler, "--build-dir", scratch ++ "/b1", "build"]
+            [manager, "--manifest", rogue1 ++ "/mlf.toml", "--compiler", compiler, "--build-dir", scratch ++ "/b1", "build"]
             (scratch ++ "/rogue1")
         H.assert
           (c1 /= 0 && H.contains "allow-prelude-module is reserved for mlf-base" e1)
@@ -490,8 +491,8 @@ reservationAndNoPreludeCase =
         -- 2. Non-mlf-base package defining Prelude without flag is rejected
         let rogue2 = scratch ++ "/rogue-mod"
         O.mkdir rogue2
-        J.write
-          (rogue2 ++ "/mlf-package.json")
+        H.writeManifest
+          (rogue2 ++ "/mlf.toml")
           ( J.Object
               [ ("format", J.num 1),
                 ("name", J.str "rogue-prelude"),
@@ -503,7 +504,7 @@ reservationAndNoPreludeCase =
         (c2, _, e2) <-
           execCapture
             scratch
-            [manager, "--manifest", rogue2 ++ "/mlf-package.json", "--compiler", compiler, "--build-dir", scratch ++ "/b2", "build"]
+            [manager, "--manifest", rogue2 ++ "/mlf.toml", "--compiler", compiler, "--build-dir", scratch ++ "/b2", "build"]
             (scratch ++ "/rogue2")
         H.assert
           (c2 /= 0 && H.contains "invalid or reserved module name: Prelude" e2)
@@ -512,8 +513,8 @@ reservationAndNoPreludeCase =
         -- 3. no-prelude: true disables implicit mlf-base Prelude while allowing explicit import Prelude
         let optOut = scratch ++ "/no-prelude-app"
         O.mkdir optOut
-        J.write
-          (optOut ++ "/mlf-package.json")
+        H.writeManifest
+          (optOut ++ "/mlf.toml")
           ( J.Object
               [ ("format", J.num 1),
                 ("name", J.str "main"),
@@ -533,7 +534,7 @@ reservationAndNoPreludeCase =
             compile label extra = do
               writeFile target (prefix ++ extra ++ body)
               execCapture scratch
-                [manager, "--manifest", optOut ++ "/mlf-package.json", "--compiler", compiler,
+                [manager, "--manifest", optOut ++ "/mlf.toml", "--compiler", compiler,
                  "--runtime", runtimeC, "--build-dir", build, "build"] (scratch ++ "/" ++ label)
         (c3, _, e3) <- compile "noprelude-fail" ""
         H.assert (c3 /= 0 && H.contains "name is not in scope: putStrLn" e3)
@@ -547,7 +548,7 @@ reservationAndNoPreludeCase =
         writeFile target (prefix ++ "import Data.Functor (Functor (fmap))\nimport MLF.Primitive (Int, IO, (+), (*), printInt)\nmain :: IO ()\nmain = printInt (fmap (\\n -> n + 1) (\\n -> n * 2) 20)\n")
         (c5, _, e5) <-
           execCapture scratch
-            [manager, "--manifest", optOut ++ "/mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", optOut ++ "/mlf.toml", "--compiler", compiler,
              "--runtime", runtimeC, "--build-dir", build, "build"] (scratch ++ "/noprelude-functor-arrow")
         H.assert (c5 == 0) ("no-prelude Data.Functor arrow Functor build failed: " ++ e5)
         (c5r, out5, err5) <- execCapture scratch [build ++ (if windows then "/bin/app.exe" else "/bin/app")] (scratch ++ "/run-functor-arrow")
@@ -574,10 +575,10 @@ reservationAndNoPreludeCase =
         let denied label manifest source wanted = do
               let dir = scratch ++ "/" ++ label
               O.mkdir dir
-              J.write (dir ++ "/mlf-package.json") manifest
+              H.writeManifest (dir ++ "/mlf.toml") manifest
               writeFile (dir ++ "/Subject.emlf") source
               (status, _, diagnostic) <- execCapture scratch
-                [manager, "--manifest", dir ++ "/mlf-package.json", "--compiler", compiler, "--runtime", runtimeC,
+                [manager, "--manifest", dir ++ "/mlf.toml", "--compiler", compiler, "--runtime", runtimeC,
                  "--build-dir", dir ++ "/build", "build"] (dir ++ "/cmd")
               H.assert (status /= 0 && H.contains wanted diagnostic) (label ++ ": expected " ++ wanted ++ ", got " ++ diagnostic)
               putStrLn ("PASS " ++ label ++ ": " ++ wanted)
@@ -650,12 +651,12 @@ primitiveReexportCase =
               ioReturn out
         O.mkdir app
         S.mapM_ (copyFixture repoRoot app) ["PrimitiveOnly", "ReexportMain"]
-        manifest <- J.read (baseRoot ++ "/mlf-package.json")
+        manifest <- Toml.read (baseRoot ++ "/mlf.toml")
         let files = J.items (J.get "modules" (J.get "library" manifest))
             copy path = O.copy (baseRoot ++ "/" ++ path) (real ++ "/" ++ path)
-        copy "mlf-package.json"
+        copy "mlf.toml"
         S.mapM_ (\row -> copy (J.text (S.snd row))) files
-        J.write (app ++ "/mlf-package.json")
+        H.writeManifest (app ++ "/mlf.toml")
           (J.Object
             [ ("format", J.num 1), ("name", J.str "primitive-export"), ("version", J.str "1.0.0"),
               ("dependencies", J.Object [("mlf-base", J.Object [("path", J.str "../base")])]),

@@ -19,6 +19,7 @@ import shutil
 import stat
 import sys
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/testing'))
@@ -227,8 +228,8 @@ def native_crate_plan(rows, directory, source):
             'native crate inventory order/identity mismatch')
     libraries = {}
     for name in sorted(NATIVE_LIBRARIES):
-        path = regular(source / 'libraries' / name / 'mlf-package.json')
-        manifest = json.loads(path.read_text(encoding='utf-8', errors='strict'))
+        path = regular(source / 'libraries' / name / 'mlf.toml')
+        manifest = tomllib.loads(path.read_text(encoding='utf-8', errors='strict'))
         require(manifest.get('name') == name, 'native library identity mismatch')
         libraries[name] = manifest
     owners, groups = {}, {}
@@ -421,7 +422,7 @@ def main():
     sys.dont_write_bytecode = True
     python = regular(Path(sys.executable).resolve(strict=True))
     source_manifest = regular(source / 'shared-sources.json')
-    native_manifests = [regular(source / 'libraries' / name / 'mlf-package.json')
+    native_manifests = [regular(source / 'libraries' / name / 'mlf.toml')
                         for name in sorted(NATIVE_LIBRARIES)]
     runtime = regular(source / 'runtime/mlf_runtime.c')
     transport_sources = [regular(source / 'host/ghc/cbits/host.c'),

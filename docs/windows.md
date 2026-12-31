@@ -12,7 +12,7 @@ and extract the complete SDK. In PowerShell 7:
 emlf --version
 mlfpkg --version
 emlf --type --expr '\x -> x'
-mlfpkg --manifest .\examples\packages\mlf-package.json test
+mlfpkg --manifest .\examples\packages\mlf.toml test
 ```
 
 Native compilation requires a MinGW-targeting Clang. Set `MLF_CLANG` to its

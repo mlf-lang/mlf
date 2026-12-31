@@ -71,7 +71,7 @@ emlf --run --expr 'printInt 42'
 ```
 
 **From source on Linux or macOS**, start at the root of a fresh checkout with
-GHC 9.14.1, Python 3, Clang/LLVM, GMP development files and `pkg-config`.
+GHC 9.14.1, Python 3.11 or newer, Clang/LLVM, GMP development files and `pkg-config`.
 The following builds a GHC-hosted compiler with the
 [native standard library](tools/shared/prepared-build.md). You don't need an
 existing MLF compiler.
@@ -144,7 +144,7 @@ limit stays unchanged; compiler and test suites separately verify bounded
   ./mlfpkg --timeout 21600 --locked build
 )
 .mlf-build/bin/emlf --run examples/modules/Main.emlf
-./mlfpkg --manifest examples/packages/mlf-package.json run hello
+./mlfpkg --manifest examples/packages/mlf.toml run hello
 ```
 
 The last command builds and runs a [local package](examples/packages/)

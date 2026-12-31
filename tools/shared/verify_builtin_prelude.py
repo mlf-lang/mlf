@@ -56,10 +56,10 @@ def verify_file(item, expected=None):
 
 
 def native_manifests(root):
-    return [*sorted(root.glob('libraries/*/mlf-package.json')), root / 'mlf-package.json',
-            root / 'bootstrap/MLF/mlf-package.json',
-            root / 'tests/mlf-package.json', root / 'tests/shared/mlf-package.json',
-            root / 'testing/mlf-package.json', root / 'testing/tools/mlf-package.json']
+    return [*sorted(root.glob('libraries/*/mlf.toml')), root / 'mlf.toml',
+            root / 'bootstrap/MLF/mlf.toml',
+            root / 'tests/mlf.toml', root / 'tests/shared/mlf.toml',
+            root / 'testing/mlf.toml', root / 'testing/tools/mlf.toml']
 
 
 def configuration_paths(root):

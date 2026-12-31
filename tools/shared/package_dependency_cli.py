@@ -10,6 +10,7 @@ import sys
 import zlib
 from pathlib import Path
 
+import manifest_toml
 from artifact_binary_reference import read_document
 from artifact_binary_typed import pack, text, value_node
 from test_direct import dependency_diagnostics, sha
@@ -259,8 +260,8 @@ def check_package_dependencies(runner, tools, root, clang):
         directory = work / name
         directory.mkdir()
         data = dict(format=1, name=name, version='0.1.0', **fields)
-        path = directory / 'mlf-package.json'
-        path.write_text(json.dumps(data) + '\n')
+        path = directory / 'mlf.toml'
+        manifest_toml.write(path, data)
         return path
 
     def check(condition, message):
@@ -1164,8 +1165,8 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, runn
     def make_pkg(parent, name, **fields):
         directory = parent / name
         directory.mkdir(parents=True)
-        path = directory / 'mlf-package.json'
-        path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)) + '\n')
+        path = directory / 'mlf.toml'
+        manifest_toml.write(path, dict(format=1, name=name, version='0.1.0', **fields))
         return path
 
     def verify_probe(label, manifest_path, exe_name, expected_stdout, expected_markers,
@@ -1314,8 +1315,8 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     def make_pkg(name, **fields):
         directory = work / name
         directory.mkdir(parents=True)
-        path = directory / 'mlf-package.json'
-        path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)) + '\n')
+        path = directory / 'mlf.toml'
+        manifest_toml.write(path, dict(format=1, name=name, version='0.1.0', **fields))
         return path
 
     provider = make_pkg('b1-provider', library={'modules': {'B1Provider': 'B1Provider.hs'}})
@@ -1880,19 +1881,19 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     unused_work.mkdir()
     one_dir = unused_work / 'd5-one'
     one_dir.mkdir()
-    one_manifest = one_dir / 'mlf-package.json'
-    one_manifest.write_text(json.dumps(dict(
+    one_manifest = one_dir / 'mlf.toml'
+    manifest_toml.write(one_manifest, dict(
         format=1, name='d5-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
-    )) + '\n')
+    ))
     (one_dir / 'One.emlf').write_text('module One (bump) where\nbump x = addInt x 1\n')
     main_dir = unused_work / 'd5-main'
     main_dir.mkdir()
-    main_manifest = main_dir / 'mlf-package.json'
-    main_manifest.write_text(json.dumps(dict(
+    main_manifest = main_dir / 'mlf.toml'
+    manifest_toml.write(main_manifest, dict(
         format=1, name='d5-main', version='0.1.0',
         executables={'d5-main': {'main': 'Main.emlf'}},
         dependencies={'d5-one': {'path': '../d5-one'}},
-    )) + '\n')
+    ))
     (main_dir / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
     u_bdir = unused_work / 'build'
     u_cdir = unused_work / 'cache'
@@ -2007,9 +2008,9 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     pad_work.mkdir()
     pad_one = pad_work / 'pad-one'
     pad_one.mkdir()
-    (pad_one / 'mlf-package.json').write_text(json.dumps(dict(
+    manifest_toml.write(pad_one / 'mlf.toml', dict(
         format=1, name='pad-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
-    )) + '\n')
+    ))
     (pad_one / 'One.emlf').write_text(
         'module One (bump, keep1024, drop1025, keepUtf8, dropUtf8, banner) where\n'
         'bump x = addInt x 1\n'
@@ -2021,12 +2022,12 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         encoding='utf-8')
     pad_main = pad_work / 'pad-main'
     pad_main.mkdir()
-    pad_manifest = pad_main / 'mlf-package.json'
-    pad_manifest.write_text(json.dumps(dict(
+    pad_manifest = pad_main / 'mlf.toml'
+    manifest_toml.write(pad_manifest, dict(
         format=1, name='pad-main', version='0.1.0',
         executables={'pad-main': {'main': 'Main.emlf'}},
         dependencies={'pad-one': {'path': '../pad-one'}},
-    )) + '\n')
+    ))
     (pad_main / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
     p_bdir = pad_work / 'build'
     p_cdir = pad_work / 'cache'
@@ -2145,21 +2146,21 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     big_work.mkdir()
     big_one = big_work / 'big-one'
     big_one.mkdir()
-    (big_one / 'mlf-package.json').write_text(json.dumps(dict(
+    manifest_toml.write(big_one / 'mlf.toml', dict(
         format=1, name='big-one', version='0.1.0', library={'modules': {'BigOne': 'BigOne.emlf'}},
-    )) + '\n')
+    ))
     big_lines = ['module BigOne (bump) where', 'bump x = addInt x 1']
     for idx in range(96):
         big_lines.append(f'pad{idx} = "{idx:03d}' + chr(65 + (idx % 26)) * 6000 + '"')
     (big_one / 'BigOne.emlf').write_text('\n'.join(big_lines) + '\n')
     big_main = big_work / 'big-main'
     big_main.mkdir()
-    big_manifest = big_main / 'mlf-package.json'
-    big_manifest.write_text(json.dumps(dict(
+    big_manifest = big_main / 'mlf.toml'
+    manifest_toml.write(big_manifest, dict(
         format=1, name='big-main', version='0.1.0',
         executables={'big-main': {'main': 'Main.emlf'}},
         dependencies={'big-one': {'path': '../big-one'}},
-    )) + '\n')
+    ))
     (big_main / 'Main.emlf').write_text('module Main where\nimport BigOne (bump)\nmain = printInt (bump 41)\n')
     big_bdir = big_work / 'build'
     big_cdir = big_work / 'cache'
@@ -2245,11 +2246,11 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     ]:
         pdir = mix_work / pkg_name
         pdir.mkdir()
-        (pdir / 'mlf-package.json').write_text(json.dumps(dict(
+        manifest_toml.write(pdir / 'mlf.toml', dict(
             format=1, name=pkg_name, version='0.1.0',
             library={'modules': {mod_name: f'{mod_name}.emlf'}},
             **({'dependencies': deps} if deps else {}),
-        )) + '\n')
+        ))
         (pdir / f'{mod_name}.emlf').write_text(src_text)
 
     mix_bdir = mix_work / 'build'
@@ -2261,7 +2262,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     ]:
         d_bdir = mix_bdir / d_pkg
         runner.run(f'b1-{d_pkg}-build', [
-            manager, '--manifest', mix_work / d_pkg / 'mlf-package.json',
+            manager, '--manifest', mix_work / d_pkg / 'mlf.toml',
             '--compiler', compiler, '--clang', clang,
             '--runtime', root / 'runtime/mlf_runtime.c',
             '--build-dir', d_bdir, '--cache-dir', mix_cdir, '--jobs', '1', 'build',
@@ -2373,9 +2374,9 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     depth_lib.mkdir()
     def arrow_chain_type(arrows):
         return ' -> '.join(['Int'] * (arrows + 1))
-    (depth_lib / 'mlf-package.json').write_text(json.dumps(dict(
+    manifest_toml.write(depth_lib / 'mlf.toml', dict(
         format=1, name='depth-lib', version='0.1.0', library={'modules': {'DepthLib': 'DepthLib.emlf'}},
-    )) + '\n')
+    ))
     (depth_lib / 'DepthLib.emlf').write_text(
         'module DepthLib (bump, id256, id257) where\n'
         'bump x = addInt x 1\n'
@@ -2386,12 +2387,12 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     )
     depth_main = depth_work / 'depth-main'
     depth_main.mkdir()
-    depth_manifest = depth_main / 'mlf-package.json'
-    depth_manifest.write_text(json.dumps(dict(
+    depth_manifest = depth_main / 'mlf.toml'
+    manifest_toml.write(depth_manifest, dict(
         format=1, name='depth-main', version='0.1.0',
         executables={'depth-main': {'main': 'Main.emlf'}},
         dependencies={'depth-lib': {'path': '../depth-lib'}},
-    )) + '\n')
+    ))
     (depth_main / 'Main.emlf').write_text(
         'module Main where\n'
         'import DepthLib (bump, id256, id257)\n'
@@ -2443,8 +2444,8 @@ def check_direct_workers(runner, compiler, manager, root, clang, runner_path):
             meta['library'] = {'modules': {k.rsplit('.', 1)[0]: k for k in body_files}}
         if deps:
             meta['dependencies'] = deps
-        mpath = pdir / 'mlf-package.json'
-        mpath.write_text(json.dumps(meta, indent=2) + '\n')
+        mpath = pdir / 'mlf.toml'
+        manifest_toml.write(mpath, meta)
         for fname, src in body_files.items():
             (pdir / fname).write_text(src)
         return mpath
@@ -2700,8 +2701,8 @@ def check_direct_workers(runner, compiler, manager, root, clang, runner_path):
             meta['library'] = {'modules': {k.rsplit('.', 1)[0]: k for k in body_files}}
         if deps:
             meta['dependencies'] = deps
-        mpath = pdir / 'mlf-package.json'
-        mpath.write_text(json.dumps(meta, indent=2) + '\n')
+        mpath = pdir / 'mlf.toml'
+        manifest_toml.write(mpath, meta)
         for fname, src in body_files.items():
             (pdir / fname).write_text(src)
         return mpath
@@ -2886,8 +2887,8 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, r
         directory.mkdir(parents=True, exist_ok=True)
         data = dict(format=1, name=name, version='0.1.0', **fields)
         data['source-syntax'] = 'shared-haskell-v1'
-        path = directory / 'mlf-package.json'
-        path.write_text(json.dumps(data, indent=2) + '\n')
+        path = directory / 'mlf.toml'
+        manifest_toml.write(path, data)
         return path
 
     lib_m = make_pkg('hof-lib', library={'modules': {'HofLib': 'HofLib.hs'}})
@@ -3089,8 +3090,8 @@ def check_stage1b_mixed_laziness(runner, tools, root, clang):
         directory = work / name
         directory.mkdir(parents=True, exist_ok=True)
         data = dict(format=1, name=name, version='0.1.0', **fields)
-        path = directory / 'mlf-package.json'
-        path.write_text(json.dumps(data, indent=2) + '\n')
+        path = directory / 'mlf.toml'
+        manifest_toml.write(path, data)
         return path
 
     def check(condition, message):

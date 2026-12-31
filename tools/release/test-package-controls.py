@@ -18,6 +18,17 @@ ROOT = Path(__file__).resolve().parents[2]
 VERIFY_BACKENDS = ROOT / "tools/release/verify-backends-evidence.sh"
 PACKAGE_SH = ROOT / "tools/release/package.sh"
 VERIFY_ARCHIVES = ROOT / "tools/release/verify-release-archives.py"
+TOOL_MANIFESTS = (
+    "tools/bench/mlf.toml",
+    "tools/experimental/prepared-libraries/fixtures/mlf.toml",
+    "tools/profile/phase-probe.toml",
+)
+NESTED_MANIFESTS = (
+    "libraries/mlf-base/mlf.toml",
+    "tests/mlf.toml",
+    "tests/fixtures/hackage-mtl/mtl-2.3.2.mlf.toml",
+    "tests/fixtures/hackage-mtl/transformers-0.6.3.0.mlf.toml",
+)
 
 
 def sha_bytes(data):
@@ -231,13 +242,23 @@ class PackageControlsTests(unittest.TestCase):
                 shutil.copy2(ROOT / "tools/release" / name, repo / "tools/release" / name)
             (repo / "tools/release/check.sh").write_text("#!/bin/sh\nexit 0\n")
             (repo / "tools/release/check.sh").chmod(0o755)
-            (repo / "tools/release/verify-unit-evidence.sh").write_text("#!/bin/sh\nprintf 'UNIT_EVIDENCE_OK\\n'\nexit 0\n")
+            # Change inputs after the clean-checkout gate, just before source verification.
+            (repo / "tools/release/verify-unit-evidence.sh").write_text(
+                "#!/bin/sh\nset -e\necho UNIT_EVIDENCE_OK\n"
+                'case "$MLF_TEST_SOURCE_CHANGE" in\n'
+                "  stale) echo '# changed' >> libraries/mlf-base/mlf.toml ;;\n"
+                "  missing) rm tests/mlf.toml ;;\n"
+                "  extra) echo 'format = 1' > tests/unexpected.toml ;;\n"
+                "esac\n"
+            )
             (repo / "tools/release/verify-unit-evidence.sh").chmod(0o755)
             (repo / "VERSION").write_text("0.3.0\n")
             (repo / "LICENSE").write_text("BSD\n")
             (repo / "CHANGELOG.md").write_text("## 0.3.0 test\n")
             (repo / "mlfpkg").write_text("stub\n")
-            (repo / "mlf-package.json").write_text("{}\n")
+            for name in ("mlf.toml", *NESTED_MANIFESTS, *TOOL_MANIFESTS):
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text("format = 1\n")
             (repo / "tests/golden/parity").mkdir(parents=True)
             (repo / "tests/golden/unit-inventory.json").write_text("{}\n")
             (repo / "tests/golden/parity/manifest.jsonl").write_text('{"id":"sample"}\n')
@@ -327,7 +348,7 @@ class PackageControlsTests(unittest.TestCase):
                         "manager_sha256": mh,
                         "runner_sha256": rh,
                         "build_runner_sha256": bh,
-                        "sources": {"mlfpkg": sha_file(repo / "mlfpkg"), "mlf-package.json": sha_file(repo / "mlf-package.json")},
+                        "sources": {"mlfpkg": sha_file(repo / "mlfpkg"), "mlf.toml": sha_file(repo / "mlf.toml")},
                     }
                     bval = unit_backend if part == "unit" and unit_backend is not None else backend
                     if bval is not None:
@@ -522,12 +543,13 @@ class PackageControlsTests(unittest.TestCase):
             expected_sources = {
                 f: sha_file(repo / f)
                 for f in src_files
-                if f in ("mlfpkg", "mlf-package.json")
+                if f in ("mlfpkg", "mlf.toml", *TOOL_MANIFESTS)
                 or f.startswith("benchmarks/")
                 or (f.split("/")[0] in ("scripts", "runtime", "bootstrap", "package", "libraries", "examples", "benchmarks", "tests", "testing")
-                    and f.endswith((".hs", ".emlf", ".c", ".h", ".ps1", ".sh", ".expected", ".json", ".jsonl", ".gz")))
+                    and f.endswith((".hs", ".emlf", ".c", ".h", ".ps1", ".sh", ".expected", ".json", ".jsonl", ".toml", ".gz")))
             }
-            self.assertIn("tests/golden/parity/manifest.jsonl", expected_sources)
+            for name in ("tests/golden/parity/manifest.jsonl", *NESTED_MANIFESTS, *TOOL_MANIFESTS):
+                self.assertIn(name, expected_sources)
             for part in ("unit", "packages", "self-host", "parity", "backends", "port"):
                 vp = legacy_pass / f"native-{platform}-{part}/compiler-tests/{part}/verification.json"
                 vd = json.loads(vp.read_text())
@@ -614,6 +636,26 @@ class PackageControlsTests(unittest.TestCase):
             self.assertEqual(ok_ncg.returncode, 0, ok_ncg.stderr)
             self.assertIn("--backend=mlf-ncg", smoke_log.read_text(encoding="utf-8"))
 
+            mismatch = r"/dev/fd/\d+ /dev/fd/\d+ differ:|cmp: EOF on /dev/fd/\d+"
+            for change, diagnostic in (
+                ("stale", r"computed checksum did NOT match"),
+                ("missing", r"tests/mlf\.toml: No such file"),
+                ("extra", mismatch),
+            ):
+                with self.subTest(source_change=change):
+                    checkout = shutil.copytree(repo, base / f"repo-{change}")
+                    artifacts = shutil.copytree(ncg_missing_jsonl, base / f"ncg-{change}")
+                    out = base / f"out-{change}"
+                    rejected = subprocess.run(
+                        ["bash", "tools/release/package.sh", "--backend=mlf-ncg", str(artifacts), str(out)],
+                        cwd=checkout, env=clean_env(LC_ALL="C", MLF_TEST_SOURCE_CHANGE=change),
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("UNIT_EVIDENCE_OK", rejected.stdout)
+                    self.assertRegex(rejected.stdout + rejected.stderr, diagnostic)
+                    self.assertFalse(out.exists())
+
             # Reject verification.json whose .sources omits a checked-in .jsonl input,
             # verifying the failure happens specifically at the .sources cmp gate (not earlier).
             sources_no_jsonl = {k: v for k, v in expected_sources.items() if k != "tests/golden/parity/manifest.jsonl"}
@@ -630,10 +672,7 @@ class PackageControlsTests(unittest.TestCase):
             self.assertNotEqual(rej_missing_jsonl.returncode, 0)
             self.assertTrue((ncg_missing_jsonl / "assembled").is_dir())
             self.assertIn("UNIT_EVIDENCE_OK", rej_missing_jsonl.stdout)
-            self.assertRegex(
-                rej_missing_jsonl.stdout + rej_missing_jsonl.stderr,
-                r"/dev/fd/\d+ /dev/fd/\d+ differ:|cmp: EOF on /dev/fd/\d+",
-            )
+            self.assertRegex(rej_missing_jsonl.stdout + rej_missing_jsonl.stderr, mismatch)
             self.assertFalse((base / "out-missing-jsonl").exists())
 
     def test_package_sh_sources_match_compiler_tests(self):
@@ -679,6 +718,7 @@ class PackageControlsTests(unittest.TestCase):
         self.assertEqual(pkg_pruned, ct_pruned)
         self.assertEqual(pkg_suffixes, ct_suffixes)
         self.assertIn(".jsonl", pkg_suffixes)
+        self.assertIn(".toml", pkg_suffixes)
         self.assertEqual(pkg_extras, ct_extras)
 
         # Run the exact package.sh find command on ROOT and compare byte-for-byte
@@ -706,7 +746,9 @@ class PackageControlsTests(unittest.TestCase):
         ct_paths.extend(ct_extras)
         ct_out = ("\n".join(sorted(ct_paths)) + "\n").encode("utf-8")
         self.assertEqual(pkg_out, ct_out)
-        self.assertIn(b"tests/golden/parity/manifest.jsonl\n", pkg_out)
+        for name in ("tests/golden/parity/manifest.jsonl", *NESTED_MANIFESTS, *TOOL_MANIFESTS):
+            self.assertIn(name, ct_paths)
+            self.assertTrue((ROOT / name).is_file(), name)
 
     def test_shared_port_other_ncg_export_import_and_override_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,8 +29,9 @@ jq -n --arg name "$name" --arg repository "$repository" --arg tag "$tag" --arg a
 printf '%s  %s\n' "$asset_hash" "$asset" > "$output/SHA256SUMS"
 {
   printf '# %s %s\n\nChecked library release.\n\nCompiler SHA-256: `%s`\n\n' "$name" "$version" "$compiler"
-  printf 'Add this dependency to `mlf-package.json`, then run `mlfpkg lock`:\n\n```json\n'
-  cat "$output/dependency.json"
+  printf 'Add this dependency to `mlf.toml`, then run `mlfpkg lock`:\n\n```toml\n'
+  printf '[dependencies.%s]\nsha256 = "%s"\nasset_sha256 = "%s"\n' "$name" "$manifest_hash" "$asset_hash"
+  printf 'github = { repository = "%s", tag = "%s", asset = "%s" }\n' "$repository" "$tag" "$asset"
   printf '```\n\nThe asset and manifest digests are both pinned. Requires an mlfpkg with GitHub distribution support.\n'
 } > "$output/NOTES.md"
 printf 'Prepared checked package release: %s\n' "$output"

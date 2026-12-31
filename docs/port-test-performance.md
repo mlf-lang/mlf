@@ -87,7 +87,7 @@ fresh-cache builds of `references` and `port` took **1,311.03 s before** and
 1,255.49 s to 670.43 s. Peak process RSS was 3.34 GB before and 3.46 GB after;
 this change reduces build work, not peak compiler memory.
 
-The two source copies differ only in `tests/mlf-package.json`, use the same
+The two source copies differ only in `tests/mlf.toml`, use the same
 compiler and manager, and each start with an empty build directory. All six
 reference executables' selections ran from both builds and matched the
 unchanged expected outputs. These measurements cover building the two test

@@ -89,7 +89,7 @@ class MemoryBuild:
                         {'module': 'MLF.BuiltinPreludeData', 'path': 'bootstrap/MLF/BuiltinPreludeData.hs'}],
             'executables': [{'name': name, 'wrapper': 'host/ghc/app/' + name + '/Main.hs'}
                             for name in ['emlf', 'builtin-prelude']]}
-        config = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf-package.json']
+        config = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml']
         self.v.configuration_paths = lambda root: [root / p for p in config]
         host = [*g.HOST_MODULES.values(), 'host/ghc/cbits/host.c',
                 'runtime/mlf_process_supervisor.c', 'runtime/host.h',

@@ -5,8 +5,13 @@ import io
 from itertools import product
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 import benchmark as bench
 import audit_batches
@@ -115,7 +120,7 @@ def _populate_side(report, side, seed, output, target, cpu_pinned):
                 if output == audit.DIRECT:
                     timeout = (CONFIG['native']['wall_limit_seconds'] if lane == 'native_split'
                                else CONFIG['gate']['wall_limit_seconds_per_leg'])
-                    stages[0]['argv'] = [manager, '--manifest', d + '/source/mlf-package.json',
+                    stages[0]['argv'] = [manager, '--manifest', d + '/source/mlf.toml',
                                          '--compiler', compiler, '--runtime', '/runtime', '--clang', '/clang',
                                          '--backend=mlf-ncg', '--locked', '--jobs', '1', '--timeout', str(timeout),
                                          '--cache-dir', d + '/cache', '--build-dir', d + '/products',
@@ -644,18 +649,18 @@ class BackendTests(unittest.TestCase):
         (repo / 'tools/shared/build_native_seed.py').write_text('# stub\n')
         (repo / 'tools/shared/arm64_audit.py').write_text('# stub\n')
         (repo / 'libraries/lib-0').mkdir(parents=True)
-        (repo / 'libraries/lib-0/mlf-package.json').write_text(json.dumps({
+        manifest_toml.write(repo / 'libraries/lib-0/mlf.toml', {
             'format': 1, 'name': 'lib-0', 'version': '0.3.0',
             'dependencies': {}, 'library': {'modules': {}},
-        }))
-        (repo / 'mlf-package.json').write_text(json.dumps({
+        })
+        manifest_toml.write(repo / 'mlf.toml', {
             'format': 1, 'name': 'stub', 'version': '0.3.0',
             'dependencies': {'lib-0': {'path': 'libraries/lib-0'}},
             'executables': {
                 'emlf': {'dependencies': ['lib-0']},
                 'mlfpkg': {'dependencies': ['lib-0']},
             },
-        }))
+        })
         producer = (self.root / 'producer').resolve()
         (producer / 'bin').mkdir(parents=True)
         for rel in ('receipt.json', 'bin/emlf', 'bin/mlfpkg'):
@@ -1002,8 +1007,8 @@ class BackendTests(unittest.TestCase):
         import subprocess
         repo = Path(__file__).resolve().parents[3]
         count, paths = native_mod.seed_library_manifests(bench, repo)
-        manifest = repo / 'mlf-package.json'
-        package = bench.load_json_unique(manifest)
+        manifest = repo / 'mlf.toml'
+        package = tomllib.loads(manifest.read_text(encoding='utf-8'))
         targets = package['executables']
         image = 'mlf-compiler-image'
         self.assertEqual(package['dependencies'][image]['path'], 'bootstrap/MLF')
@@ -1012,10 +1017,10 @@ class BackendTests(unittest.TestCase):
         # Both targets reach artifacts through sessions and package-core, and async through package-core.
         compiler = set(targets['emlf']['dependencies'])
         self.assertTrue({'mlf-llvm', 'mlf-llvm-core', 'mlf-sessions', image} <= compiler)
-        expected = {repo / package['dependencies'][lib]['path'] / 'mlf-package.json' for lib in compiler}
-        expected.add(repo / 'libraries/mlf-artifacts/mlf-package.json')
-        expected.add(repo / 'libraries/mlf-async/mlf-package.json')
-        manager = expected - {repo / package['dependencies'][lib]['path'] / 'mlf-package.json'
+        expected = {repo / package['dependencies'][lib]['path'] / 'mlf.toml' for lib in compiler}
+        expected.add(repo / 'libraries/mlf-artifacts/mlf.toml')
+        expected.add(repo / 'libraries/mlf-async/mlf.toml')
+        manager = expected - {repo / package['dependencies'][lib]['path'] / 'mlf.toml'
                               for lib in (image, 'mlf-interpreter')}
         self.assertEqual(count, 14)
         self.assertCountEqual(paths, [manifest, *expected])
@@ -1039,6 +1044,9 @@ class BackendTests(unittest.TestCase):
             import io as _io, tarfile
             with tarfile.open(fileobj=_io.BytesIO(archive)) as tf:
                 tf.extractall(dest, filter='data')
+            for old in dest.rglob('mlf-package.json'):
+                old.with_name('mlf.toml').write_bytes(manifest_toml.encode_checked(bench.load_json_unique(old)))
+                old.unlink()
             count, paths = native_mod.seed_library_manifests(bench, dest)
             self.assertEqual(count, expected, f'{commit} seed library closure')
             self.assertEqual(len(paths), expected + 1)
@@ -1090,29 +1098,34 @@ class BackendTests(unittest.TestCase):
         (esc_repo / 'libraries/real').mkdir(parents=True)
         outside = self.root / 'outside-lib'
         outside.mkdir()
-        (outside / 'mlf-package.json').write_text('{"name":"esc","library":{"modules":{}}}')
-        (esc_repo / 'mlf-package.json').write_text(
-            '{"dependencies":{"esc":{"path":"../outside-lib"}},'
-            '"executables":{"emlf":{"dependencies":["esc"]},"mlfpkg":{"dependencies":["esc"]}}}')
+        manifest_toml.write(outside / 'mlf.toml', {'name': 'esc', 'library': {'modules': {}}})
+        manifest_toml.write(
+            esc_repo / 'mlf.toml',
+            {'dependencies': {'esc': {'path': '../outside-lib'}}, 'executables': {'emlf': {'dependencies': ['esc']}, 'mlfpkg': {'dependencies': ['esc']}}},
+        )
         with self.assertRaisesRegex(ValueError, 'escapes repository root'):
             native_mod.seed_library_manifests(bench, esc_repo)
 
         # Negative: seed_library_manifests rejects non-library dependency and non-dict dependencies.
         bad_lib = self.root / 'bad-lib-repo'
         (bad_lib / 'libraries/notlib').mkdir(parents=True)
-        (bad_lib / 'libraries/notlib/mlf-package.json').write_text('{"name":"notlib","dependencies":{}}')
-        (bad_lib / 'mlf-package.json').write_text(
-            '{"dependencies":{"notlib":{"path":"libraries/notlib"}},'
-            '"executables":{"emlf":{"dependencies":["notlib"]},"mlfpkg":{"dependencies":["notlib"]}}}')
+        manifest_toml.write(bad_lib / 'libraries/notlib/mlf.toml', {'name': 'notlib', 'dependencies': {}})
+        manifest_toml.write(
+            bad_lib / 'mlf.toml',
+            {'dependencies': {'notlib': {'path': 'libraries/notlib'}}, 'executables': {'emlf': {'dependencies': ['notlib']}, 'mlfpkg': {'dependencies': ['notlib']}}},
+        )
         with self.assertRaisesRegex(ValueError, 'not a valid library manifest'):
             native_mod.seed_library_manifests(bench, bad_lib)
         bad_deps = self.root / 'bad-deps-repo'
         (bad_deps / 'libraries/liba').mkdir(parents=True)
-        (bad_deps / 'libraries/liba/mlf-package.json').write_text(
-            '{"name":"liba","library":{"modules":{}},"dependencies":[]}')
-        (bad_deps / 'mlf-package.json').write_text(
-            '{"dependencies":{"liba":{"path":"libraries/liba"}},'
-            '"executables":{"emlf":{"dependencies":["liba"]},"mlfpkg":{"dependencies":["liba"]}}}')
+        manifest_toml.write(
+            bad_deps / 'libraries/liba/mlf.toml',
+            {'name': 'liba', 'library': {'modules': {}}, 'dependencies': []},
+        )
+        manifest_toml.write(
+            bad_deps / 'mlf.toml',
+            {'dependencies': {'liba': {'path': 'libraries/liba'}}, 'executables': {'emlf': {'dependencies': ['liba']}, 'mlfpkg': {'dependencies': ['liba']}}},
+        )
         with self.assertRaisesRegex(ValueError, 'Invalid dependencies map'):
             native_mod.seed_library_manifests(bench, bad_deps)
 
@@ -1126,18 +1139,18 @@ class BackendTests(unittest.TestCase):
         (repo / 'tools/shared').mkdir(parents=True)
         (repo / 'tools/shared/build_native_seed.py').write_text('# stub\n')
         (repo / 'libraries/lib-0').mkdir(parents=True)
-        (repo / 'libraries/lib-0/mlf-package.json').write_text(json.dumps({
+        manifest_toml.write(repo / 'libraries/lib-0/mlf.toml', {
             'format': 1, 'name': 'lib-0', 'version': '0.3.0',
             'dependencies': {}, 'library': {'modules': {}},
-        }))
-        (repo / 'mlf-package.json').write_text(json.dumps({
+        })
+        manifest_toml.write(repo / 'mlf.toml', {
             'format': 1, 'name': 'stub', 'version': '0.3.0',
             'dependencies': {'lib-0': {'path': 'libraries/lib-0'}},
             'executables': {
                 'emlf': {'dependencies': ['lib-0']},
                 'mlfpkg': {'dependencies': ['lib-0']},
             },
-        }))
+        })
         producer = (self.root / 'producer-sched').resolve()
         (producer / 'bin').mkdir(parents=True)
         for rel in ('receipt.json', 'bin/emlf', 'bin/mlfpkg'):

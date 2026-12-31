@@ -2,7 +2,7 @@
 """Check both user backends against an independently sealed Message installation.
 
 Build each installation with tools/shared/build_prepared.py --library-manifest
-examples/packages/message/mlf-package.json --module Message --native-config CONFIG
+examples/packages/message/mlf.toml --module Message --native-config CONFIG
 --output FRESH. Omit backend from CONFIG for LLVM or set it to mlf-ncg for Darwin.
 """
 

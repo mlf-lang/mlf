@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 
+import manifest_toml
 import build
 from test_direct import authenticate_build
 
@@ -149,8 +150,8 @@ def compile_fixtures(work, receipt, producer, fixture=FIXTURE, extra_packages=()
                                   'dependencies': packages, 'source-syntax': 'shared-haskell-v1'}},
     }
     shutil.copyfile(fixture, work / fixture.name)
-    manifest = work / 'mlf-package.json'
-    manifest.write_text(json.dumps(project))
+    manifest = work / 'mlf.toml'
+    manifest_toml.write(manifest, project)
     # The shared GHC snapshot does not ship the native package scheduler.
     # Keep the helper private to this fixture, including on optimizer shards.
     clang = Path(shutil.which('clang')).resolve()
@@ -235,7 +236,9 @@ def main():
     out = args.output.resolve()
     require(not out.is_relative_to(receipt.parent), 'output overlaps producer')
     out.mkdir()
-    inputs = {str(p): sha(p) for p in (receipt, FIXTURE, Path(__file__), RUNNER, ROOT / 'runtime/mlf_runtime.c')}
+    files = (receipt, FIXTURE, Path(__file__), RUNNER, ROOT / 'runtime/mlf_runtime.c',
+             Path(manifest_toml.__file__))
+    inputs = {str(p): sha(p) for p in files}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         binaries = compile_fixtures(Path(tmp), receipt, producer)

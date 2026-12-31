@@ -195,7 +195,7 @@ class BuiltinPreludeVerification(unittest.TestCase):
         self.fixture.verify()
         for path in [self.fixture.root / 'source/Example.hs',
                      self.fixture.root / 'shared-sources.json',
-                     self.fixture.root / 'mlf-package.json',
+                     self.fixture.root / 'mlf.toml',
                      self.fixture.root / verifier.CANONICAL,
                      *(self.fixture.root / name for name in verifier.HELPERS),
                      self.fixture.compiler, self.fixture.generator]:
@@ -210,7 +210,7 @@ class BuiltinPreludeVerification(unittest.TestCase):
 
     def test_saved_evidence_rejects_new_configuration_inventory(self):
         self.fixture.verify()
-        self.fixture.file('libraries/new/mlf-package.json', '{}\n')
+        self.fixture.file('libraries/new/mlf.toml', 'format = 1\n')
         with self.assertRaisesRegex(ValueError, 'input inventory mismatch: inputs'):
             self.fixture.authenticate()
 
@@ -287,7 +287,7 @@ class BuiltinPreludeVerification(unittest.TestCase):
 
     def test_new_configuration_during_candidate_is_rejected(self):
         self.fixture.configure(compiler=
-            'from pathlib import Path\np = Path("libraries/new/mlf-package.json")\n'
+            'from pathlib import Path\np = Path("libraries/new/mlf.toml")\n'
             'p.parent.mkdir(parents=True)\np.write_text("{}\\n")\n'
             'sys.stdout.buffer.write(' + repr(verifier.BANNER) + ')')
         with self.assertRaisesRegex(ValueError, 'inventory changed during verification'):

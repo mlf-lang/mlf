@@ -5,8 +5,12 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
-from crate_workload import partition
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
+
+from crate_workload import partition, read_manifest
 from prepare_workload import freeze
 
 
@@ -54,7 +58,7 @@ def project(source, output, frozen, rows, paths):
     output = Path(output).resolve()
     if output.is_relative_to(source):
         raise ValueError('prepare the frozen package outside the source checkout')
-    manifests = {Path(path).resolve(strict=True): json.loads(Path(path).read_bytes()) for path in paths}
+    manifests = {Path(path).resolve(strict=True): read_manifest(Path(path), frozen) for path in paths}
     ownership = {}
     for row in rows:
         package, version, kind = row['id'].split('/')
@@ -83,7 +87,7 @@ def project(source, output, frozen, rows, paths):
             k: Path(v).resolve(strict=True).relative_to(path.parent).as_posix()
             for k, v in row['modules'].items()
         }
-        if path == source / 'mlf-package.json':
+        if path.parent == source:
             executable = dict(data['executables']['emlf'])
             main = paths_by_module.pop(frozen['entry'])
             if main != Path(executable['main']).as_posix():
@@ -92,7 +96,8 @@ def project(source, output, frozen, rows, paths):
             manifest['executables'] = {'emlf': executable}
         else:
             manifest['library'] = {**data['library'], 'modules': paths_by_module}
-        (output / path.relative_to(source)).write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8', newline='\n')
+        dest = output / path.parent.relative_to(source) / 'mlf.toml'
+        dest.write_bytes(manifest_toml.encode_checked(manifest))
         boundaries.append(dict(crate=row['id'], dependencies=row['dependencies'], modules=sorted(row['modules'])))
     identity = {k: frozen[k] for k in ('baseline_ref', 'module_count', 'source_bytes', 'entry')}
     identity['modules'] = [{k: m[k] for k in ('module', 'relative', 'sha256', 'bytes')}

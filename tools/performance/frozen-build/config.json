@@ -20,12 +20,12 @@
     "source_tree_sha256": "cc6452a40ce60fb01822ec380a75feac3343f65646957aa85e517e0d245edfbf"
   },
   "split_projection": {
-    "schema": "frozen-split-projection-v2",
+    "schema": "frozen-split-projection-v3",
     "profile": "compact-gc",
     "source_manifest_sha256": "b6e5742a2ba0191813a3e73c3f2cfbbcabd043b1963abdf7448ec95180f88809",
-    "unmodified_manifest_sha256": "e99285104c163aa0855a770b618d84a4f0256b5e8398112e184dc14258f89b3f",
-    "manifest_sha256": "88dd1fa8c90a08e34fd7f0c8e6c1a1a1e05c81953a8cc06a2f24499c58ede76d",
-    "manifests_sha256": "b8be7336c07aa69ede11f1736fbd8237ecac907d352136fc6b74400a3e9cebde",
+    "unmodified_manifest_sha256": "aab8c6f3ef46b8cb3f70b863e376179544492a6cc0143735a06705182daf7df1",
+    "manifest_sha256": "824dba54d86be91594689418391420c6d3486efcc4cbd61924af30d8f1c3cb4b",
+    "manifests_sha256": "eaf75faa701354b91ead51a6271ed79ef9340dd20f518ce8f8173b9a337b4e56",
     "workload_sha256": "082c2cf315bae8b4478d9e35ca6796c1cedd87357ab5fb792700c834fa3536e9"
   },
   "environment": {

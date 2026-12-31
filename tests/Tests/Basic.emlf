@@ -3,6 +3,7 @@ import MLF.Primitive hiding (fail)
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
+import qualified Package.Json as J
 fail :: forall a. String -> IO a
 fail message = do { putErr ("TEST FAILURE: " ++ message ++ "\n"); exitWith 1 }
 assert :: Bool -> String -> IO ()
@@ -25,3 +26,27 @@ withScratch action = do
  O.remove dir
  return result
 removeFile path = O.run "" ["/bin/rm", "-f", path]
+
+-- Test fixtures share the same value model as the package manager.
+renderInlineToml :: J.Json -> String
+renderInlineToml val =
+  case val of
+    J.String s -> J.quote s
+    J.Number n -> n
+    J.Boolean b -> if b then "true" else "false"
+    J.Null -> panic "TOML does not support JSON null"
+    J.Array xs -> "[" ++ S.intercalate ", " (S.map renderInlineToml xs) ++ "]"
+    J.Object entries ->
+      case entries of
+        [] -> "{}"
+        _ ->
+          "{ "
+            ++ S.intercalate
+              ", "
+              (S.map (\e -> case e of (k, v) -> J.quote k ++ " = " ++ renderInlineToml v) entries)
+            ++ " }"
+
+writeManifest :: String -> J.Json -> IO ()
+writeManifest path doc =
+  let line (key, val) = J.quote key ++ " = " ++ renderInlineToml val ++ "\n"
+   in O.writeAtomic path (concatStringList (S.map line (J.items doc)))

@@ -44,6 +44,17 @@ chmod +x "$scratch/bin/"*
 release_begin release/package-publishing/local-preparation
 jq -n '{name:"example",version:"1.2.3",compiler_sha256:("a" * 64)}' > "$scratch/bundle with spaces/release.json"
 "$scripts/prepare-package-release.sh" "$scratch/bundle with spaces" owner/repo packages/example/1.2.3 "$scratch/output with spaces" >/dev/null
+python3 - "$scratch/output with spaces" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+import tomllib
+
+output = Path(sys.argv[1])
+snippet = (output / 'NOTES.md').read_text().split('```toml\n')[1].split('```')[0]
+if tomllib.loads(snippet) != json.loads((output / 'dependency.json').read_bytes()):
+    raise SystemExit('Published TOML example differs from the pinned dependency')
+PYTHON
 jq -e '.dependencies.example.github.repository == "owner/repo" and .dependencies.example.github.tag == "packages/example/1.2.3"' "$scratch/output with spaces/dependency.json" >/dev/null
 test ! -e "$TEST_PUBLISH_LOG"
 echo 'PASS publishing: preparation is local and emits pinned dependency'

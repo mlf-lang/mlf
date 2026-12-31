@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Failure-boundary tests for the formatter runner, without a compiler install."""
+import tomllib
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import manifest_toml
 import test_formatter_compatibility as runner
 
 
@@ -171,10 +173,10 @@ class RunnerControls(unittest.TestCase):
         root = runner.ROOT
         sources = runner.corpus_sources(root, include_pure_emlf=True)
         inputs = runner.source_inputs(root, [], include_pure_emlf=True)
-        manifest = root / 'libraries/mlf-base/mlf-package.json'
+        manifest = root / 'libraries/mlf-base/mlf.toml'
         self.assertEqual(inputs[str(manifest.relative_to(root))], runner.sha(manifest))
         self.assertEqual(inputs[str(runner.PACKAGE_CHECK)], runner.sha(root / runner.PACKAGE_CHECK))
-        spec = json.loads(manifest.read_text())
+        spec = tomllib.loads(manifest.read_text(encoding='utf-8'))
         identity = f"mlf-base/{spec['version']}/library"
         modules = {manifest.parent / path for path in spec['library']['modules'].values()}
         prelude = manifest.parent / 'Prelude.emlf'
@@ -220,7 +222,7 @@ class RunnerControls(unittest.TestCase):
                     'library': {'modules': {'Prelude': source.name}}}
 
             def snapshot(value):
-                manifest.write_text(json.dumps(value))
+                manifest_toml.write(manifest, value)
                 return {str(p.relative_to(root)): runner.sha(p) for p in (manifest, source)}
 
             for change in [{'name': 'other'}, {'allow-prelude-module': False},

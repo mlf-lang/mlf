@@ -27,11 +27,14 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from urllib.request import urlopen
 
 if __package__:
+    from . import manifest_toml
     from .test_direct import TRANSFER_RECEIPT, authenticate_build, identified, sha
 else:
+    import manifest_toml
     from test_direct import TRANSFER_RECEIPT, authenticate_build, identified, sha
 
 
@@ -61,7 +64,7 @@ def digest(data):
 def templates():
     result = {}
     for pin in PINS:
-        doc = json.loads((FIXTURES / (pin + ".mlf-package.json")).read_text())
+        doc = tomllib.loads((FIXTURES / (pin + ".mlf.toml")).read_text(encoding='utf-8'))
         name = doc["name"]
         require(f"{name}-{doc['version']}" == pin, f"wrong package identity for {pin}")
         require(doc["format"] == 1 and doc["source-syntax"] == "haskell2010", pin)
@@ -201,8 +204,8 @@ def selection(specs, mode):
 
 
 def manifest(directory, doc):
-    path = directory / "mlf-package.json"
-    path.write_text(json.dumps(doc, indent=2) + "\n")
+    path = directory / "mlf.toml"
+    manifest_toml.write(path, doc)
     return path
 
 
@@ -344,13 +347,13 @@ def tool_inputs(commands, producer):
 def build_inputs(app_manifest, manifests, selected, paths, before):
     """Snapshot the complete local package graph before handing it to mlfpkg."""
     app = app_manifest.parent
-    libraries = {**manifests, "mlf-base": app.parent / "mlf-base/mlf-package.json"}
+    libraries = {**manifests, "mlf-base": app.parent / "mlf-base/mlf.toml"}
     packages = {}
     modules = {}
     original = {}
     for name, path in libraries.items():
         raw = path.read_bytes()
-        doc = json.loads(raw)
+        doc = tomllib.loads(raw.decode('utf-8'))
         require(doc["name"] == name, f"wrong manifest for {name}")
         modules[name] = doc["library"]["modules"]
         sources = {p: sha(path.parent / p) for p in modules[name].values()}
@@ -363,7 +366,7 @@ def build_inputs(app_manifest, manifests, selected, paths, before):
     require(original == {paths[k]: before[paths[k]] for k in selected},
             "overlay does not cover the selected original source bytes")
     raw = app_manifest.read_bytes()
-    doc = json.loads(raw)
+    doc = tomllib.loads(raw.decode('utf-8'))
     name = doc["name"]
     require(name not in libraries and set(doc["dependencies"]) == set(libraries),
             "unexpected application dependencies")
@@ -477,7 +480,7 @@ def checked_build(directory, backend, expected, tools):
     crates = {}
     for name, package in packages.items():
         root = (expected["root"] / package["path"]).resolve()
-        checked_file(root / "mlf-package.json", package["manifest"])
+        checked_file(root / "mlf.toml", package["manifest"])
         for filename, checksum in package["sources"].items():
             checked_file(root / filename, checksum)
         kind = "target-probe" if name == app else "library"
@@ -534,7 +537,7 @@ def smoke(work, tools, specs, args, report):
     manifests = overlay(work, specs, selected)
     app = work / "app"
     shutil.copytree(FIXTURES / (mode + "-smoke"), app)
-    app_manifest = app / "mlf-package.json"
+    app_manifest = app / "mlf.toml"
     inputs = build_inputs(app_manifest, manifests, selected, paths, report["before"])
     artifacts = report["artifacts"] = {}
     stdin = (app / "stdin.txt").read_bytes() if (app / "stdin.txt").exists() else b""
@@ -671,7 +674,7 @@ def probe(work, tools, specs, args, report):
         # Import for instances so a re-export-only module is a real root too.
         (app / "Main.emlf").write_text(
             f"module Main where\nimport {name} ()\nmain :: IO ()\nmain = pure ()\n")
-        doc = json.loads((FIXTURES / "mtl-full24-smoke/mlf-package.json").read_text())
+        doc = tomllib.loads((FIXTURES / "mtl-full24-smoke/mlf.toml").read_text(encoding='utf-8'))
         if package == "transformers":
             del doc["dependencies"]["mtl"]
         doc["name"] = "hackage-probe"

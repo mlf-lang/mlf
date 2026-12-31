@@ -1,0 +1,34 @@
+format = 1
+name = "mlf-sessions"
+version = "0.3.0"
+source-syntax = "shared-haskell-v1"
+
+[dependencies]
+mlf-artifacts = { path = "../mlf-artifacts" }
+mlf-crates = { path = "../mlf-crates" }
+mlf-foundation = { path = "../mlf-foundation" }
+mlf-frontend = { path = "../mlf-frontend" }
+mlf-inference = { path = "../mlf-inference" }
+mlf-language-core = { path = "../mlf-language-core" }
+mlf-llvm = { path = "../mlf-llvm" }
+mlf-llvm-core = { path = "../mlf-llvm-core" }
+mlf-xmlf = { path = "../mlf-xmlf" }
+
+[library.modules]
+"Bootstrap.CguPlan" = "Bootstrap/CguPlan.hs"
+"Bootstrap.Compiler" = "Bootstrap/Compiler.hs"
+"Bootstrap.Crate" = "Bootstrap/Crate.hs"
+"Bootstrap.CrateCodegen" = "Bootstrap/CrateCodegen.hs"
+"Bootstrap.CrateGraph" = "Bootstrap/CrateGraph.hs"
+"Bootstrap.CrateQuery" = "Bootstrap/CrateQuery.hs"
+"Bootstrap.CrateSession" = "Bootstrap/CrateSession.hs"
+"Bootstrap.GenerationImage" = "Bootstrap/GenerationImage.hs"
+"Bootstrap.ModuleCut" = "Bootstrap/ModuleCut.hs"
+"Bootstrap.NativeCrate" = "Bootstrap/NativeCrate.hs"
+"Bootstrap.OutputTransaction" = "Bootstrap/OutputTransaction.hs"
+"Bootstrap.PreparedLibraries" = "Bootstrap/PreparedLibraries.hs"
+"Bootstrap.PreparedLibraryLiteral" = "Bootstrap/PreparedLibraryLiteral.hs"
+"Bootstrap.QueryGraph" = "Bootstrap/QueryGraph.hs"
+"Bootstrap.SourceCrate" = "Bootstrap/SourceCrate.hs"
+"Bootstrap.UnfoldingArtifact" = "Bootstrap/UnfoldingArtifact.hs"
+"Bootstrap.WorkProduct" = "Bootstrap/WorkProduct.hs"

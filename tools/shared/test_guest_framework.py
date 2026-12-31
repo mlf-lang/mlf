@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 from test_direct import authenticate_build
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,7 +71,7 @@ def pack(values):
     return ''.join(str(len(value)) + ':' + value for value in values)
 
 def manifest_inputs(path, name, dependencies):
-    manifest = json.loads(path.read_text())
+    manifest = tomllib.loads(path.read_text(encoding='utf-8'))
     require(manifest.get('format') == 1 and manifest.get('name') == name, 'manifest identity changed')
     require(set(manifest.get('dependencies', {})) == set(dependencies), 'direct dependency inventory changed')
     for dep, expected in dependencies.items():
@@ -127,8 +128,8 @@ def main():
     try:
         producer = authenticate()
         compiler = producer_dir/'bin/emlf'
-        foundation_path = ROOT/'libraries/mlf-foundation/mlf-package.json'
-        framework_path = ROOT/'testing/mlf-package.json'
+        foundation_path = ROOT/'libraries/mlf-foundation/mlf.toml'
+        framework_path = ROOT/'testing/mlf.toml'
         foundation, foundation_modules = manifest_inputs(foundation_path, 'mlf-foundation', {})
         framework, framework_modules = manifest_inputs(framework_path, 'mlf-test',
                                                        {'mlf-foundation': '../libraries/mlf-foundation'})

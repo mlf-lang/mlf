@@ -11,7 +11,12 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/shared'))
+import manifest_toml
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -218,8 +223,8 @@ def mutate_elf64_section_field(valid_elf, target_sh_type, field_offset, new_valu
 
 def manifest(directory, name, **fields):
     directory.mkdir()
-    path = directory / "mlf-package.json"
-    path.write_text(json.dumps(dict(format=1, name=name, version="0.1.0", **fields)) + "\n")
+    path = directory / "mlf.toml"
+    manifest_toml.write(path, dict(format=1, name=name, version="0.1.0", **fields))
     return path
 
 
@@ -333,7 +338,7 @@ def exercise_cross_manifest_module_checks(run, emlf, manager, clang, work, env):
 
     def write_base_manifest(syntax="haskell2010", base_val="10"):
         base_dir.mkdir(parents=True, exist_ok=True)
-        path = base_dir / "mlf-package.json"
+        path = base_dir / "mlf.toml"
         doc = {
             "format": 1,
             "name": "shared-base",
@@ -342,7 +347,7 @@ def exercise_cross_manifest_module_checks(run, emlf, manager, clang, work, env):
             "cpp-defines": {"BASE_VAL": base_val},
             "library": {"modules": {"BaseOne": "BaseOne.hs", "BaseTwo": "BaseTwo.emlf"}},
         }
-        path.write_text(json.dumps(doc) + "\n")
+        manifest_toml.write(path, doc)
         return path
 
     base_spec = write_base_manifest()
@@ -615,11 +620,11 @@ def exercise_cross_manifest_module_checks(run, emlf, manager, clang, work, env):
     (chain_l / "ChainL.emlf").write_text("module ChainL (lv) where\nlv :: Int\nlv = 5\n")
     def write_chain_d(leaf_rel):
         chain_d.mkdir(parents=True, exist_ok=True)
-        (chain_d / "mlf-package.json").write_text(json.dumps({
+        manifest_toml.write(chain_d / "mlf.toml", {
             "format": 1, "name": "chain-d", "version": "0.1.0",
             "dependencies": {"chain-l": {"path": leaf_rel}},
             "library": {"modules": {"ChainD": "ChainD.emlf"}},
-        }) + "\n")
+        })
     write_chain_d("../chain-l")
     (chain_d / "ChainD.emlf").write_text("module ChainD (dv) where\nimport ChainL (lv)\ndv :: Int\ndv = lv + 2\n")
     manifest(chain_m, "chain-m", dependencies={"chain-d": {"path": "../chain-d"}},
@@ -1318,10 +1323,10 @@ def exercise_module_release(run, emlf, manager, clang, work, env):
     download.mkdir(parents=True)
     shutil.copyfile(asset, download / "package.mlfr")
     shutil.rmtree(moved)
-    spec = json.loads(request.read_bytes())
+    spec = tomllib.loads(request.read_text(encoding="utf-8"))
     source = {"repository": "example/fixture", "tag": "v0.1.0", "asset": asset.name}
     spec["dependencies"]["top"] = dict(github=source, **pins)
-    request.write_text(json.dumps(spec) + "\n")
+    manifest_toml.write(request, spec)
     consume("extracted", offline, "split", "--offline")
     require(sha(download / "bundle" / "release.json") == pin, pins)
     require(not list(store.iterdir()), "module releases must leave the private store empty")
@@ -1703,13 +1708,13 @@ def exercise(tools, work):
         directory = ROOT / "examples/packages" / relative
         target = sample / relative
         target.mkdir()
-        for item in [directory / "mlf-package.json", *directory.glob("*.emlf")]:
+        for item in [directory / "mlf.toml", *directory.glob("*.emlf")]:
             shutil.copyfile(item, target / item.name)
     leaf, consumer = "message/0.1.0/library", "greeting/0.1.0/library"
 
     def chain(override):
         args = ["--backend-crate", leaf + "=llvm"] if override else []
-        run(manager, "--compiler", emlf, "--manifest", sample / "mlf-package.json", "--runtime", env["MLF_RUNTIME"],
+        run(manager, "--compiler", emlf, "--manifest", sample / "mlf.toml", "--runtime", env["MLF_RUNTIME"],
             "--clang", clang, "--build-dir", build, "--cache-dir", cache, "--jobs", "1", "--backend=mlf-ncg",
             *args, "build", "--target", "hello", "--crate-layout", "multi", "--schedule", "split",
             "--link-mode", "native")

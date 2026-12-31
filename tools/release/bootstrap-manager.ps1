@@ -28,7 +28,7 @@ foreach ($entry in @(@('compiler', $Compiler), @('seed-manager', $Manager))) {
 Write-Output "Building the current manager ($Backend) from the checkout manifest with the verified native seed manager."
 $backendArgs = @()
 if ($Backend -eq 'mlf-ncg') { $backendArgs += '--backend=mlf-ncg' }
-$arguments = @('--manifest',"$root/mlf-package.json",'--compiler',$Compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--timeout','21600','--locked','--build-dir',$Output) + $backendArgs + @('build','--target','mlfpkg')
+$arguments = @('--manifest',"$root/mlf.toml",'--compiler',$Compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--timeout','21600','--locked','--build-dir',$Output) + $backendArgs + @('build','--target','mlfpkg')
 $null = Invoke-ReleaseCommand $Manager $arguments "$Output/seed-manager.log" $root
 $report = Read-ReleaseJson "$Output/build-report.json"
 Assert-Release ($report.complete -eq $true -and $report.implementation -eq 'MLF') 'Incomplete source manager bootstrap'

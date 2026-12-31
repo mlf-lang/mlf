@@ -671,7 +671,7 @@ def main():
 
         pkg_hit = work / "pkg-build-hit"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", libs_dir,
              "--build-dir", pkg_hit, "--jobs", "2", "--timeout", "180", "test", "--target", "hello"],
             cwd=ROOT,
@@ -690,7 +690,7 @@ def main():
         # 7a-serial: --jobs 1 also merges runtime_header_bindings into top-level build-report.json
         pkg_hit_j1 = work / "pkg-build-hit-j1"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", libs_dir,
              "--build-dir", pkg_hit_j1, "--jobs", "1", "--timeout", "180", "test", "--target", "hello"],
             cwd=ROOT,
@@ -711,7 +711,7 @@ def main():
         ]:
             pkg_fb = work / f"pkg-build-fb-{label}"
             res_fb = run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
                  "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", bad_dir,
                  "--build-dir", pkg_fb, "--jobs", "2", "--timeout", "180", "test", "--target", "hello"],
                 cwd=ROOT,
@@ -728,7 +728,7 @@ def main():
         pkg_cpath_env = dict(pkg_env, CPATH=f"{cpath1}:{cpath2}")
         pkg_a = work / "pkg-cpath-a"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", libs_cpath_a,
              "--cache-dir", shared_cache, "--build-dir", pkg_a, "--jobs", "2", "--timeout", "180",
              "test", "--target", "hello"],
@@ -751,7 +751,7 @@ def main():
 
         pkg_b = work / "pkg-cpath-b"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", libs_cpath_b,
              "--cache-dir", shared_cache, "--build-dir", pkg_b, "--jobs", "2", "--timeout", "180",
              "test", "--target", "hello"],
@@ -773,7 +773,7 @@ def main():
         stamp_path.write_text(canonical_json(stamp_doc) + "\n", encoding="utf-8")
         pkg_mixed = work / "pkg-cpath-mixed"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c, "--runtime-libs", libs_cpath_b,
              "--cache-dir", shared_cache, "--build-dir", pkg_mixed, "--jobs", "2", "--timeout", "180",
              "test", "--target", "hello"],
@@ -789,7 +789,7 @@ def main():
         stray_cache = work / "stray-pkg-cache"
         pkg_fresh1 = work / "pkg-fresh-1"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c,
              "--cache-dir", stray_cache, "--build-dir", pkg_fresh1, "--jobs", "2", "--timeout", "180",
              "test", "--target", "hello"],
@@ -804,7 +804,7 @@ def main():
         (rt_cache_dir / "libmlf_runtime_core.a").write_bytes(b"NOT-A-VALID-ARCHIVE")
         pkg_fresh2 = work / "pkg-fresh-2"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
              "--clang", args.clang, "--runtime", runtime_c,
              "--cache-dir", stray_cache, "--build-dir", pkg_fresh2, "--jobs", "2", "--timeout", "180",
              "test", "--target", "hello"],
@@ -839,7 +839,7 @@ def main():
         for label, extra_flags, strategy in auto_routes:
             pkg_auto_hit = work / f"pkg-auto-hit-{label}"
             run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", auto_compiler,
                  "--clang", args.clang, "--runtime", runtime_c,
                  "--cache-dir", work / f"auto-cache-hit-{label}", "--build-dir", pkg_auto_hit,
                  "--jobs", "1", *extra_flags, "build", "--target", "hello", *strategy],
@@ -857,7 +857,7 @@ def main():
         (auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-AUTO-ARCHIVE")
         pkg_auto_fb = work / "pkg-auto-fallback"
         auto_fb_proc = run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", auto_compiler,
              "--clang", args.clang, "--runtime", runtime_c,
              "--cache-dir", work / "auto-cache-fb", "--build-dir", pkg_auto_fb, "--jobs", "1",
              "build", "--target", "hello"],
@@ -882,7 +882,7 @@ def main():
         ):
             pkg_rel = work / f"pkg-{label}"
             run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
                  "--clang", args.clang, "--runtime", runtime_c, *extra_args,
                  "--cache-dir", work / f"cache-{label}", "--build-dir", pkg_rel, "--jobs", "1",
                  "build", "--target", "hello"],
@@ -913,7 +913,7 @@ def main():
         auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v2 */\n", encoding="utf-8")
         pkg_auto_v2 = work / "pkg-auto-v2"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", auto_cpath_compiler,
              "--clang", args.clang, "--runtime", runtime_c,
              "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v2, "--jobs", "1",
              "build", "--target", "hello"],
@@ -927,7 +927,7 @@ def main():
         auto_cpath_hdr.write_text("#include_next <limits.h>\n/* auto-v3 */\n", encoding="utf-8")
         pkg_auto_v3 = work / "pkg-auto-v3"
         run_checked(
-            [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", auto_cpath_compiler,
+            [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", auto_cpath_compiler,
              "--clang", args.clang, "--runtime", runtime_c,
              "--cache-dir", auto_shared_cache, "--build-dir", pkg_auto_v3, "--jobs", "1",
              "build", "--target", "hello"],
@@ -962,7 +962,7 @@ def main():
             strip_pgo_clang.chmod(strip_pgo_clang.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             bs_cache = work / "bs-pgo-cache"
             run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
                  "--clang", strip_pgo_clang, "--runtime", runtime_c,
                  "--pgo-target", "hello", "--pgo-use", "p\\one.profdata",
                  "--cache-dir", bs_cache, "--build-dir", "out\\dir", "--jobs", "1",
@@ -986,7 +986,7 @@ def main():
             # Mutate ONLY literal p\one.profdata and verify cache key changes (proving literal file was hashed)
             bs_prof.write_bytes(b"LITERAL-BACKSLASH-PGO-V2\n")
             run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", compiler,
                  "--clang", strip_pgo_clang, "--runtime", runtime_c,
                  "--pgo-target", "hello", "--pgo-use", "p\\one.profdata",
                  "--cache-dir", bs_cache, "--build-dir", "out\\dir-v2", "--jobs", "1",
@@ -1022,7 +1022,7 @@ def main():
             for label, extra_flags, strategy in auto_routes:
                 rel_out = f"out\\dir-{label}"
                 run_checked(
-                    [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", bs_auto_compiler,
+                    [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", bs_auto_compiler,
                      "--clang", args.clang, "--runtime", runtime_c,
                      "--cache-dir", work / f"bs-nonpgo-cache-{label}", "--build-dir", rel_out,
                      "--jobs", "1", *extra_flags, "build", "--target", "hello", *strategy],
@@ -1044,7 +1044,7 @@ def main():
             (bs_auto_libs / "libmlf_runtime_core.a").write_bytes(b"TAMPERED-BS-AUTO-ARCHIVE")
             rel_fb_out = "out\\dir-fallback"
             bs_fb_proc = run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", bs_auto_compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", bs_auto_compiler,
                  "--clang", args.clang, "--runtime", runtime_c,
                  "--cache-dir", work / "bs-nonpgo-cache-fb", "--build-dir", rel_fb_out,
                  "--jobs", "1", "build", "--target", "hello"],
@@ -1098,7 +1098,7 @@ def main():
             pkg_probe_ok = work / "pkg-probe-ok"
             probe_cache_ok = work / "probe-cache-ok"
             run_checked(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", probe_compiler,
                  "--clang", probe_hook_clang, "--runtime", runtime_c,
                  "--cache-dir", probe_cache_ok, "--build-dir", pkg_probe_ok,
                  "--jobs", "1", "--timeout", "60", "build", "--target", "hello"],
@@ -1114,7 +1114,7 @@ def main():
             shutil.rmtree(probe_cache_to / pok_rt[0]["key"], ignore_errors=True)
             pkg_probe_to = work / "pkg-probe-to"
             res_pto = run_cmd(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", probe_compiler,
                  "--clang", probe_hook_clang, "--runtime", runtime_c,
                  "--cache-dir", probe_cache_to, "--build-dir", pkg_probe_to,
                  "--jobs", "1", "--timeout", "6", "build", "--target", "hello"],
@@ -1136,7 +1136,7 @@ def main():
             shutil.rmtree(probe_cache_kill / pok_rt[0]["key"], ignore_errors=True)
             pkg_probe_kill = work / "pkg-probe-kill"
             res_pkill = run_cmd(
-                [manager, "--manifest", pkg_app / "mlf-package.json", "--compiler", probe_compiler,
+                [manager, "--manifest", pkg_app / "mlf.toml", "--compiler", probe_compiler,
                  "--clang", probe_hook_clang, "--runtime", runtime_c,
                  "--cache-dir", probe_cache_kill, "--build-dir", pkg_probe_kill,
                  "--jobs", "1", "--timeout", "60", "build", "--target", "hello"],

@@ -3,13 +3,13 @@
 python3 -B tools/shared/test_llvm_tail_apply.py --build-receipt .mlf-build/shared-ghc/receipt.json
 """
 import argparse
-import json
 import os
 from pathlib import Path
 import resource
 import subprocess
 import tempfile
 
+import manifest_toml
 from test_direct import authenticate_build
 
 
@@ -97,12 +97,12 @@ def limit_stack():
 
 def check(work, tools):
     (work / 'Main.hs').write_text(SOURCE)
-    manifest = work / 'mlf-package.json'
-    manifest.write_text(json.dumps({
+    manifest = work / 'mlf.toml'
+    manifest_toml.write(manifest, {
         'format': 1, 'name': 'tail-apply', 'version': '0.1.0',
         'executables': {'probe': {'main': 'Main.hs', 'profile': 'compact-gc',
                                   'source-syntax': 'shared-haskell-v1'}},
-    }))
+    })
     subprocess.run([tools / 'mlfpkg', '--offline', '--locked', '--manifest', manifest,
                     '--backend=llvm', '--compiler', tools / 'emlf',
                     '--runtime', ROOT / 'runtime/mlf_runtime.c', '--cache-dir', work / 'cache',

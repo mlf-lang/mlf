@@ -13,6 +13,7 @@ import json
 import re
 import runpy
 from pathlib import Path
+import tomllib
 
 
 # The same source reader is used for checked receipts, the shared build
@@ -70,7 +71,7 @@ def snapshot(manifest):
         if path in done:
             return done[path]
         visiting.add(path)
-        value = read(path)
+        value = tomllib.loads(path.read_text(encoding='utf-8'))
         if value.get('format') != 1:
             raise ValueError(f'unsupported manifest format: {path}')
         name = value['name']
@@ -83,7 +84,7 @@ def snapshot(manifest):
         for key, dep in sorted(dependencies.items()):
             if set(dep) != {'path'}:
                 raise ValueError(f'unsupported non-local dependency: {key}')
-            child = visit(path.parent / dep['path'] / 'mlf-package.json')
+            child = visit(path.parent / dep['path'] / 'mlf.toml')
             if child['name'] != key:
                 raise ValueError(f'dependency identity mismatch: {key}')
             imported.update(child.get('library', {}).get('modules', {}))
@@ -128,7 +129,7 @@ def snapshot(manifest):
                     raise ValueError(f'unknown direct target dependency: {path}')
                 visible = set(library) | set(private)
                 for dependency in selected:
-                    child = done[(root / dependencies[dependency]['path'] / 'mlf-package.json').resolve()]
+                    child = done[(root / dependencies[dependency]['path'] / 'mlf.toml').resolve()]
                     visible.update(child.get('library', {}).get('modules', {}))
                 main = target['main']
                 declared, _, _ = read_source(main, True)
@@ -168,7 +169,7 @@ def snapshot(manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manifest', type=Path, default=Path('mlf-package.json'))
+    parser.add_argument('--manifest', type=Path, default=Path('mlf.toml'))
     parser.add_argument('--write', action='store_true')
     parser.add_argument('--graph-only', action='store_true')
     args = parser.parse_args()

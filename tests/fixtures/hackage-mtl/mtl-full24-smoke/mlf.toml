@@ -1,0 +1,13 @@
+format = 1
+name = "hackage-mtl-full24-smoke"
+version = "0.1.0"
+source-syntax = "mlf-haskell-v1"
+
+[dependencies]
+mlf-base = { path = "../mlf-base" }
+transformers = { path = "../transformers-0.6.3.0" }
+mtl = { path = "../mtl-2.3.2" }
+
+[executables.probe]
+main = "Main.emlf"
+profile = "compact-gc"

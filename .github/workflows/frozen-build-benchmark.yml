@@ -105,6 +105,8 @@ jobs:
             .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.json
             .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.stdout
             .mlf-build/frozen-build-benchmark/**/cold-*/source/**/*.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/source/mlf.toml
+            .mlf-build/frozen-build-benchmark/**/cold-*/source/libraries/*/mlf.toml
             .mlf-build/frozen-build-benchmark/**/cold-*/products/**/*.json
             .mlf-build/frozen-build-benchmark/**/cold-*/**/*.queries
       - name: Trigger mlf-perf benchmark dispatch

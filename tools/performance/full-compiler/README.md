@@ -24,7 +24,7 @@ crate in `workload.json`. Use separate target worktrees for the frozen 103
 ```sh
 perf=tools/performance/full-compiler
 python3 "$perf/split_workload.py" --source "$TARGET_CHECKOUT" --output "$PROJECTION"
-python3 "$perf/split_run.py" --manifest "$PROJECTION/mlf-package.json" \
+python3 "$perf/split_run.py" --manifest "$PROJECTION/mlf.toml" \
   --compiler "$TOOLBIN/emlf" --manager "$TOOLBIN/mlfpkg" --runner "$RUNNER" \
   --clang "$CLANG" --runtime "$PWD/runtime/mlf_runtime.c" --cpu "$CPU" \
   --cache "$RUN/cache" --build-dir "$RUN/products" --output "$RUN/cold" \

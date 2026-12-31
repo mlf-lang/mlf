@@ -13,13 +13,13 @@ integration = H.withScratch (\directory -> do
  windows <- O.isWindows
  let c = P.Context directory manager compiler (directory ++ "/build output") windows
  S.mapM_ (\name -> O.mkdir (directory ++ "/app/" ++ name)) (O.words "classes provider unrelated")
- writeFile (directory ++ "/app/classes/mlf-package.json") "{\"format\":1,\"name\":\"classes\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Render\":\"Render.emlf\"}}}"
+ writeFile (directory ++ "/app/classes/mlf.toml") "format = 1\nname = \"classes\"\nversion = \"0.1.0\"\n\n[library.modules]\nRender = \"Render.emlf\"\n"
  writeFile (directory ++ "/app/classes/Render.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Render where\nclass Render a where { render :: a -> String }\n"
- writeFile (directory ++ "/app/provider/mlf-package.json") "{\"format\":1,\"name\":\"provider\",\"version\":\"0.1.0\",\"dependencies\":{\"classes\":{\"path\":\"../classes\"}},\"library\":{\"modules\":{\"Provider\":\"Provider.emlf\"}}}"
+ writeFile (directory ++ "/app/provider/mlf.toml") "format = 1\nname = \"provider\"\nversion = \"0.1.0\"\n\n[dependencies]\nclasses = { path = \"../classes\" }\n\n[library.modules]\nProvider = \"Provider.emlf\"\n"
  writeFile (directory ++ "/app/provider/Provider.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Provider where\nimport Render\ninstance Render Int where { render = showInt }\nprovided = 42\n"
- writeFile (directory ++ "/app/unrelated/mlf-package.json") "{\"format\":1,\"name\":\"unrelated\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Unrelated\":\"Unrelated.emlf\"}}}"
+ writeFile (directory ++ "/app/unrelated/mlf.toml") "format = 1\nname = \"unrelated\"\nversion = \"0.1.0\"\n\n[library.modules]\nUnrelated = \"Unrelated.emlf\"\n"
  writeFile (directory ++ "/app/unrelated/Unrelated.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Unrelated where\nunused = 1\n"
- writeFile (directory ++ "/app/mlf-package.json") "{\"format\":1,\"name\":\"target-selection\",\"version\":\"0.1.0\",\"dependencies\":{\"classes\":{\"path\":\"classes\"},\"provider\":{\"path\":\"provider\"},\"unrelated\":{\"path\":\"unrelated\"}},\"executables\":{\"hello\":{\"main\":\"Main.emlf\"}}}"
+ writeFile (directory ++ "/app/mlf.toml") "format = 1\nname = \"target-selection\"\nversion = \"0.1.0\"\n\n[dependencies]\nclasses = { path = \"classes\" }\nprovider = { path = \"provider\" }\nunrelated = { path = \"unrelated\" }\n\n[executables.hello]\nmain = \"Main.emlf\"\n"
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport Render\nimport Provider\nmain = putStrLn (render provided)\n"
  P.expect c (O.words "--jobs 1 build") True ""
  original <- P.report c

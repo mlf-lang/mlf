@@ -14,7 +14,7 @@ export PATH="$scratch/tools:$PATH"
 export GITHUB_ENV="$scratch/github-env"
 export TEST_SHARED_CALLS="$scratch/calls"
 for tool in clang pkg-config; do printf '#!/bin/sh\nexit 0\n' > "$scratch/tools/$tool"; chmod +x "$scratch/tools/$tool"; done
-printf '{"format":1}\n' > mlf-package.json
+printf 'format = 1\n' > mlf.toml
 printf 'source fixture\n' > source.emlf
 cat > mlfpkg <<'SH'
 #!/bin/sh
@@ -51,7 +51,7 @@ chmod +x .mlf-build/bin/mlf-build-runner
 jq -n --arg root "$PWD" --arg compiler "$(sha256 .mlf-build/bin/emlf)" --arg manager "$(sha256 .mlf-build/bin/mlfpkg)" \
   --arg helper "$(sha256 .mlf-build/bin/mlf-build-runner)" --arg clang "$(command -v clang)" --arg clang_hash "$(sha256 "$(command -v clang)")" \
   --arg pkg "$(command -v pkg-config)" --arg pkg_hash "$(sha256 "$(command -v pkg-config)")" \
-  --arg manifest "$(sha256 mlf-package.json)" --arg source "$(sha256 source.emlf)" '
+  --arg manifest "$(sha256 mlf.toml)" --arg source "$(sha256 source.emlf)" '
   {format:1,complete:true,implementation:"MLF",cache_directory:($root+"/.mlf-build/cache"),
    packages:{packages:[{path:".",name:"mlf-compiler",manifest:$manifest,sources:{"source.emlf":$source}}]},
    toolchain:{compiler:{path:($root+"/.mlf-build/bin/emlf"),sha256:$compiler},manager:{path:($root+"/.mlf-build/bin/mlfpkg"),sha256:$manager},

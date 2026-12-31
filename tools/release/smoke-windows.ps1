@@ -42,7 +42,7 @@ try {
     $testCase = 'sdk/windows/package-plan'
     $project = "$Output/project λ with spaces"
     Copy-Item -LiteralPath "$Package/examples/packages" -Destination $project -Recurse
-    $manifest = "$project/mlf-package.json"
+    $manifest = "$project/mlf.toml"
     $build = "$Output/build λ with spaces"
     $backendArgs = @()
     if ($Backend -eq 'mlf-ncg') { $backendArgs += '--backend=mlf-ncg' }

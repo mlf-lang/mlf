@@ -145,7 +145,7 @@ class Products:
             require(bench.matrix.object_actions(build, run['ncg'], build['toolchain']['clang']['path'], 1)
                     == run['object_actions'], 'different IR compiler trace')
         source = root / 'source'
-        self.file(source / 'mlf-package.json', run['split_projection']['manifest_sha256'])
+        self.file(source / 'mlf.toml', run['split_projection']['manifest_sha256'])
         for module in self.data[source / 'workload.json']['modules']:
             self.file(source / module['relative'], module['sha256'])
         return [PurePosixPath(row['query_report']) for row in build['crates']]

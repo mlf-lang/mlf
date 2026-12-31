@@ -18,9 +18,14 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 from typing import Any
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 SCHEMA = 'pinned-codegen-v1'
 SOURCE_SCHEMA = 'pinned-codegen-source-v1'
@@ -159,6 +164,30 @@ def _build_head_runner(benchmark: Any, repo_root: Path, clang: Path, dest: Path)
     return dest.resolve(strict=True)
 
 
+def native_package_overlay(benchmark: Any, pin_root: Path, overlay: Path) -> Path:
+    """Give the HEAD manager a private TOML tree without changing the GHC seed."""
+    root = pin_root.resolve(strict=True)
+    if overlay.resolve().is_relative_to(root):
+        raise ValueError('pinned package overlay must be outside the source archive')
+    historical = 'mlf-package.json'
+    shutil.copytree(root, overlay, ignore=shutil.ignore_patterns(historical))
+    # Manifest loading visits all declared dependencies before target selection.
+    # At this pin two more packages are declared than the nine measured libraries.
+    pending = [root]
+    seen = set()
+    while pending:
+        directory = pending.pop()
+        if directory in seen:
+            continue
+        seen.add(directory)
+        dest = overlay / directory.relative_to(root) / 'mlf.toml'
+        package = benchmark.load_json_unique(directory / historical)
+        dest.write_bytes(manifest_toml.encode_checked(package))
+        for dep in package.get('dependencies', {}).values():
+            pending.append((directory / dep['path']).resolve(strict=True))
+    return overlay / 'mlf.toml'
+
+
 def prepare_pinned_native_compiler(
     benchmark: Any,
     native_mod: Any,
@@ -183,7 +212,7 @@ def prepare_pinned_native_compiler(
     head_emlf = (head_producer / 'bin/emlf').resolve(strict=True)
     head_mlfpkg = (head_producer / 'bin/mlfpkg').resolve(strict=True)
     head_runtime = (repo_root / 'runtime/mlf_runtime.c').resolve(strict=True)
-    pin_manifest = (pin_root / 'mlf-package.json').resolve(strict=True)
+    pin_manifest = native_package_overlay(benchmark, pin_root, setup_dir / 'overlay')
 
     cfg = config['native']
     env = native_mod._native_env(
@@ -208,7 +237,7 @@ def prepare_pinned_native_compiler(
     record = benchmark.run_bounded_command(
         f'pinned-{seed_backend}-build',
         argv,
-        cwd=pin_root,
+        cwd=pin_manifest.parent,
         stdout_path=setup_dir / f'pinned-{seed_backend}-build.stdout',
         stderr_path=setup_dir / f'pinned-{seed_backend}-build.stderr',
         env=env,

@@ -14,7 +14,7 @@ admission and the independent final target checker remain mandatory.
 
 ## Preparation
 
-Run `prepare.py --library-manifest libraries/mlf-foundation/mlf-package.json
+Run `prepare.py --library-manifest libraries/mlf-foundation/mlf.toml
 --module Bootstrap.Regex --output NEW_DIRECTORY` after the canonical core,
 literal renderer, and `MLF.PreparedLibraryData` module are registered in
 `shared-sources.json`. Requested module names are generic library roots, never
@@ -60,7 +60,7 @@ need their own exact registry; string-literal path rebasing is not performed.
 
 ## Independent fixture corpus and regeneration
 
-The checked-in `fixtures/mlf-package.json` contains six small library modules.
+The checked-in `fixtures/mlf.toml` contains six small library modules.
 `fixtures/controls.json` gives 33 independent acceptance, route, output, and
 layout-order oracles. The library exercises exported and private classes,
 private instance helpers, higher-rank and bounded contracts, quantified data
@@ -72,7 +72,7 @@ with an unqualified `String` contract must resolve its wanted evidence in the
 defining module and reject when that module lacks the instance.
 
 Prepare this corpus with `prepare.py --library-manifest
-tools/experimental/prepared-libraries/fixtures/mlf-package.json --module
+tools/experimental/prepared-libraries/fixtures/mlf.toml --module
 Fixed.API --output NEW_JOB`, then run the explicit `build.py` step. Next run
 `materialize.py --job NEW_JOB --output NEW_CONTROL_INPUTS`. Materialization
 copies mutations into its own new directory and writes `manifest.json`; it

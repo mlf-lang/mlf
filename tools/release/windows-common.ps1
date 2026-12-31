@@ -22,7 +22,7 @@ function Get-ReleaseSources([string]$Root) {
     if ($LASTEXITCODE) { throw 'Cannot enumerate release source inputs' }
     foreach ($relative in ($files | Sort-Object -Unique)) {
         if ($relative -match '^(bootstrap|package|libraries|runtime|scripts|tests|testing|examples|benchmarks)/' -or
-            $relative -in @('VERSION','mlf-package.json','mlfpkg','mlfpkg.cmd','mlfpkg.ps1')) {
+            $relative -in @('VERSION','mlf.toml','mlfpkg','mlfpkg.cmd','mlfpkg.ps1')) {
             $path = Join-Path $Root $relative
             if (Test-Path -LiteralPath $path -PathType Leaf) { $snapshot[$relative] = Get-ReleaseHash $path }
         }

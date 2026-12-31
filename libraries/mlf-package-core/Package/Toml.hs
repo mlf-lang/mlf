@@ -35,13 +35,29 @@ data TableKind
   | TInline
 
 data TomlNode
-  = NTable TableKind (Map String TomlNode)
+  = NTable TableKind TomlTable
   | NArrayTable [TomlNode]
   | NValue J.Json
 
+-- The package loader visits modules and targets in declaration order. A map
+-- alone would change the first failing diagnostic and reorder build inputs.
+data TomlTable = TomlTable (Map String TomlNode) [String]
+
+emptyTable :: TomlTable
+emptyTable = TomlTable Map.empty []
+
+lookupEntry :: String -> TomlTable -> Maybe TomlNode
+lookupEntry key (TomlTable entries _) = Map.lookup compareString key entries
+
+setEntry :: String -> TomlNode -> TomlTable -> TomlTable
+setEntry key value (TomlTable entries revKeys) =
+  let updated = Map.insert compareString key value entries
+      keys = if Map.size updated == Map.size entries then revKeys else key : revKeys
+   in seq keys (TomlTable updated keys)
+
 parse :: String -> Either String J.Json
 parse source =
-  case parseDocument source 0 [] Map.empty of
+  case parseDocument source 0 [] emptyTable of
     Left err -> Left err
     Right rootMap -> Right (nodeToJson (NTable TExplicit rootMap))
 
@@ -72,24 +88,11 @@ nodeToJson :: TomlNode -> J.Json
 nodeToJson node =
   case node of
     NValue value -> value
-    NTable _ entries ->
-      J.Object
-        ( mapStrict
-            (\entry -> case entry of (k, v) -> (k, nodeToJson v))
-            (Map.toList entries)
-        )
+    NTable _ (TomlTable entries revKeys) ->
+      let field k = (k, nodeToJson (Map.get compareString k entries))
+       in J.Object (mapStrict field (S.reverse revKeys))
     NArrayTable revElems ->
       J.Array (mapStrict nodeToJson (S.reverse revElems))
-
-freezeInline :: TomlNode -> TomlNode
-freezeInline node =
-  case node of
-    NValue _ -> node
-    NArrayTable _ -> node
-    NTable kind entries ->
-      case kind of
-        TInline -> node
-        _ -> NTable TInline (Map.map freezeInline entries)
 
 -- Accurate 1-based line and column diagnostics computed on the cold error path.
 
@@ -279,8 +282,8 @@ parseDocument ::
   String ->
   Int ->
   [String] ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 parseDocument source i curPath rootMap =
   case skipNewlinesAndComments source i of
     Left err -> Left err
@@ -296,8 +299,8 @@ parseDocument source i curPath rootMap =
 parseTableHeader ::
   String ->
   Int ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 parseTableHeader source i rootMap =
   let isArrayTable = at source (i + 1) 91
       keyStart = skipHorizWs source (if isArrayTable then i + 2 else i + 1)
@@ -314,7 +317,7 @@ parseTableHeader source i rootMap =
                         case openArrayTable source i path rootMap of
                           Left err -> Left err
                           Right nextRoot -> parseDocument source nextPos path nextRoot
-                    else failAt source closePos "expected ']]' to close array-of-tables header"
+                    else failAt source (if at source closePos 93 then closePos + 1 else closePos) "expected ']]' to close array-of-tables header"
                 else
                   if at source closePos 93
                     then case consumeStatementEnd source (closePos + 1) of
@@ -329,8 +332,8 @@ parseKeyValueStmt ::
   String ->
   Int ->
   [String] ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 parseKeyValueStmt source i curPath rootMap =
   let baseDepth = S.length curPath
    in case parseKeyPath source i (maxNestingDepth - baseDepth) of
@@ -358,18 +361,18 @@ openTable ::
   String ->
   Int ->
   [String] ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 openTable source pos path entries =
   case path of
     [] -> failAt source pos "empty table header"
     [k] ->
-      case Map.lookup compareString k entries of
-        Nothing -> Right (Map.insert compareString k (NTable TExplicit Map.empty) entries)
+      case lookupEntry k entries of
+        Nothing -> Right (setEntry k (NTable TExplicit emptyTable) entries)
         Just existing ->
           case existing of
             NTable TImplicit sub ->
-              Right (Map.insert compareString k (NTable TExplicit sub) entries)
+              Right (setEntry k (NTable TExplicit sub) entries)
             NTable TDotted _ ->
               failAt source pos ("cannot redefine table created via dotted key: " ++ k)
             NTable TExplicit _ ->
@@ -381,12 +384,12 @@ openTable source pos path entries =
             NValue _ ->
               failAt source pos ("cannot redefine value as table: " ++ k)
     k : rest ->
-      case Map.lookup compareString k entries of
+      case lookupEntry k entries of
         Nothing ->
-          case openTable source pos rest Map.empty of
+          case openTable source pos rest emptyTable of
             Left err -> Left err
             Right sub' ->
-              Right (Map.insert compareString k (NTable TImplicit sub') entries)
+              Right (setEntry k (NTable TImplicit sub') entries)
         Just existing ->
           case existing of
             NTable TInline _ ->
@@ -395,7 +398,7 @@ openTable source pos path entries =
               case openTable source pos rest sub of
                 Left err -> Left err
                 Right sub' ->
-                  Right (Map.insert compareString k (NTable kind sub') entries)
+                  Right (setEntry k (NTable kind sub') entries)
             NArrayTable elems ->
               case elems of
                 NTable kind sub : tailElems ->
@@ -403,12 +406,7 @@ openTable source pos path entries =
                     Left err -> Left err
                     Right sub' ->
                       Right
-                        ( Map.insert
-                            compareString
-                            k
-                            (NArrayTable (NTable kind sub' : tailElems))
-                            entries
-                        )
+                        (setEntry k (NArrayTable (NTable kind sub' : tailElems)) entries)
                 _ -> failAt source pos ("invalid array-of-tables state: " ++ k)
             NValue _ ->
               failAt source pos ("cannot traverse non-table key: " ++ k)
@@ -417,42 +415,32 @@ openArrayTable ::
   String ->
   Int ->
   [String] ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 openArrayTable source pos path entries =
   case path of
     [] -> failAt source pos "empty array-of-tables header"
     [k] ->
-      case Map.lookup compareString k entries of
+      case lookupEntry k entries of
         Nothing ->
           Right
-            ( Map.insert
-                compareString
-                k
-                (NArrayTable [NTable TExplicit Map.empty])
-                entries
-            )
+            (setEntry k (NArrayTable [NTable TExplicit emptyTable]) entries)
         Just existing ->
           case existing of
             NArrayTable elems ->
               Right
-                ( Map.insert
-                    compareString
-                    k
-                    (NArrayTable (NTable TExplicit Map.empty : elems))
-                    entries
-                )
+                (setEntry k (NArrayTable (NTable TExplicit emptyTable : elems)) entries)
             NTable _ _ ->
               failAt source pos ("cannot redefine table as array of tables: " ++ k)
             NValue _ ->
               failAt source pos ("cannot redefine value as array of tables: " ++ k)
     k : rest ->
-      case Map.lookup compareString k entries of
+      case lookupEntry k entries of
         Nothing ->
-          case openArrayTable source pos rest Map.empty of
+          case openArrayTable source pos rest emptyTable of
             Left err -> Left err
             Right sub' ->
-              Right (Map.insert compareString k (NTable TImplicit sub') entries)
+              Right (setEntry k (NTable TImplicit sub') entries)
         Just existing ->
           case existing of
             NTable TInline _ ->
@@ -461,7 +449,7 @@ openArrayTable source pos path entries =
               case openArrayTable source pos rest sub of
                 Left err -> Left err
                 Right sub' ->
-                  Right (Map.insert compareString k (NTable kind sub') entries)
+                  Right (setEntry k (NTable kind sub') entries)
             NArrayTable elems ->
               case elems of
                 NTable kind sub : tailElems ->
@@ -469,12 +457,7 @@ openArrayTable source pos path entries =
                     Left err -> Left err
                     Right sub' ->
                       Right
-                        ( Map.insert
-                            compareString
-                            k
-                            (NArrayTable (NTable kind sub' : tailElems))
-                            entries
-                        )
+                        (setEntry k (NArrayTable (NTable kind sub' : tailElems)) entries)
                 _ -> failAt source pos ("invalid array-of-tables state: " ++ k)
             NValue _ ->
               failAt source pos ("cannot traverse non-table key: " ++ k)
@@ -485,18 +468,18 @@ insertAtCur ::
   [String] ->
   [String] ->
   TomlNode ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 insertAtCur source pos curPath relPath valNode entries =
   case curPath of
     [] -> insertDotted source pos relPath valNode entries
     c : cs ->
-      case Map.lookup compareString c entries of
+      case lookupEntry c entries of
         Just (NTable kind sub) ->
           case insertAtCur source pos cs relPath valNode sub of
             Left err -> Left err
             Right sub' ->
-              Right (Map.insert compareString c (NTable kind sub') entries)
+              Right (setEntry c (NTable kind sub') entries)
         Just (NArrayTable elems) ->
           case elems of
             NTable kind sub : tailElems ->
@@ -504,12 +487,7 @@ insertAtCur source pos curPath relPath valNode entries =
                 Left err -> Left err
                 Right sub' ->
                   Right
-                    ( Map.insert
-                        compareString
-                        c
-                        (NArrayTable (NTable kind sub' : tailElems))
-                        entries
-                    )
+                    (setEntry c (NArrayTable (NTable kind sub' : tailElems)) entries)
             _ -> failAt source pos ("invalid array-of-tables state: " ++ c)
         _ -> failAt source pos ("missing active table path segment: " ++ c)
 
@@ -518,34 +496,34 @@ insertDotted ::
   Int ->
   [String] ->
   TomlNode ->
-  Map String TomlNode ->
-  Either String (Map String TomlNode)
+  TomlTable ->
+  Either String TomlTable
 insertDotted source pos path valNode entries =
   case path of
     [] -> failAt source pos "empty key path"
     [k] ->
-      case Map.lookup compareString k entries of
-        Nothing -> Right (Map.insert compareString k valNode entries)
+      case lookupEntry k entries of
+        Nothing -> Right (setEntry k valNode entries)
         Just _ -> failAt source pos ("duplicate key: " ++ k)
     k : rest ->
-      case Map.lookup compareString k entries of
+      case lookupEntry k entries of
         Nothing ->
-          case insertDotted source pos rest valNode Map.empty of
+          case insertDotted source pos rest valNode emptyTable of
             Left err -> Left err
             Right sub' ->
-              Right (Map.insert compareString k (NTable TDotted sub') entries)
+              Right (setEntry k (NTable TDotted sub') entries)
         Just existing ->
           case existing of
             NTable TDotted sub ->
               case insertDotted source pos rest valNode sub of
                 Left err -> Left err
                 Right sub' ->
-                  Right (Map.insert compareString k (NTable TDotted sub') entries)
+                  Right (setEntry k (NTable TDotted sub') entries)
             NTable TImplicit sub ->
               case insertDotted source pos rest valNode sub of
                 Left err -> Left err
                 Right sub' ->
-                  Right (Map.insert compareString k (NTable TDotted sub') entries)
+                  Right (setEntry k (NTable TDotted sub') entries)
             NTable TExplicit _ ->
               failAt source pos ("cannot extend explicit table via dotted key: " ++ k)
             NTable TInline _ ->
@@ -1130,14 +1108,14 @@ parseInlineTable :: String -> Int -> Int -> Either String (TomlNode, Int)
 parseInlineTable source i depth =
   let j = skipHorizWs source i
    in if at source j 125
-        then Right (NTable TInline Map.empty, j + 1)
-        else parseInlineEntries source j depth Map.empty
+        then Right (NTable TInline emptyTable, j + 1)
+        else parseInlineEntries source j depth emptyTable
 
 parseInlineEntries ::
   String ->
   Int ->
   Int ->
-  Map String TomlNode ->
+  TomlTable ->
   Either String (TomlNode, Int)
 parseInlineEntries source i depth entries =
   let j = skipHorizWs source i
@@ -1158,7 +1136,7 @@ parseInlineEntries source i depth entries =
                             Right entries' ->
                               let sepPos = skipHorizWs source afterVal
                                in if at source sepPos 125
-                                    then Right (freezeInline (NTable TInline entries'), sepPos + 1)
+                                    then Right (NTable TInline entries', sepPos + 1)
                                     else
                                       if at source sepPos 44
                                         then

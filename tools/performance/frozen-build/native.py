@@ -17,7 +17,11 @@ import resource
 import shutil
 import subprocess
 import sys
+import tomllib
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 NATIVE_IDENTITY = 'MLF/shared-haskell-v1 native-MLF'
 HOSTED_IDENTITY = 'MLF/shared-haskell-v1 GHC'
@@ -86,15 +90,15 @@ def _verify_pins(benchmark: Any, pins: dict[str, str]) -> None:
 
 def seed_library_manifests(benchmark: Any, repo_root: Path,
                            targets: tuple[str, ...] = ('emlf', 'mlfpkg')) -> tuple[int, list[Path]]:
-    """Derive the two-tool seed's shared library closure from repo_root/mlf-package.json."""
+    """Derive the two-tool seed's shared library closure from repo_root/mlf.toml."""
     root = repo_root.resolve(strict=True)
-    root_manifest = (root / 'mlf-package.json').resolve(strict=True)
+    root_manifest = (root / 'mlf.toml').resolve(strict=True)
     _require(root_manifest.is_relative_to(root), 'Root manifest escapes repository root')
-    data = benchmark.load_json_unique(root_manifest)
+    data = tomllib.loads(root_manifest.read_text(encoding='utf-8'))
     declared = data.get('dependencies')
     executables = data.get('executables')
     _require(isinstance(declared, dict) and isinstance(executables, dict),
-             'Invalid root mlf-package.json schema for seed library closure')
+             'Invalid root mlf.toml schema for seed library closure')
     manifests: list[Path] = [root_manifest]
     seen: dict[Path, str] = {}
     stack: list[tuple[str, Path]] = []
@@ -104,7 +108,7 @@ def seed_library_manifests(benchmark: Any, repo_root: Path,
                  and isinstance(entry, dict) and isinstance(entry.get('path'), str)
                  and not Path(entry['path']).is_absolute(),
                  f'Invalid seed dependency declaration: {dep_name!r}')
-        dep_manifest = (owner_dir / entry['path'] / 'mlf-package.json').resolve(strict=True)
+        dep_manifest = (owner_dir / entry['path'] / 'mlf.toml').resolve(strict=True)
         _require(dep_manifest.is_relative_to(root),
                  f'Seed dependency manifest escapes repository root: {dep_name}')
         if dep_manifest in seen:
@@ -125,7 +129,7 @@ def seed_library_manifests(benchmark: Any, repo_root: Path,
     while stack:
         dep_name, dep_manifest = stack.pop()
         manifests.append(dep_manifest)
-        dep_data = benchmark.load_json_unique(dep_manifest)
+        dep_data = tomllib.loads(dep_manifest.read_text(encoding='utf-8'))
         _require(dep_data.get('name') == dep_name and isinstance(dep_data.get('library'), dict),
                  f'Seed dependency {dep_name!r} is not a valid library manifest: {dep_manifest}')
         subdeps = dep_data.get('dependencies', {})
@@ -391,23 +395,23 @@ def _verify_split_tools(report: dict[str, Any], setup: dict[str, Any]) -> None:
 
 def derive_split_projection(bench, frozen_root: Path, projection: Path, expected: dict) -> dict:
     """Change one field on a verified benchmark copy, never on frozen source."""
-    root = projection / 'mlf-package.json'
-    source = frozen_root / root.name
+    root = projection / 'mlf.toml'
+    source = frozen_root / 'mlf-package.json'
     _require(not projection.resolve().is_relative_to(frozen_root.resolve())
              and not root.is_symlink() and root.stat().st_nlink == 1 and not root.samefile(source),
              'Split projection must be a private benchmark copy')
     original = bench.sha256_file(root)
-    data = bench.load_json_unique(root)
+    data = tomllib.loads(root.read_text(encoding='utf-8'))
     data['executables']['emlf']['profile'] = 'compact-gc'
-    encoded = (json.dumps(data, indent=2) + '\n').encode()
+    encoded = manifest_toml.encode_checked(data)
     digest = hashlib.sha256(encoded).hexdigest()
     # Pin both sides of the derivation, all projected package files, and
     # the ordered crate/module inventory. Unknown input is not normalized.
     files = sorted((path.relative_to(projection).as_posix(),
                     digest if path == root else bench.sha256_file(path))
-                   for path in projection.rglob('mlf-package.json'))
+                   for path in projection.rglob('mlf.toml'))
     receipt = {
-        'schema': 'frozen-split-projection-v2', 'profile': 'compact-gc',
+        'schema': 'frozen-split-projection-v3', 'profile': 'compact-gc',
         'source_manifest_sha256': bench.sha256_file(source),
         'unmodified_manifest_sha256': original,
         'manifest_sha256': digest,
@@ -468,7 +472,7 @@ def check_split_plan(bench, repo_root, frozen_root, workload, crate_rows, direct
     manager = producer / 'bin/mlfpkg'
     digest = receipt['outputs']['mlfpkg']['sha256']
     _verify_pins(bench, {str(manager): digest})
-    command = [manager, '--manifest', projection / 'mlf-package.json', '--locked', '--jobs', '1',
+    command = [manager, '--manifest', projection / 'mlf.toml', '--locked', '--jobs', '1',
                '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native', 'plan']
     cfg = {**config['gate'], 'wall_limit_seconds': 60,
            'process_tree_rss_limit_mib': 768, 'address_space_limit_mib': 1024}
@@ -516,7 +520,7 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
                       divisor=int(config['native']['gc_free_space_divisor']), runner=str(runner))
     backend = benchmark.arm64.backend_name(split_setup.get('output_backend'), split_setup.get('ncg'))
     direct = backend == benchmark.arm64.DIRECT
-    command = [manager, '--manifest', projection / 'mlf-package.json', '--compiler', compiler,
+    command = [manager, '--manifest', projection / 'mlf.toml', '--compiler', compiler,
                '--runtime', split_setup['runtime'], '--clang', split_setup['clang'],
                *(['--ncg', split_setup['ncg']['path']] if split_setup.get('ncg') else []),
                *(['--backend=mlf-ncg'] if direct else []),

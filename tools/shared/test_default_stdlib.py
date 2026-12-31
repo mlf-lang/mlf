@@ -8,6 +8,9 @@ import types
 import unittest
 from unittest.mock import patch
 
+import manifest_toml
+
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('default_stdlib', HERE / 'default_stdlib.py')
 D = importlib.util.module_from_spec(spec)
@@ -18,9 +21,9 @@ class Defaults(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        manifest = self.root / 'libraries/mlf-foundation/mlf-package.json'
+        manifest = self.root / 'libraries/mlf-foundation/mlf.toml'
         manifest.parent.mkdir(parents=True)
-        manifest.write_text(json.dumps({'library':{'modules':{'Ordinary':'Ordinary.hs','Another':'Another.hs'}}}))
+        manifest_toml.write(manifest, {'library':{'modules':{'Ordinary':'Ordinary.hs','Another':'Another.hs'}}})
         config = self.root / 'native.json'
         config.write_text('{}')
         self.options = types.SimpleNamespace(build_dir=self.root/'install',ghc='ghc',cc='cc',

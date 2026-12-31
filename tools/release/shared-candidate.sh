@@ -136,7 +136,7 @@ verify_runner() {
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
     test "$(digest "$package/$source")" = "$expected"
   done < <(jq -r '.packages.packages[] | .path as $p |
-    ([$p,"mlf-package.json",.manifest]), (.sources | to_entries[] | [$p,.key,.value]) | @tsv' "$runner_report")
+    ([$p,"mlf.toml",.manifest]), (.sources | to_entries[] | [$p,.key,.value]) | @tsv' "$runner_report")
   # Reject a changed selected tool or ambient native environment even if an old
   # version is still installed at the original producer path.
   for tool in clang pkg-config; do

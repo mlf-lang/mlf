@@ -512,7 +512,7 @@ class PortableLlvmTests(unittest.TestCase):
         self.assertIn('text: unset', bench_attr)
         script = WINDOWS_MANAGER.read_text(encoding='utf-8')
         self.assertNotIn('mlf-bootstrap-manager', script)
-        self.assertIn('"$root/mlf-package.json"', script)
+        self.assertIn('"$root/mlf.toml"', script)
         self.assertIn("'--locked'", script)
         self.assertIn("'21600'", script)
         self.assertIn('MLF/shared-haskell-v1 native-MLF', script)

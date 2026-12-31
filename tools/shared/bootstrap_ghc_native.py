@@ -19,6 +19,7 @@ import time
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ('emlf', 'mlfpkg')
@@ -67,7 +68,7 @@ def authenticate_gate(path, digest, producer_digest):
     require(expected <= set(gate.get('results', {})), 'incomplete foundational gate')
     for crate in expected:
         package = crate.split('/')[0]
-        modules = read(ROOT / 'libraries' / package / 'mlf-package.json')['library']['modules']
+        modules = tomllib.loads((ROOT / 'libraries' / package / 'mlf.toml').read_text(encoding='utf-8'))['library']['modules']
         require(gate['results'][crate]['module_count'] == len(modules),
                 'unexpected foundational module inventory: ' + package)
     require(all(v.get('reused_groups') == 0 for v in gate['results'].values()), 'foundational gate is not cold')
@@ -113,7 +114,7 @@ def authenticate_plans(folder, producer_digest, root=ROOT):
             tracked[str(bounded_path)] = sha(bounded_path)
         for package in read(plan)['packages']:
             directory = below((manifest.parent / package['path']).resolve(), root)
-            package_file = verified(directory / 'mlf-package.json', package['manifest'])
+            package_file = verified(directory / 'mlf.toml', package['manifest'])
             tracked[str(package_file)] = sha(package_file)
             for relative, digest in package['sources'].items():
                 source = below(directory / relative, directory)
@@ -294,8 +295,8 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
     reviewed_sources = {}
     for package in expected_packages:
         directory = below((source_root / package['path']).resolve(), source_root)
-        manifest = verified(directory / 'mlf-package.json', package['manifest'])
-        data = read(manifest)
+        manifest = verified(directory / 'mlf.toml', package['manifest'])
+        data = tomllib.loads(manifest.read_text(encoding='utf-8'))
         package_data[package['name']] = (manifest, data)
         for name, digest in package['sources'].items():
             path = below(directory / name, directory).resolve(strict=True)
@@ -587,7 +588,7 @@ def compare_stages(a, b):
 
 
 def stage_command(root, pair, stage, cache, clang, seconds, pkg):
-    return [str(pair / 'mlfpkg'), '--manifest', str(root / 'mlf-package.json'),
+    return [str(pair / 'mlfpkg'), '--manifest', str(root / 'mlf.toml'),
             '--compiler', str(pair / 'emlf'), '--runtime', str(root / 'runtime/mlf_runtime.c'),
             '--clang', str(clang), '--pkg-config', str(pkg), '--timeout', str(seconds), '--jobs', '1',
             '--build-dir', str(stage), '--cache-dir', str(cache), '--offline', '--locked',
@@ -898,7 +899,7 @@ def main():
             stage = verify_stage(out / ('stage-' + name), out / ('cache-' + name), selected,
                                  selected_helper, clang, runtime_inputs,
                                  read(args.plans_dir / 'root-plan.json')['packages'],
-                                 read(ROOT / 'mlf-package.json')['executables'], pkg,
+                                 tomllib.loads((ROOT / 'mlf.toml').read_text(encoding='utf-8'))['executables'], pkg,
                                  read(args.plans_dir / 'root-plan.json')['crates'], ROOT)
             receipt['stages'][name] = stage
             inputs.update(stage['evidence'])

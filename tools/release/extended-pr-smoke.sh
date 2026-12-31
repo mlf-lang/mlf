@@ -14,7 +14,7 @@ export MLF_COMPILER="$compiler" MLF_PACKAGE_MANAGER="$manager"
 build_seconds=$((SECONDS - started))
 # Compile the shared smoke fixtures together so independent work can overlap.
 # The campaign reuses these artifacts with the same compiler, manager and cache.
-"$MLF_PACKAGE_MANAGER" --manifest "$PWD/tests/mlf-package.json" \
+"$MLF_PACKAGE_MANAGER" --manifest "$PWD/tests/mlf.toml" \
   --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" \
   --jobs 2 --timeout 1800 --build-dir "$build/tests/suite-build" \
   --cache-dir "$build/candidate/cache" build \

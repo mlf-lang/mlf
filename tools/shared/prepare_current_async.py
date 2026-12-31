@@ -16,9 +16,9 @@ from prepare_async_ghc import COMPLETION, PROCESS
 def source_inventory():
     manifest = ROOT / 'shared-sources.json'
     paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
-    paths.update(ROOT.glob('libraries/*/mlf-package.json'))
+    paths.update(ROOT.glob('libraries/*/mlf.toml'))
     paths.update(ROOT.glob('runtime/*.[ch]'))
-    paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'bootstrap/MLF/mlf-package.json',
+    paths.update([manifest, ROOT / 'mlf.toml', ROOT / 'bootstrap/MLF/mlf.toml',
                   ROOT / 'VERSION',
                   ROOT / 'scripts/bootstrap-async.sh', Path(__file__).resolve()])
     return ''.join(identified(path)['sha256'] + '  ' + str(path.relative_to(ROOT)) + '\n'

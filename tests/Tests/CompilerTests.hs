@@ -136,12 +136,17 @@ sources r =
                 ( O.starts (r ++ "/benchmarks/") p
                     || S.any
                       (\suffix -> O.ends suffix p)
-                      (O.words ".hs .emlf .c .h .ps1 .sh .expected .json .jsonl .gz")
+                      (O.words ".hs .emlf .c .h .ps1 .sh .expected .json .jsonl .toml .gz")
                 )
             )
             (S.concat nested)
     hashes <-
-      B.hashFiles (S.append paths [r ++ "/mlfpkg", r ++ "/mlf-package.json"])
+      B.hashFiles
+        (S.append paths
+          [r ++ "/mlfpkg", r ++ "/mlf.toml",
+            r ++ "/tools/bench/mlf.toml",
+            r ++ "/tools/experimental/prepared-libraries/fixtures/mlf.toml",
+            r ++ "/tools/profile/phase-probe.toml"])
     ioReturn
       ( J.Object
           (S.map (\entry -> (O.relative r (S.fst entry), S.snd entry)) (J.items hashes))
@@ -239,7 +244,7 @@ nativeTests c targets =
     let args =
           S.concat
             [ [manager],
-              ["--manifest", root c ++ "/tests/mlf-package.json"],
+              ["--manifest", root c ++ "/tests/mlf.toml"],
               ["--compiler", compiler c],
               ["--runtime", root c ++ "/runtime/mlf_runtime.c"],
               ["--build-dir", build],
@@ -996,7 +1001,7 @@ driverIR builder name targetName = do
 prepareDrivers :: TestContext -> Bool -> IO [String]
 prepareDrivers c portFixtures =
   do
-    builder <- driverBuilder c "bootstrap/mlf-package.json" "driver-build"
+    builder <- driverBuilder c "bootstrap/mlf.toml" "driver-build"
     flags <- nativeFlags c
     native <- TD.nativeIdentity builder (S.append flags ["-lm"])
     let cflags =
@@ -1447,7 +1452,7 @@ smokePackage c =
     let build = (directory ++ "/build")
     let argv =
           S.concat
-            [ [manager, "--manifest", app ++ "/mlf-package.json", "--compiler", compiler c, "--runtime", root c ++ "/runtime/mlf_runtime.c", "--build-dir", build],
+            [ [manager, "--manifest", app ++ "/mlf.toml", "--compiler", compiler c, "--runtime", root c ++ "/runtime/mlf_runtime.c", "--build-dir", build],
               O.words "--timeout 1800",
               backendArgs,
               O.words "test --target hello"
@@ -1469,13 +1474,11 @@ smokePackage c =
     let needle = "render (Message text) = text"
     O.require (contains needle original) "smoke package dependency fixture changed"
     writeFile source (O.replace needle "render (Message text) = text ++ \" updated\"" original)
-    manifest <- J.read (app ++ "/mlf-package.json")
-    let cases = J.getObject "tests" manifest
-    let changedCase =
-          J.set "stdout" (J.str "Hello, local packages! updated\n") (J.get "hello" cases)
-    J.write
-      (app ++ "/mlf-package.json")
-      (J.set "tests" (J.set "hello" changedCase cases) manifest)
+    let manifestPath = app ++ "/mlf.toml"
+    manifest <- readFile manifestPath
+    let expected = "Hello, local packages!"
+    O.require (contains expected manifest) "smoke package stdout fixture changed"
+    O.writeAtomic manifestPath (O.replace expected (expected ++ " updated") manifest)
     changed <- smokePackageRun c argv build (directory ++ "/changed.log")
     let targets =
           S.filter
@@ -1555,7 +1558,7 @@ preparePortSelection :: TestContext -> String -> Maybe [String] -> String -> IO 
 -- only the cache identity above uses the new dependency-specific format.
 preparePortSelection c binary selected shard =
   do
-    builder <- testBuilder c "mlf-package.json" "port-preparation"
+    builder <- testBuilder c "mlf.toml" "port-preparation"
     originalCollection <- getEnv "GC_FREE_SPACE_DIVISOR"
     requestedCollection <- getEnv "MLF_TEST_MATRIX_GC_DIVISOR"
     memoryCollection <-
@@ -2440,7 +2443,7 @@ selfHost c =
     let provenance = (output c ++ "/candidate-build-report.json")
     O.copy producer provenance
     produced <- J.read provenance
-    graph <- M.load (root c ++ "/mlf-package.json")
+    graph <- M.load (root c ++ "/mlf.toml")
     snapshot <- M.snapshot graph
     let producedToolchain = J.get "toolchain" produced
         authentic =

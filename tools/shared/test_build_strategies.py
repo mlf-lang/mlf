@@ -12,6 +12,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
+
+import manifest_toml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'testing'))
 import events
@@ -44,8 +47,8 @@ def run(argv, directory, *, success=True, stdin=b'', env=None):
 
 def manifest(directory, name, **fields):
     directory.mkdir()
-    path = directory / 'mlf-package.json'
-    path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)))
+    path = directory / 'mlf.toml'
+    manifest_toml.write(path, dict(format=1, name=name, version='0.1.0', **fields))
     return path
 
 
@@ -137,11 +140,11 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
     path = manifest(output / 'profiles', 'profiles', tests={'hello': target})
     (path.parent / 'Main.emlf').write_text('module Main where\nmain = printInt 42\n')
     command = [manager, '--manifest', path, '--offline', 'plan']
-    document = json.loads(path.read_bytes())
+    document = tomllib.loads(path.read_text(encoding='utf-8'))
     for profile in (None, 'compact-gc', 'compiler', 'unknown'):
         if profile is not None:
             document['tests']['hello']['profile'] = profile
-            path.write_text(json.dumps(document))
+            manifest_toml.write(path, document)
         current = profile in (None, 'compact-gc')
         result = run(command, path.parent, success=current)
         if current:
@@ -152,26 +155,25 @@ def check_rejections(compiler, manager, plans, output, backend='llvm'):
                     result.stderr.splitlines() == [b'mlfpkg: invalid runtime profile; expected compact-gc or omit profile'],
                     f'wrong test profile diagnostic for {profile!r}: {result.stderr!r}')
 
-    # Neither spelling selects a build strategy. Reject the field itself,
-    # before emitting a plan, including when a producer writes a JSON null.
+    # Reject the field itself before emitting a plan, even for a non-string value.
     for kind in ('executables', 'tests'):
         row = {'main': 'Main.emlf'}
         if kind == 'tests':
             row['stdout'] = '42\n'
         doc = dict(format=1, name='profiles', version='0.1.0', **{kind: {'hello': row}})
-        path.write_text(json.dumps(doc))
+        manifest_toml.write(path, doc)
         current_plan = run(command, path.parent)
         require(json.loads(current_plan.stdout)['build_plan']['format'] == 'mlf-build-plan-v1',
                 f'no current plan for {kind}')
-        for legacy in ('source', 'separate', None):
+        for legacy in ('source', 'separate', False):
             row['link'] = legacy
-            path.write_text(json.dumps(doc))
+            manifest_toml.write(path, doc)
             result = run(command, path.parent, success=False)
             require(result.returncode == 1 and not result.stdout and
                     result.stderr.splitlines() == [b'mlfpkg: target hello: unknown field link'],
                     f'wrong link rejection for {kind} and {legacy!r}: {result.stderr!r}')
         del row['link']
-        path.write_text(json.dumps(doc))
+        manifest_toml.write(path, doc)
         restored = run(command, path.parent)
         require(json.loads(restored.stdout)['build_plan']['format'] == 'mlf-build-plan-v1',
                 f'current {kind} plan did not recover after removing link')
@@ -463,7 +465,7 @@ def check_offline_release(compiler, manager, plans, output, backend='llvm'):
     case.mkdir()
     sources = plans['multi'].parent
     release, asset = case / 'release', case / 'numbers.mlfr'
-    run([manager, '--offline', '--compiler', compiler, '--manifest', sources / 'library/mlf-package.json',
+    run([manager, '--offline', '--compiler', compiler, '--manifest', sources / 'library/mlf.toml',
          *backend_args, '--build-dir', case / 'producer', 'release', release], case)
     run([manager, 'pack', release, asset], case)
     pins = {'sha256': hashlib.sha256((release / 'release.json').read_bytes()).hexdigest(),
@@ -496,7 +498,7 @@ def check_offline_release(compiler, manager, plans, output, backend='llvm'):
     scheduler = json.loads((case / 'planner/build-report.json').read_bytes())['scheduler'][-1]
     reject_missing_provenance(manager, case, scheduler, 'library-prelude-numbers-lib', 'target-e-hello', 'releases')
     check_lock_snapshot(args, root, plan, remote=True)
-    local = sources / 'package/mlf-package.json'
+    local = sources / 'package/mlf.toml'
     check_lock_snapshot([manager, '--offline', '--manifest', local], local, plans['multi'], remote=False)
 
 

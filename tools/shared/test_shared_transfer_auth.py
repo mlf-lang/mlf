@@ -131,10 +131,10 @@ class SharedTransferFixture:
             self.write_repo_file(rel, (ROOT / rel).read_text(encoding='utf-8'))
 
         configs = [
-            'cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf-package.json',
-            'bootstrap/MLF/mlf-package.json',
-            'tests/mlf-package.json', 'tests/shared/mlf-package.json',
-            'testing/mlf-package.json', 'testing/tools/mlf-package.json',
+            'cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml',
+            'bootstrap/MLF/mlf.toml',
+            'tests/mlf.toml', 'tests/shared/mlf.toml',
+            'testing/mlf.toml', 'testing/tools/mlf.toml',
         ]
         for rel in configs:
             if not (self.root / rel).exists():

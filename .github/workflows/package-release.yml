@@ -9,7 +9,7 @@ on:
       manifest:
         description: Library manifest relative to the tagged checkout
         required: true
-        default: examples/packages/greeting/mlf-package.json
+        default: examples/packages/greeting/mlf.toml
         type: string
 permissions:
   contents: read
@@ -40,7 +40,16 @@ jobs:
           git check-ref-format "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           [[ "$PACKAGE_MANIFEST" != /* && "$PACKAGE_MANIFEST" != *..* ]]
-          jq -e '.format == 1 and (.library.modules | length) > 0' "$PACKAGE_MANIFEST"
+          python3 - "$PACKAGE_MANIFEST" >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import sys
+          import tomllib
+
+          with open(sys.argv[1], 'rb') as source:
+              package = tomllib.load(source)
+          if type(package['format']) is not int or package['format'] != 1 or not package['library']['modules']:
+              raise SystemExit('Expected a format 1 library with modules')
+          print('has_tests=' + ('true' if package.get('tests') else 'false'))
+          PYTHON
           printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Native dependencies
         run: |
@@ -67,7 +76,7 @@ jobs:
           set -euo pipefail
           lock="$(dirname -- "$PACKAGE_MANIFEST")/mlf.lock"
           if [ ! -f "$lock" ]; then "$MLF_PACKAGE_MANAGER" --manifest "$PACKAGE_MANIFEST" lock; fi
-          if jq -e '(.tests // {} | length) > 0' "$PACKAGE_MANIFEST" >/dev/null; then
+          if [ "${{ steps.source.outputs.has_tests }}" = true ]; then
             if test -f tools/testing/run.py; then
               python3 -B tools/testing/run.py package-release-tests -- --manifest "$PACKAGE_MANIFEST" \
                 --manager "$MLF_PACKAGE_MANAGER" --compiler "$MLF_COMPILER" --build-dir .mlf-build/package-export

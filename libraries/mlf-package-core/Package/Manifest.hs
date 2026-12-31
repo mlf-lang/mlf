@@ -26,6 +26,7 @@ import qualified Package.Distribution as Distribution
 import qualified Package.Json as J
 import qualified Package.OS as O
 import qualified Package.Release as R
+import qualified Package.Toml as Toml
 
 data Package = Package String J.Json [Module]
 
@@ -237,7 +238,7 @@ validateCppDefines canonicalSyntax obj =
                     let nextSeen = Set.insert compareString base seen
                      in seq nextSeen (checkEntry nextSeen rest)
           checkEntry Set.empty entries
-        _ -> O.fatal "cpp-defines must be a JSON object"
+        _ -> O.fatal "cpp-defines must be a table"
 
 stripLeadingZeros :: String -> String
 stripLeadingZeros text =
@@ -1919,7 +1920,7 @@ readPackage path = readPackageWith Nothing path
 readPackageHeaderWith cache path =
   do
     present <- fileExists path
-    O.require present ("missing JSON file: " ++ path)
+    O.require present ("missing TOML file: " ++ path)
     loaded <- readTextWithDigest path
     value <-
       case loaded of
@@ -1931,7 +1932,7 @@ readPackageHeaderWith cache path =
                 do
                   saved <- stToIO (readSTArray manifests 0)
                   stToIO (writeSTArray manifests 0 (Map.insert compareString path manifestDigest saved))
-            case J.parse rawText of
+            case Toml.parse rawText of
               Left error -> O.fatal (path ++ (": " ++ error))
               Right parsed -> ioReturn parsed
     fields value "format name version dependencies library executables tests source-syntax cpp-defines allow-prelude-module" path
@@ -2232,7 +2233,7 @@ visitDependenciesWith cache options p trail done deps =
                         (packageRoot p)
                         (J.getText (if released then "release" else "path") "" dep)
                     )
-                    (if released then "release.json" else "mlf-package.json")
+                    (if released then "release.json" else "mlf.toml")
                 )
         next <-
           if released
