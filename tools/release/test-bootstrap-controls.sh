@@ -81,6 +81,7 @@ if [ "${1:-}" = --implementation-identity ]; then
   if [ "$TEST_MODE" = legacy ]; then exit 1; fi
   printf 'MLF/shared-haskell-v1 %s\n' "$TEST_MODE"
 else
+  python3 -B "$TEST_ROOTS" "$TEST_MODE" "$@"
   printf '%s\n' "$*" > "$TEST_EMISSION"
   printf 'mock LLVM output\n'
 fi
@@ -99,6 +100,8 @@ CC
     printf '#!/bin/sh\nexit 0\n' > "$work/bin/pkg-config"
     chmod +x "$project/scripts/"* "$work/compiler" "$work/bin/"*
     export TEST_COMPILER="$work/compiler" TEST_MANAGER="$work/manager" TEST_DISPATCH="$work/dispatch"
+    export TEST_ROOTS="$root/tools/shared/manager_entry_controls.py"
+    for library in "$root"/libraries/*; do mkdir -p "$project/libraries/${library##*/}"; done
     export TEST_EMISSION="$work/emission" TEST_MODE=legacy
     export MLF_COMPILER="$TEST_COMPILER" MLF_PACKAGE_MANAGER="$TEST_MANAGER"
     export PATH="$work/bin:$PATH"

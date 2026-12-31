@@ -438,7 +438,10 @@ buildRuntimeLibs config outputDir = do
   putStrLn (O.join resolvedOut RuntimeLibs.manifestName)
 
 run :: [String] -> IO ()
-run args =
+run = runWithBuiltin B.moduleBuiltin
+
+runWithBuiltin :: (B.Builder -> IO B.ModuleBuiltin) -> [String] -> IO ()
+runWithBuiltin builtin args =
   do
     O.setupWindows
     compiler <- getEnv "MLF_COMPILER"
@@ -482,11 +485,11 @@ run args =
               pins <- Distribution.pack directory output
               putStrLn (J.render pins)
             ["--help"] -> putStr usage
-            action : rest -> runPackageAction config action rest
+            action : rest -> runPackageAction builtin config action rest
             [] -> O.fatal usage
 
-runPackageAction :: J.Json -> String -> [String] -> IO ()
-runPackageAction config action rest =
+runPackageAction :: (B.Builder -> IO B.ModuleBuiltin) -> J.Json -> String -> [String] -> IO ()
+runPackageAction builtin config action rest =
   do
     O.require
       (S.elem eqString action (O.words "plan lock check build test run release"))
@@ -619,7 +622,7 @@ runPackageAction config action rest =
                 let requests = buildRequests p action names
                 built <- if eqString action "check"
                   then do
-                    Scheduler.checkModules b requests
+                    Scheduler.checkModulesUsing b (builtin b) requests
                     ioReturn []
                   else Scheduler.execute b (eqString action "build") (eqString action "build" && S.null names) requests
                 if eqString action "test"

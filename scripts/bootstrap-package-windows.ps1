@@ -50,6 +50,12 @@ $identity = [ordered]@{complete=$false;implementation='MLF';compiler_sha256=(Get
 foreach ($source in (Get-ChildItem "$root/package","$root/libraries" -Recurse -File -Filter $sourceExtension)) {
     $identity.sources[[IO.Path]::GetRelativePath($root,$source.FullName)] = (Get-FileHash -LiteralPath $source.FullName).Hash.ToLower()
 }
+if ($managerEntry -eq 'package/MLF/Entry/Mlfpkg.hs') {
+    $image = 'bootstrap/MLF/BuiltinPreludeData.hs'
+    $imagePath = Join-Path $root $image
+    if (!(Test-Path -LiteralPath $imagePath -PathType Leaf)) { throw "Missing manager source: $image" }
+    $identity.sources[$image] = (Get-FileHash -LiteralPath $imagePath).Hash.ToLower()
+}
 $report = "$Output/evidence/package-manager-bootstrap.json"
 $identity | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM $report
 $start = [Diagnostics.ProcessStartInfo]::new($Compiler)
@@ -59,6 +65,10 @@ $start.WorkingDirectory = $root
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 foreach ($library in (Get-ChildItem "$root/libraries" -Directory | Sort-Object Name)) { $start.ArgumentList.Add('-i'); $start.ArgumentList.Add($library.FullName) }
+if ($managerEntry -eq 'package/MLF/Entry/Mlfpkg.hs') {
+    $start.ArgumentList.Add('-i')
+    $start.ArgumentList.Add((Join-Path $root 'bootstrap'))
+}
 foreach ($arg in @('--emit-llvm-gc',$managerEntry)) { $start.ArgumentList.Add($arg) }
 $process = [Diagnostics.Process]::Start($start)
 $errors = $process.StandardError.ReadToEndAsync()

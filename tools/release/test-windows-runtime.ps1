@@ -60,8 +60,36 @@ try {
     }
     $parseTokens = $null
     $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile("$root/scripts/bootstrap-package-windows.ps1", [ref]$parseTokens, [ref]$parseErrors)
+    $bootstrapAst = [System.Management.Automation.Language.Parser]::ParseFile("$root/scripts/bootstrap-package-windows.ps1", [ref]$parseTokens, [ref]$parseErrors)
     Assert-Release ($parseErrors.Count -eq 0) 'Syntax error in scripts/bootstrap-package-windows.ps1'
+    # Run just the two shared-entry guards in isolation. No compiler, linker
+    # or installed SDK is needed to check argv boundaries and the source pin.
+    & {
+        $guards = @($bootstrapAst.EndBlock.Statements | Where-Object {
+            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -eq '$managerEntry -eq ''package/MLF/Entry/Mlfpkg.hs'''
+        })
+        Assert-Release ($guards.Count -eq 2) 'Missing shared manager source or import-root guard'
+        $setup = [scriptblock]::Create(($guards.Extent.Text -join "`n"))
+        $root = Join-Path $Output 'manager with spaces'
+        $relative = 'bootstrap/MLF/BuiltinPreludeData.hs'
+        $file = Join-Path $root $relative
+        $managerEntry = 'package/Main.emlf'
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $identity = @{sources=@{}}
+        & $setup
+        Assert-Release (!$start.ArgumentList.Count -and !$identity.sources.Count) 'Legacy manager used shared bootstrap inputs'
+        $managerEntry = 'package/MLF/Entry/Mlfpkg.hs'
+        $missing = $false
+        try { & $setup } catch { $missing = $_.Exception.Message -eq "Missing manager source: $relative" }
+        Assert-Release $missing 'Manager accepted missing builtin image'
+        New-Item -ItemType Directory -Path (Split-Path $file) -Force | Out-Null
+        Set-Content -LiteralPath $file -Value 'fixture'
+        & $setup
+        Assert-Release ($identity.sources[$relative] -ceq (Get-ReleaseHash $file)) 'Missing builtin image SHA-256'
+        Assert-Release ($start.ArgumentList.Count -eq 2 -and $start.ArgumentList[0] -ceq '-i' -and
+            $start.ArgumentList[1] -ceq (Join-Path $root 'bootstrap')) 'Invalid manager bootstrap search root'
+    }
     $bootstrapScript = Get-Content -LiteralPath "$root/scripts/bootstrap-package-windows.ps1" -Raw
     Assert-Release ($bootstrapScript -notmatch 'include/gc|libgc|bdw-gc|@\(\s*@\(') 'scripts/bootstrap-package-windows.ps1 contains retired GC copy or flattened single-element array'
     Assert-Release ($bootstrapScript -match [regex]::Escape('[IO.File]::WriteAllText("$Output/lib/pkgconfig/gmp.pc",$gmpPc)')) 'scripts/bootstrap-package-windows.ps1 must write lib/pkgconfig/gmp.pc directly'
