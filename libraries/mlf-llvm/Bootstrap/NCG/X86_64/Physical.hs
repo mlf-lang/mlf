@@ -439,9 +439,11 @@ instSize inst =
       sseRR d s = 1 + rexBytes False (regIndex d) 0 (regIndex s) False + 3
       sseRM d base disp =
         1 + rexBytes False (regIndex d) 0 (regIndex base) False + 2 + memTailBytes (regIndex base) disp
-      indexed bits r base idx force =
-        rexBytes (bits == 64) (regIndex r) (regIndex idx) (regIndex base) force
-          + idxTailBytes (regIndex base) 0
+      indexed r base idx force opcode =
+        let width = case r of
+              XMM _ -> 3
+              _ -> opcode
+         in width + rexBytes (isReg64 r) (regIndex r) (regIndex idx) (regIndex base) force + idxTailBytes (regIndex base) 0
       byteForce r =
         let n = regIndex r
          in n >= 4 && n <= 7
@@ -468,8 +470,8 @@ instSize inst =
             then 7
             else rexBytes False 0 0 (regIndex d) False + 5
         XMovAbs _ _ -> 10
-        XLoadIdx bits d base idx -> indexed bits d base idx False + (if bits < 32 then 2 else 1)
-        XStoreIdx bits s base idx -> indexed bits s base idx (bits == 8 && byteForce s) + (if bits == 16 then 2 else 1)
+        XLoadIdx bits d base idx -> indexed d base idx False (if bits < 32 then 2 else 1)
+        XStoreIdx bits s base idx -> indexed s base idx (bits == 8 && byteForce s) (if bits == 16 then 2 else 1)
         XLoad bits d base disp ->
           let tail = memTailBytes (regIndex base) disp
               dn = regIndex d

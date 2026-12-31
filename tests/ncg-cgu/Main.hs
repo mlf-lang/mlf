@@ -223,6 +223,29 @@ indexedRead =
       LowBlock 2 [] [] (LRet [LImm 1])
     ]
 
+-- Both floating accesses precede the call. Its return PC moves when they
+-- fold, but the original LGc argument must still be a root at the call.
+indexedDouble :: LowFunction
+indexedDouble =
+  LowFunction
+    "copy_double"
+    False
+    [(0, LPtr), (1, LI64), (2, LI64), (3, LGc)]
+    [LGc]
+    [ LowBlock
+        0
+        []
+        [ LBin 4 LI64 LShl (LReg 1) (LImm 3),
+          LBin 5 LPtr LAdd (LReg 0) (LReg 4),
+          LLoad 6 LF64 (LReg 5) 0,
+          LBin 7 LI64 LShl (LReg 2) (LImm 3),
+          LBin 8 LPtr LAdd (LReg 0) (LReg 7),
+          LStore LF64 (LReg 6) (LReg 8) 0,
+          call 9 "mlf.force.deferred" [LReg 3]
+        ]
+        (LRet [LReg 3])
+    ]
+
 exercise :: Target -> Bool -> IO ()
 exercise target edit =
   let member first state = unit target (Just (initialize first)) (cgu first state)
@@ -234,7 +257,7 @@ exercise target edit =
         else do
           guards target
           let prepared = PreparedNativeUnit (prepareBody (IR.CInt 3) M.empty [] WW.emptyCodegenFacts emptyBindings) (FusedEntry False)
-              mixed = stream [indexedRead, address "mlf.force.deferred", fn "invoke" True [call 0 "mlf.force.deferred" [LImm 1]] (LReg 0)] [Static "rw" Local Writable 8 [Pointer "mlf.curry.step0.env" 0]] []
+              mixed = stream [indexedRead, indexedDouble, address "mlf.force.deferred", fn "invoke" True [call 0 "mlf.force.deferred" [LImm 1]] (LReg 0)] [Static "rw" Local Writable 8 [Pointer "mlf.curry.step0.env" 0]] []
           _ <- save "prepared" (N.emitUnitExternalHelpers (N.CguEmitOptions target (Just "mlf_entry")) prepared)
           _ <- save "factory" (N.emitUnitExternalHelpers (N.CguEmitOptions target (Just "mlf_entry")) factory)
           _ <- save "mixed" (unit target Nothing mixed)

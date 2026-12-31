@@ -5852,6 +5852,66 @@ indexedFixture variant =
           LowBlock 2 [] [] (LRet [LImm 0])
         ]
 
+-- The two address intermediates must each be single-use. A second use,
+-- a call, a different scale or a displacement must keep the original access.
+doubleAccess :: Bool -> Int -> LowFunction
+doubleAccess load v =
+  let shift = LBin 3 LI64 LShl (LReg 1) (LImm (if v == 3 then 2 else 3))
+      addr = LBin 4 LPtr LAdd (LReg 0) (LReg 3)
+      off = if v == 5 then 8 else 0
+      access = if load then LLoad 5 LF64 (LReg 4) off else LStore LF64 (LReg 2) (LReg 4) off
+      before = if v == 4 then [LCall [] (LSymbol "marker") []] else []
+      after = case v of
+        1 -> [LStore LI64 (LReg 3) (LReg 0) 8]
+        2 -> [LStore LF64 (LReg 2) (LReg 4) 8]
+        _ -> []
+      code = L.concat [[shift], before, [addr, access], after]
+   in LowFunction "doubleAt" True [(0, LPtr), (1, LI64), (2, LF64)] [LF64] [LowBlock 0 [] code (LRet [LReg (if load then 5 else 2)])]
+
+checkDoubleAccess :: Bool -> Int -> IO ()
+checkDoubleAccess load v = do
+  let fn = doubleAccess load v
+      armOp op = case op of
+        ALoadIdx 64 (D _) _ _ -> load
+        AStoreIdx 64 (D _) _ _ -> L.not load
+        _ -> False
+      xOp op = case op of
+        X64.XLoadIdx 64 (X64.XMM _) _ _ -> load
+        X64.XStoreIdx 64 (X64.XMM _) _ _ -> L.not load
+        _ -> False
+      arm abi = case lowerFunctionFor abi fn of
+        Left err -> panic err
+        Right ops -> if L.any armOp ops == (v == 0) then ioReturn () else panic ("arm64 double case " ++ showInt v)
+      x86 abi = case X86Lower.lowerFunctionOptInPair abi fn of
+        Left err -> panic err
+        Right ops -> if L.any xOp ops == (v == 0) then ioReturn () else panic ("x86 double case " ++ showInt v)
+  arm Frame.DarwinArm64ABI
+  arm Frame.LinuxAAPCS64
+  x86 X64.ABISysV64
+  x86 X64.ABIWin64
+
+checkIndexedSlots :: Bool
+checkIndexedSlots =
+  let fp = X64.XMM 2
+      load d = X64.XLoadIdx 64 d X64.rax X64.rcx
+      store b = X64.XStoreIdx 64 fp b X64.rcx
+      reload middle =
+        let code = X64.XStore 64 fp X64.rsp 8 : L.snoc middle (X64.XLoad 64 fp X64.rsp 8)
+            isReload op = case op of
+              X64.XLoad 64 (X64.XMM 2) (X64.R 4) 8 -> True
+              _ -> False
+         in L.any isReload (X86Layout.fallthrough code)
+   in reload [load fp]
+        && reload [store X64.rsp]
+        && reload [X64.XLea X64.rax X64.rsp 0, store X64.rax]
+        && L.not (reload [store X64.rax])
+        && X86Verify.writesRSP (load X64.rsp)
+        && L.not (X86Verify.writesRSP (store X64.rsp))
+        && L.not (X86Verify.writesWin64NonVolXMM (load (X64.XMM 5)))
+        && X86Verify.writesWin64NonVolXMM (load (X64.XMM 6))
+        && X86Verify.writesWin64NonVolXMM (load (X64.XMM 15))
+        && L.not (X86Verify.writesWin64NonVolXMM (X64.XStoreIdx 64 (X64.XMM 6) X64.rax X64.rcx))
+
 checkIndexed :: IO ()
 checkIndexed = do
   let encoded op n = case AEncode.encode op 0 of
@@ -5887,9 +5947,16 @@ checkIndexed = do
         x86 X64.ABIWin64
   if encoded (ALoadIdx 64 (X 0) (X 1) (X 2)) 0xf8627820
     && encoded (AStoreIdx 32 (W 7) SP XZR) 0xb83f7be7
+    && encoded (ALoadIdx 64 (D 0) (X 1) (X 2)) 0xfc627820
+    && encoded (AStoreIdx 64 (D 31) SP XZR) 0xfc3f7bff
+    && L.all invalid [ALoadIdx 32 (D 0) (X 1) (X 2), AStoreIdx 64 (D 1) (X 18) XZR, ALoadIdx 64 (D 1) SP (X 18)]
     && encoded (ACCmp (X 5) (X 4) 2 CNE) 0xfa4410a2
     && L.all invalid [ALoadIdx 64 (X 0) XZR (X 1), AStoreIdx 64 (X 0) (X 1) SP, ALoadIdx 64 (W 0) (X 1) (X 2), ACCmp SP (X 0) 2 CNE, ACCmp (X 1) (X 2) 16 CNE]
-    then L.mapM_ verify [0, 1, 2, 3, 4]
+    && checkIndexedSlots
+    then do
+      L.mapM_ verify [0, 1, 2, 3, 4]
+      L.mapM_ (checkDoubleAccess True) [0, 1, 2, 3, 4, 5]
+      L.mapM_ (checkDoubleAccess False) [0, 1, 2, 3, 4, 5]
     else panic "invalid scaled address or conditional compare encoding"
 
 main :: IO ()
