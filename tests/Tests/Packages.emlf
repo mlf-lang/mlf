@@ -6,6 +6,9 @@ import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as Map
 import qualified Bootstrap.Lexer as Lexer
+import qualified Bootstrap.BuiltinPreludeContext as Builtin
+import qualified Bootstrap.BuiltinPreludeLiteral as Literal
+import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OutputTransaction as OutputTransaction
 import qualified Package.OS as O
@@ -557,7 +560,120 @@ buildCases c root = do
  H.assert (S.not (J.getBool "complete" True failure) && J.equal (J.get "exit_code" (S.last (J.values (J.get "commands" failure)))) (J.num 17)) "command failure swallowed"
  passed "external test exit status is propagated"
  extraCases c root
+
+-- Construct the reference from source, independently of the manager's image.
+-- A rejected raw witness and a rejected object exercise different installers.
+checkPreludeFallbacks directory digest = do
+ fresh <- H.right Artifact.builtinPrelude
+ raw <- H.right (Builtin.prepareObject "packages-check" fresh)
+ checked <- H.right (Builtin.checkCompilerPrelude raw)
+ let stale = case raw of
+      Builtin.RawPrelude ident count iface term available serial names env values protected contracts sources ->
+       Builtin.RawPrelude ident (count + 1) iface term available serial names env values protected contracts sources
+ (ci, co) <- ioBind (Crate.builtinImageFields fresh) H.right
+ let compareFile path expected = do
+      (err, actual) <- readByteFileOrError path 2097152
+      H.assert (eqString err "") ("reading Prelude image: " ++ err)
+      equal <- byteArrayEqual expected actual
+      H.assert equal ("Prelude differs from fresh bytes: " ++ path)
+ let comparePair prefix = do
+      compareFile (prefix ++ ".mlfci") ci
+      compareFile (prefix ++ ".mlfco") co
+ let rejected = directory ++ "/stale"
+ let pkg = M.Package (directory ++ "/app/mlf.toml") (B.obj1 "name" (J.str "check-prelude")) []
+ let graph = M.buildPackageGraph (M.packageName pkg) [pkg] []
+ let tools = B.obj1 "compiler" (B.obj1 "sha256" (J.str digest))
+ let builder = B.Builder graph J.empty rejected tools J.empty
+ case Builtin.checkCompilerPrelude stale of
+  Right _ -> H.fail "accepted a stale primitive ABI"
+  Left err -> do
+   H.assert (eqString err "prepared Prelude primitive ABI is stale") err
+   -- The manager's fresh fallback must carry neither a compiler witness
+   -- nor an installed admission into an ordinary module check.
+   builtin <- B.moduleBuiltin builder
+   case builtin of
+    B.ModuleBuiltin (B.ModuleSupply _ _ prior) witness ->
+     H.assert (S.isNothing prior && S.isNothing (witness ())) "fresh check retained a prior admission"
+   comparePair (B.cacheDirectory builder ++ "/.module-state/builtin/" ++ digest ++ "/unit")
+ invalid <- Literal.checkedCrateImage checked ""
+ case invalid of
+  Right _ -> H.fail "accepted an empty embedded Prelude object"
+  Left _ -> ioReturn ()
+ let empty = directory ++ "/empty/unit"
+ ioBind (Crate.ensureBuiltinWith (Just (checked, "")) empty) H.right
+ comparePair empty
+ ioReturn comparePair
+
+-- Keep a private one-library cache. Only a verified, repaired builtin may
+-- leave the library hot. Damage to the library itself must trigger a rebuild.
+checkPreludeCache parent = do
+ let dir = O.normalize (work parent) ++ "/check-prelude"
+ let cache = dir ++ "/cache"
+ let c = Context dir (manager parent) (compiler parent) (dir ++ "/build") (windows parent)
+ O.mkdir (dir ++ "/app")
+ H.writeManifest (dir ++ "/app/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "check-prelude"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Example" (text "Example.emlf")])])])
+ writeFile (dir ++ "/app/Example.emlf") "module Example where\nanswer = 42\n"
+ digest <- fileDigest (compiler c)
+ comparePair <- checkPreludeFallbacks dir digest
+ let flags = ["--jobs", "1", "--cache-dir", cache]
+ expect c (S.append flags ["--link-mode", "installed", "check"]) False "crate strategies apply to build and plan"
+ let check tool hit = do
+      let current = Context dir (manager c) tool (output c) (windows c)
+      expect current (S.snoc flags "check") True ""
+      saved <- report current
+      digest <- fileDigest tool
+      let actual = J.getText "sha256" "" (J.get "compiler" (J.get "toolchain" saved))
+      H.assert (J.getBool "complete" False saved && stringLength digest == 64 && eqString digest actual) "wrong compiler in check receipt"
+      let commands = J.values (J.get "commands" saved)
+      H.assert (S.length commands == (if hit then 0 else 1)) ("unexpected check command count: " ++ showInt (S.length commands))
+      case J.values (J.get "module_checks" saved) of
+       [row] -> do
+        let status = J.getText "status" "" row
+        H.assert (J.getBool "objects_verified" False row && eqString status (if hit then "outer-hit" else "compiled")) ("unexpected check result: " ++ status)
+        let prefix = cache ++ "/.module-state/builtin/" ++ digest ++ "/unit"
+        comparePair prefix
+        ioReturn (prefix, J.getText "artifact" "" row)
+       _ -> H.fail "expected a single checked library"
+ -- The pin binds the query report. Keep a caller's generation store out of
+ -- this fixture so a repair reproduces the cold report byte for byte.
+ store <- getEnv "MLF_CHECKED_STORE"
+ incremental <- getEnv "MLF_INCREMENTAL"
+ unsetEnv "MLF_CHECKED_STORE"
+ setEnv "MLF_INCREMENTAL" "1"
+ (prefix, library) <- check (compiler c) False
+ H.assert (eqString (O.parent library) cache) "checked library outside private cache"
+ let same hit = do
+      (again, path) <- check (compiler c) hit
+      H.assert (eqString prefix again && eqString library path) "checked library moved"
+ same True
+ let damage path hit = do
+      before <- fileDigest path
+      writeFile path "corrupt"
+      changed <- fileDigest path
+      H.assert (stringLength before == 64 && S.not (eqString before changed)) ("failed to damage " ++ path)
+      same hit
+      repaired <- fileDigest path
+      H.assert (eqString before repaired) ("failed to restore " ++ path)
+      same True
+ S.mapM_ (\suffix -> damage (prefix ++ suffix) True) [".mlfci", ".mlfco"]
+ S.mapM_ (\suffix -> damage (library ++ "/unit" ++ suffix) False) [".pin", ".mlfci", ".mlfco"]
+ if windows c then ioReturn () else do
+  -- A forwarding compiler has different bytes even on hosts with one toolchain.
+  let proxy = dir ++ "/compiler"
+  writeFile proxy ("#!/bin/sh\nexec '" ++ O.replace "'" "'\\''" (compiler c) ++ "' \"$@\"\n")
+  O.run "" ["/bin/chmod", "755", proxy]
+  (other, _) <- check proxy False
+  H.assert (S.not (eqString prefix other)) "different compiler digests shared a Prelude directory"
+  comparePair prefix
+  check proxy True
+  same True
+  putStrLn "Verified compiler digest isolation"
+ if eqString store "" then unsetEnv "MLF_CHECKED_STORE" else setEnv "MLF_CHECKED_STORE" store
+ if eqString incremental "" then unsetEnv "MLF_INCREMENTAL" else setEnv "MLF_INCREMENTAL" incremental
+ putStrLn "Verified ordinary check Prelude fallback and cache repair"
+
 sharedCacheCases parent root = do
+ checkPreludeCache parent
  let directory = work parent ++ "/shared cache checks"
  O.mkdir directory
  O.run "" ["/bin/cp", "-R", root ++ "/examples/packages", directory ++ "/app"]

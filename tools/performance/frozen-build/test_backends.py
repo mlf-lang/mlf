@@ -1013,18 +1013,24 @@ class BackendTests(unittest.TestCase):
         image = 'mlf-compiler-image'
         self.assertEqual(package['dependencies'][image]['path'], 'bootstrap/MLF')
         self.assertEqual([name for name, target in targets.items()
-                          if image in target.get('dependencies', package['dependencies'])], ['emlf'])
+                          if image in target.get('dependencies', package['dependencies'])], ['emlf', 'mlfpkg'])
+        self.assertCountEqual(targets['mlfpkg']['dependencies'], [
+            image, 'mlf-crates', 'mlf-foundation', 'mlf-package-core', 'mlf-sessions',
+        ])
+        image_manifest = repo / package['dependencies'][image]['path'] / 'mlf.toml'
+        image_package = tomllib.loads(image_manifest.read_text(encoding='utf-8'))
+        self.assertEqual(image_package['library']['modules'], {'MLF.BuiltinPreludeData': 'BuiltinPreludeData.hs'})
+        self.assertCountEqual(image_package['dependencies'], ['mlf-crates', 'mlf-foundation', 'mlf-frontend'])
         # Both targets reach artifacts through sessions and package-core, and async through package-core.
         compiler = set(targets['emlf']['dependencies'])
         self.assertTrue({'mlf-llvm', 'mlf-llvm-core', 'mlf-sessions', image} <= compiler)
         expected = {repo / package['dependencies'][lib]['path'] / 'mlf.toml' for lib in compiler}
         expected.add(repo / 'libraries/mlf-artifacts/mlf.toml')
         expected.add(repo / 'libraries/mlf-async/mlf.toml')
-        manager = expected - {repo / package['dependencies'][lib]['path'] / 'mlf.toml'
-                              for lib in (image, 'mlf-interpreter')}
+        manager = expected - {repo / package['dependencies']['mlf-interpreter']['path'] / 'mlf.toml'}
         self.assertEqual(count, 14)
         self.assertCountEqual(paths, [manifest, *expected])
-        for target, size, members in [('emlf', 14, expected), ('mlfpkg', 12, manager)]:
+        for target, size, members in [('emlf', 14, expected), ('mlfpkg', 13, manager)]:
             actual, selected = native_mod.seed_library_manifests(bench, repo, (target,))
             self.assertEqual(actual, size)
             self.assertCountEqual(selected, [manifest, *members])

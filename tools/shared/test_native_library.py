@@ -59,6 +59,7 @@ HOST_FIXTURES = {
 FRONTEND_CASE = 'installed-frontend-controls'
 SOURCE_CLI = 'source-root-cli'
 PACKAGE_CLI = 'package-dependency-cli'
+MANAGER_ENTRY = 'manager-builtin-fallback'
 INSTALLED_CLI = 'installed-root-cli'
 CLI_CASES = (SOURCE_CLI, PACKAGE_CLI, INSTALLED_CLI)
 PREFIX = 'mlf_crate_' + 'a' * 64
@@ -86,7 +87,7 @@ def verify_root_shape(source, count):
 
 
 def case_inventory(installed):
-    frontend = (FRONTEND_CASE, INSTALLED_CLI) if installed else (SOURCE_CLI, PACKAGE_CLI)
+    frontend = (FRONTEND_CASE, INSTALLED_CLI) if installed else (SOURCE_CLI, PACKAGE_CLI, MANAGER_ENTRY)
     return frontend + tuple(HOST_FIXTURES) + NATIVE_CASES
 
 
@@ -194,6 +195,9 @@ def main():
             paths.append(FRONTEND_FIXTURE)
         if not installed and wants(PACKAGE_CLI):
             paths.extend(local_c_closure(ROOT / 'runtime/mlf_build_runner.c'))
+        if not installed and wants(MANAGER_ENTRY):
+            paths.extend([ROOT / 'tools/shared/manager_entry_controls.py', ROOT / 'package/MLF/Entry/Mlfpkg.hs',
+                          FIXTURES / 'ManagerImage.hs', FIXTURES / 'ManagerEntry.hs'])
         inputs = {str(p.resolve(strict=True)): sha(p) for p in paths}
         record.update(producer_receipt=str(receipt), producer_receipt_sha256=sha(receipt),
                       optimization=producer['optimization'], inputs=inputs, object_inputs=objects)
@@ -250,7 +254,7 @@ def main():
             fixture_sources = {emitter: FIXTURES / (emitter + '.hs')}
         elif selection == FRONTEND_CASE:
             fixture_sources = {'NativeFrontendControls': FRONTEND_FIXTURE}
-        elif selection in CLI_CASES:
+        elif selection in CLI_CASES or selection == MANAGER_ENTRY:
             fixture_sources = {}
         else:
             selected_fixture = HOST_FIXTURES[selection]
@@ -298,6 +302,11 @@ def main():
             check_stage1b_mixed_laziness(CommandRunner(mixed_root, output, record, save),
                                          producer_dir / 'bin', ROOT, clang)
             passed(PACKAGE_CLI, native=True)
+        if not installed and wants(MANAGER_ENTRY):
+            from manager_entry_controls import check_fallback
+            check_fallback(CommandRunner(output, output, record, save), producer_dir,
+                           link_objects, transports, ghc, flags, FIXTURES, artifacts)
+            passed(MANAGER_ENTRY)
         if wants('checked-boundary-controls'):
             runner.run('checked-boundary-controls', [executables['NativeBoundaryTests']],
                        expected=BOUNDARY_OUTPUT, timeout=120)

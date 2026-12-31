@@ -22,6 +22,9 @@ test "$("$build/mlf-build-runner.new" --protocol-version)" = 1
 mv "$build/mlf-build-runner.new" "$build/mlf-build-runner"
 set --
 for library in "$root"/libraries/*; do set -- "$@" -i "$library"; done
+if [ "$entry" = package/MLF/Entry/Mlfpkg.hs ]; then
+  set -- "$@" -i "$root/bootstrap"
+fi
 "$compiler" "$@" --emit-llvm-gc "$entry" > "$build/mlfpkg.ll.new"
 mv "$build/mlfpkg.ll.new" "$build/mlfpkg.ll"
 # pkg-config supplies compiler flags; the ordinary manifest-driven build uses

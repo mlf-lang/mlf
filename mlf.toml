@@ -70,7 +70,13 @@ source-syntax = "shared-haskell-v1"
 [executables.mlfpkg]
 main = "package/MLF/Entry/Mlfpkg.hs"
 profile = "compact-gc"
-dependencies = ["mlf-foundation", "mlf-package-core"]
+dependencies = [
+  "mlf-compiler-image",
+  "mlf-crates",
+  "mlf-foundation",
+  "mlf-package-core",
+  "mlf-sessions",
+]
 source-syntax = "shared-haskell-v1"
 
 [executables.compiler-tests]

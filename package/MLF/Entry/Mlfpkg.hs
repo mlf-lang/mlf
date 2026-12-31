@@ -10,11 +10,27 @@
 
 module MLF.Entry.Mlfpkg where
 
+import qualified Bootstrap.BuiltinPreludeContext as Context
+import qualified Bootstrap.Crate as Crate
 import Bootstrap.Types
 import qualified Bootstrap.Version as Version
+import qualified MLF.BuiltinPreludeData as Builtin
 import MLF.Primitive
+import qualified Package.Build as B
 import qualified Package.Command as C
 import qualified Package.OS as O
+
+-- Only the fixed, independently checked literal supplies the reference.
+-- Keep the ordinary disk installation and graph admission on every check.
+checkBuiltin :: B.Builder -> IO B.ModuleBuiltin
+checkBuiltin b =
+  if B.installedMode (B.config b)
+    then B.moduleBuiltin b
+    else case Context.checkCompilerPrelude Builtin.builtin of
+      Left _ -> B.moduleBuiltin b
+      Right checked ->
+        let install = Crate.ensureBuiltinWith (Just (checked, Builtin.objectImage))
+         in B.moduleBuiltinWith install (\() -> Just checked) b
 
 main =
   do
@@ -25,11 +41,11 @@ main =
             if MLF.Primitive.eqString matchValueShared2 "--implementation-identity"
               then case matchValueShared3 of
                 [] -> putStrLn ("MLF/shared-haskell-v1 " ++ implementationHost)
-                _ -> C.run args
+                _ -> C.runWithBuiltin checkBuiltin args
               else
                 if MLF.Primitive.eqString matchValueShared2 "--version"
                   then case matchValueShared3 of
                     [] -> putStrLn ("mlfpkg " ++ Version.version)
-                    _ -> C.run args
-                  else C.run args
-          _ -> C.run args
+                    _ -> C.runWithBuiltin checkBuiltin args
+                  else C.runWithBuiltin checkBuiltin args
+          _ -> C.runWithBuiltin checkBuiltin args

@@ -114,12 +114,19 @@ a target importing both `Bootstrap.ArtifactPair` and `Bootstrap.CrateSession`
 needs both `mlf-artifacts` and `mlf-sessions`.
 `Package.*` modules live in `mlf-package-core` and `mlf-developer-tools`.
 Each library declares its direct dependencies and contains its own sources.
-Only the root `emlf` target selects [`mlf-compiler-image`](../bootstrap/MLF/mlf.toml).
-This library owns the generated `MLF.BuiltinPreludeData` module at its existing
-path. The [backend drivers](../bootstrap/mlf.toml) have a separate
-manifest. The `mlfpkg` target depends directly on `mlf-foundation` and
-`mlf-package-core` and builds without the image. If your installed manager
-predates this layout, rebuild it with the current bootstrap script.
+The root `emlf` and `mlfpkg` targets select
+[`mlf-compiler-image`](../bootstrap/MLF/mlf.toml), which contains only the
+generated `MLF.BuiltinPreludeData` module. The [backend drivers](../bootstrap/mlf.toml)
+have a separate manifest. The manager also selects `mlf-crates`, `mlf-foundation`,
+`mlf-package-core` and `mlf-sessions` directly. It can be built independently
+of the `emlf` executable. The fresh Prelude generator remains independent of
+the generated module.
+
+`mlfpkg check` validates the embedded Prelude before using its interface as a
+reference. If validation fails, the manager prepares the reference from source.
+It reads and checks the cached interface and object in either case. If your
+installed manager predates this layout, rebuild it with the current bootstrap
+script.
 
 Compiler tests are written in MLF under `tests/` and built as the local
 `mlf-tests` package. The root's private `compiler-tests` executable starts at

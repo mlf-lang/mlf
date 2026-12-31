@@ -291,8 +291,11 @@ libraryJobs graph p target =
 -- Retain each producer's resolved request order and actual publication pins.
 -- The compiler never chooses dependencies by inspecting a candidate header.
 checkModules :: B.Builder -> [J.Json] -> IO ()
-checkModules b requests = do
-  _ <- checkModuleGraph b False True (B.moduleBuiltin b) requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
+checkModules b = checkModulesUsing b (B.moduleBuiltin b)
+
+checkModulesUsing :: B.Builder -> IO B.ModuleBuiltin -> [J.Json] -> IO ()
+checkModulesUsing b install requests = do
+  _ <- checkModuleGraph b False True install requests (\_ _ -> ioReturn ()) (\_ _ _ -> ioReturn ())
   ioReturn ()
 
 buildModuleTarget = buildModuleTargetUsing False
