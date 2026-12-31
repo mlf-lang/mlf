@@ -187,12 +187,13 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
     if (!AssignProcessToJobObject(job,process.hProcess) || ResumeThread(process.hThread)==(DWORD)-1) {
         TerminateProcess(process.hProcess,126); WaitForSingleObject(process.hProcess,INFINITE); goto cleanup;
     }
-    ULONGLONG start=GetTickCount64(), budget=(ULONGLONG)seconds*1000;
-    for (;;) {
-        DWORD waited=WaitForSingleObject(process.hProcess,10);
-        if (waited==WAIT_OBJECT_0) { if (!GetExitCodeProcess(process.hProcess,&code)) code=126; break; }
-        if (waited==WAIT_FAILED) { TerminateJobObject(job,126); WaitForSingleObject(process.hProcess,INFINITE); code=126; break; }
-        if (GetTickCount64()-start>=budget) { TerminateJobObject(job,124); WaitForSingleObject(process.hProcess,INFINITE); code=124; break; }
+    DWORD waited=mlf_rx_wait_process(process.hProcess,(ULONGLONG)seconds*1000);
+    if (waited==WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(process.hProcess,&code)) code=126;
+    } else {
+        code=waited==WAIT_TIMEOUT ? 124 : 126;
+        TerminateJobObject(job,code);
+        WaitForSingleObject(process.hProcess,INFINITE);
     }
 cleanup:
     if (process.hThread) CloseHandle(process.hThread);

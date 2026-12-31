@@ -28,7 +28,7 @@
   "fixture_hashes": {
     "fixtures/Eligibility.hs": "7a07906431401e2ff2f2b7fc90f802b5ff9426fbc1b5dbe262d63428aa60b39e",
     "fixtures/EligibilityHooks.c": "1619fb0a38786c193f7e66e4563250b546bcf8849166a5f8bd4f194199da5ba8",
-    "fixtures/Faults.c": "fde97e0d447d592cbafc034b4d242fc58ec49f69cb1fce05281639f00e91ce69",
+    "fixtures/Faults.c": "d1d5f6f155defecaac9c8c8783eb7e28741dd458a15dd38360d7fd2aadbaf547",
     "fixtures/Probe.c": "1d102195d3ad569221b990c9494db69de64b2a654d923b7a9cbc5baf369220cd",
     "fixtures/Tree.c": "79a8709a3711130b7c7f0fb4a1079210c7bcb25f376018ed5f2a66c72b693d60",
     "fixtures/baseline/host.c": "bfcf4b400902afaa89e0d6cbe0de5901a4e1e89c6100d203e50c3099ba7fc694",

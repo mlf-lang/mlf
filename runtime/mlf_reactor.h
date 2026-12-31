@@ -68,17 +68,82 @@ static inline int mlf_rx_change(int q,int fd,pid_t child,int add) {
     return 0;
 #endif
 }
+#if defined(__linux__) && defined(SYS_pidfd_open)
+static inline int mlf_rx_pidfd(pid_t child) {
+    return (int)syscall(SYS_pidfd_open,(long)child,0L); /* CLOEXEC */
+}
+#endif
 /* The caller owns any returned descriptor, even on a failed ADD. */
 static inline int mlf_rx_watch_exit(int q,pid_t child,int *owned) {
     *owned=-1;
 #if defined(__linux__) && defined(SYS_pidfd_open)
-    long fd=syscall(SYS_pidfd_open,(long)child,0L);
-    if(fd<0) return 0;
-    *owned=(int)fd; /* pidfd_open returns an int with CLOEXEC set. */
+    *owned=mlf_rx_pidfd(child);
+    if(*owned<0) return 0;
 #elif !defined(__APPLE__)
     (void)q; (void)child; return 0;
 #endif
     return q>=0 && mlf_rx_change(q,*owned,child,1);
+}
+
+static inline int mlf_rx_retry_ms(int ms) {
+    return ms<0 || ms>5 ? 5 : ms;
+}
+
+/* One synchronous child needs only one descriptor, with waitpid as the
+ * post-registration check. Never watch a PID that another reaper may reuse. */
+static inline int mlf_rx_child_open(pid_t pid) {
+#if defined(__APPLE__) || (defined(__linux__) && defined(SYS_pidfd_open))
+    struct sigaction action;
+    if(sigaction(SIGCHLD,NULL,&action) || action.sa_handler!=SIG_DFL ||
+       (action.sa_flags&SA_NOCLDWAIT)) return -1;
+#ifdef __APPLE__
+    int q=mlf_rx_open();
+    if(q>=0 && !mlf_rx_change(q,-1,pid,1)) { close(q); return -1; }
+    return q;
+#else
+    return mlf_rx_pidfd(pid);
+#endif
+#else
+    (void)pid;
+    return -1;
+#endif
+}
+
+/* The host supplies a positive signed 32-bit budget in seconds. Keep the
+ * expiry test exact even for a long uptime and never round a live tail to 0. */
+static inline int mlf_rx_child_ms(struct timespec start,struct timespec now,long seconds) {
+    time_t elapsed=now.tv_sec-start.tv_sec;
+    if(elapsed>seconds) return 0;
+    int64_t ns=(seconds-elapsed)*INT64_C(1000000000)+start.tv_nsec-now.tv_nsec;
+    if(ns<=0) return 0;
+    int64_t ms=(ns+999999)/1000000;
+    return ms>INT_MAX ? INT_MAX : (int)ms;
+}
+
+/* Return to waitpid after every hint, interrupt or failure. Retire a
+ * broken descriptor once. A delivered kqueue one-shot is spent even if
+ * status is not waitable yet. Never block on the empty queue again. */
+static inline void mlf_rx_child_wait(int *source,int ms) {
+    if(*source<0) {
+        struct timespec delay=mlf_rx_delay(mlf_rx_retry_ms(ms));
+        (void)nanosleep(&delay,NULL);
+        return;
+    }
+#ifdef __APPLE__
+    struct kevent event;
+    struct timespec delay=mlf_rx_delay(ms);
+    int n=kevent(*source,NULL,0,&event,1,&delay);
+    if(n==0 || (n<0 && errno==EINTR)) return;
+    /* One private watch. Even malformed replies only retire this source,
+     * never select a PID or decide a child's status. */
+#elif defined(__linux__) && defined(SYS_pidfd_open)
+    struct pollfd event={*source,POLLIN,0};
+    int n=poll(&event,1,ms);
+    if(n==0 || (n<0 && errno==EINTR)) return;
+    if(n==1 && (event.revents&(POLLIN|POLLHUP)) && !(event.revents&(POLLERR|POLLNVAL))) return;
+#endif
+    close(*source);
+    *source=-1;
 }
 
 /* A temporary wait borrows up to three fds, including at most one owned pidfd. */
@@ -151,7 +216,7 @@ static inline void mlf_rx_exit(struct mlf_rx *rx,pid_t pid,double until) {
 static inline void mlf_rx_fallback(struct mlf_rx *rx,double until) {
     int ms=mlf_rx_timeout(until,mlf_process_monotonic_seconds());
     if(!ms) return;
-    if(ms<0 || ms>5) ms=5;
+    ms=mlf_rx_retry_ms(ms);
     if(rx && rx->count && (size_t)(nfds_t)rx->count==rx->count) {
         int n=poll(rx->fds,(nfds_t)rx->count,ms);
         if(!n || (n<0 && errno==EINTR)) return;
@@ -215,6 +280,7 @@ static inline DWORD mlf_rx_timeout(double until,double now) {
 }
 /* Apply the retry bound after rounding. A synthetic now + 0.005 can round up to 6 ms. */
 static inline DWORD mlf_rx_wait_ms(double until,DWORD cap) {
+    if(until<0.0) return cap;
     DWORD ms=mlf_rx_timeout(until,mlf_process_monotonic_seconds());
     return ms>cap ? cap : ms;
 }
@@ -263,6 +329,19 @@ static inline DWORD mlf_rx_wait_handles(const HANDLE *handles,size_t count,doubl
     free(waits);
     if(status==WAIT_FAILED) SetLastError(error);
     return status;
+}
+/* GetTickCount64 and the synchronous host budget are already in ms.
+ * Split very long finite waits without ever passing the INFINITE sentinel. */
+static inline DWORD mlf_rx_wait_process(HANDLE process,ULONGLONG budget) {
+    ULONGLONG start=GetTickCount64(),elapsed=0;
+    do {
+        ULONGLONG left=budget-elapsed;
+        DWORD ms=left>=INFINITE ? INFINITE-1 : (DWORD)left;
+        DWORD status=mlf_rx_wait_handles(&process,1,-1.0,ms);
+        if(status!=WAIT_TIMEOUT) return status;
+        elapsed=GetTickCount64()-start;
+    } while(elapsed<budget);
+    return WAIT_TIMEOUT;
 }
 #endif
 

@@ -20,7 +20,7 @@ try:
  macros=['fork','clock_gettime','syscall','waitpid','poll','close','nanosleep','kill']
  flags=['-D'+n+'=mlf_mock_'+n for n in macros]+['-Dsigaction(...)=mlf_mock_sigaction(__VA_ARGS__)']
  run('mock-host',[cc,'-O2','-std=c11','-I'+str(root/'runtime'),*flags,'-c',root/'host/ghc/cbits/host.c','-o',out/'mock-host.o'])
- run('mock-link',[cc,'-O2','-std=c11',S/'Probe.c',S/'Faults.c',out/'mock-host.o',Path(b['base_producer'])/'supervisor.o','-pthread','-o',out/'mock-probe'])
+ run('mock-link',[cc,'-O2','-std=c11','-DMLF_W1_CONTROLS',S/'Probe.c',S/'Faults.c',out/'mock-host.o',Path(b['base_producer'])/'supervisor.o','-pthread','-o',out/'mock-probe'])
  (out/'a.bin').write_bytes(b'');(out/'b.bin').write_bytes(b'1\0\0\0\0/bin/true\0')
  prefix='fork,clock,sigaction,open,'
  cases={

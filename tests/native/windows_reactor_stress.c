@@ -13,6 +13,10 @@ static HANDLE wake,trigger,entered,release_callback,delayed_job;
 static int late,deny,wrong_job,fail_accounting,fail_multi;
 static int fixed_clock;
 static DWORD submitted_ms;
+static int synchronous;
+static unsigned slices;
+static ULONGLONG ticks;
+static ULONGLONG read_ticks(void) { return synchronous ? ticks : GetTickCount64(); }
 static PTP_WAIT_CALLBACK signal_callback;
 
 static BOOL read_counter(LARGE_INTEGER *ticks) {
@@ -57,6 +61,11 @@ static BOOL close_handle(HANDLE h) {
 }
 static DWORD wait_one(HANDLE h,DWORD ms) {
     submitted_ms=ms;
+    if(synchronous) {
+        CHECK(ms && ms!=INFINITE && ++slices<=2);
+        ticks+=ms;
+        return synchronous==1 ? WAIT_TIMEOUT : WAIT_FAILED;
+    }
     if(late && h==wake) {
         CHECK(SetEvent(trigger));
         CHECK(WaitForSingleObject(entered,5000)==WAIT_OBJECT_0);
@@ -100,6 +109,7 @@ static BOOL check_job(HANDLE process,HANDLE job,PBOOL member) {
     if(wrong_job) *member=FALSE;
     return ok;
 }
+#define GetTickCount64 read_ticks
 #define QueryPerformanceCounter read_counter
 #define CreateThreadpoolWait create_wait
 #define SetThreadpoolWait bind_wait
@@ -127,6 +137,7 @@ static BOOL check_job(HANDLE process,HANDLE job,PBOOL member) {
 #undef SetThreadpoolWait
 #undef CreateThreadpoolWait
 #undef QueryPerformanceCounter
+#undef GetTickCount64
 
 static double now(void) { return mlf_process_monotonic_seconds(); }
 static void reset(void) {
@@ -156,6 +167,16 @@ static void waits(void) {
     CHECK(mlf_rx_timeout(-1,42)==INFINITE && !mlf_rx_timeout(0,0) && !mlf_rx_timeout(41,42));
     CHECK(mlf_rx_timeout(0.00001,0)==1 && mlf_rx_timeout(DBL_MAX,0)==INFINITE-1);
     CHECK(mlf_rx_wait_handles(NULL,0,-1,INFINITE)==WAIT_FAILED && GetLastError()==ERROR_INVALID_PARAMETER);
+    synchronous=1;
+    CHECK(mlf_rx_wait_process(GetCurrentProcess(),1000)==WAIT_TIMEOUT && slices==1 && submitted_ms==1000);
+    slices=0;
+    CHECK(mlf_rx_wait_process(GetCurrentProcess(),UINT64_C(4294968000))==WAIT_TIMEOUT);
+    CHECK(slices==2 && submitted_ms==706);
+    slices=0;
+    synchronous=2;
+    CHECK(mlf_rx_wait_process(GetCurrentProcess(),1000)==WAIT_FAILED && slices==1);
+    synchronous=0;
+    puts("synchronous process deadline, finite DWORD split and wait failure passed");
     HANDLE h[100];
     struct mlf_ps_process p[100]={0};
     for(int i=0;i<100;++i) {
