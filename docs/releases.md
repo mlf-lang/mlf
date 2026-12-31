@@ -16,9 +16,9 @@ change language or package interfaces. Version 0.1.1 is a developer preview.
 It has no stability or cross-platform performance guarantee. Version 0.2.0
 adds native Windows x64 and Linux x64 packages alongside macOS ARM64. Version
 0.3.0 used compact-GC with BDWGC; regenerate LLVM/object files previously built
-with the removed standard layout. Current `main` (post-0.3.0) uses the built-in
+with the removed standard layout. Version 0.4.0 adds Linux ARM64, uses the built-in
 generational compact-GC runtime and no longer requires BDWGC (only GMP and
-`libm`).
+`libm`). Rebuild previous native outputs and use `mlf.toml` for manifests.
 
 ## Install a release
 
@@ -31,7 +31,7 @@ immutable. Download the archive matching the host and verify its checksum.
 Windows users extract the complete ZIP and, in PowerShell 7, run:
 
 ```powershell
-. ./mlf-0.3.0-windows-x64/Activate.ps1 -Clang C:/path/to/mingw/bin/clang.exe
+. ./mlf-0.4.0-windows-x64/Activate.ps1 -Clang C:/path/to/mingw/bin/clang.exe
 emlf --version
 mlfpkg --version
 ```
@@ -95,7 +95,8 @@ describes the platform coverage, benchmark inputs and performance gate.
 
 For a release on all four platforms, update `VERSION`,
 `libraries/mlf-foundation/Bootstrap/Version.hs`, the toolchain manifests,
-and `CHANGELOG.md`, then regenerate `mlf.lock` and commit the reviewed candidate.
+and `CHANGELOG.md`, then run `mlfpkg lock` and commit the reviewed candidate.
+Local-only dependency graphs do not need a lock file.
 After its complete qualification passes, create the immutable annotated version
 tag. Dispatch **Native release** or **Cross-platform release** at that same tag,
 passing it as `tag`. The workflow checks that its own source SHA is the tagged
@@ -119,9 +120,9 @@ the packaged commits. The publishing job is skipped. The final
 `validation-summary` artifact records the source, run and archive hashes. This
 mode never creates a release or changes a tag.
 
-Linux bootstraps one candidate pair per run. macOS prepares its qualification
-pair once. Each platform then builds the shared test libraries and port
-executable once, and archives their actual content-addressed artifacts with the
+Linux bootstraps one candidate pair per architecture. macOS prepares its
+qualification pair once. Each POSIX platform builds the shared test libraries
+and port executable once, then archives their content-addressed artifacts with the
 unchanged producer reports and dependency receipts. Consumers authenticate the
 artifact's workflow run, source and ZIP digest, then check its platform, absolute
 workspace, compiler/manager, native toolchain, runtime and dependency hashes.
@@ -142,13 +143,13 @@ ordinary checked-artifact cache gates and executes all 25 native fixtures,
 independent references and audit checks. Its evidence retains the prerequisite
 reports as well as its own fresh execution verdict.
 
-The macOS unit group and all four port preparation jobs obtain runners before
-a small Ubuntu start barrier admits the other four qualification groups. The
-barrier accepts started or completed jobs regardless of their verdicts, so every
-group still executes independently; matrix ordering alone does not provide
-runner priority. Each platform packages as soon as its own six groups finish.
-Port preparation applies the host memory
-collection allowance to `StateTypes`, `SolverReuse` and `InferenceConformance`,
+On macOS, port preparation runs in two waves of two shards alongside the
+Benchmark Game. The unit and port groups follow, then the other groups run on
+up to three macOS runners. Linux packaging waits for the test and port jobs on
+both architectures. Each archive contains only its own platform's evidence.
+
+Port preparation applies the host memory collection allowance to
+`StateTypes`, `SolverReuse` and `InferenceConformance`,
 records each fixture's policy in its build
 identity, and retains all independent target checks. Other preparation and
 native builds keep their ordinary collection policy. Small transports remain local because their
@@ -177,22 +178,20 @@ recorded SHA-256 digest and workflow source, then extracted sequentially. This
 also supports parity archives containing thousands of diagnostic files on
 macOS hosts with a small open-file limit.
 
-If qualification succeeds but macOS artifact extraction fails, the manual
-**Recover qualified release packaging** workflow accepts the original run ID
-and exact source commit. It requires successful jobs for all twelve POSIX
-groups, Windows qualification/packaging and the Linux package. It preserves
-those original binaries and reports, repeats all macOS package evidence and
-relocation checks, then publishes the original qualified source with the
-existing Linux and Windows archives. It does not certify the infrastructure
-commit as a new compiler candidate or replace a published release.
+The **Recover qualified release packaging** workflow applies only to historical
+three-platform runs with unsharded backends. Its checks cannot qualify a
+four-platform release. For the current workflow, rerun failed qualification
+or packaging jobs on the original source before publishing.
 
-The macOS bootstrap prepares its native seed with the pinned GHC toolchain. Checked
-LLVM from the new macOS build is hashed and transported as a workflow artifact;
-Linux and Windows compile it with their native C runtimes, then rebuild the
-toolchain natively. No compiler inference/checking is bypassed. Linux and
-macOS require all six native compiler groups and a fresh self-host fixed point.
-Windows requires fresh compiler and manager LLVM fixed points, 7,086 independent
-parity cases and 160 interpreter/native executions, compact-GC runtime tests,
+The macOS and Linux builds bootstrap their native seeds with pinned GHC
+toolchains. The Linux x64 candidate also produces the checked Windows x64 COFF
+seed, which Windows uses to rebuild the toolchain natively. Each Linux
+architecture and macOS require all six native compiler groups and a fresh
+self-host fixed point.
+Windows checks that independent builds of the compiler and package manager
+produce identical COFF64 objects and PE executables with the native backend.
+It also requires 7,086 independent parity cases, 160 interpreter/native
+executions, compact-GC runtime tests,
 22 native resolver checks, 29 native package integration cases, the separate
 target-dependency/scheduler fixture, and SDK relocation and native executable
 checks. Its internal POSIX `compiler-tests` transports and historical
@@ -203,7 +202,7 @@ The PR semantic smoke reuses the direct GHC producer. Release qualification
 builds a native seed from it. The Complete Benchmark Game compares C directly
 against the authenticated current candidate compiler.
 
-The **Native release** manual entry delegates to the same three-platform
+The **Native release** manual entry delegates to the same four-platform
 workflow, so it cannot publish a macOS-only release. Historical macOS previews
 used the following sequence:
 
@@ -216,7 +215,7 @@ used the following sequence:
    then uploads a new developer-preview release with SHA-256 checksums.
 
 Pull requests and merge queues use the [PR gate](ci.md#enforce-before-merging).
-The release workflow enables SDK packaging for a three-platform rehearsal or
+The release workflow enables SDK packaging for a four-platform rehearsal or
 a tagged release.
 When the code generator changes, an intermediate native generation is built
 from the current GHC producer before building the candidate tested by all six groups.
@@ -225,8 +224,7 @@ Bootstrap builds explicitly allow six hours; individual fixture limits remain
 unchanged. Native release publication still requires every group to pass.
 The macOS seed build installs the official SHA-256-pinned GHC 9.14.1 bindist.
 The native output of the locked build feeds subsequent compiler, package and
-fixed-point qualification. Linux and Windows qualify target-native tools linked
-from portable LLVM. The temporary seed is a private build product.
+fixed-point qualification. The temporary seed is a private build product.
 
 To diagnose bootstrap time without running tests or another compiler generation,
 dispatch **Native bootstrap timing** (`gh workflow run bootstrap.yml --ref main`).

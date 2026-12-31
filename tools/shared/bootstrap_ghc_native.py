@@ -63,8 +63,9 @@ def authenticate_gate(path, digest, producer_digest):
     gate = read(verified(path, digest))
     require(gate.get('status') == 'passed' and gate.get('producer_receipt_sha256') == producer_digest,
             'foundational gate is not passed for this producer')
-    expected = {'mlf-foundation/0.3.0/library', 'mlf-async/0.3.0/library',
-                'mlf-language-core/0.3.0/library', 'mlf-frontend/0.3.0/library'}
+    version = (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
+    expected = {f'mlf-{name}/{version}/library'
+                for name in ('foundation', 'async', 'language-core', 'frontend')}
     require(expected <= set(gate.get('results', {})), 'incomplete foundational gate')
     for crate in expected:
         package = crate.split('/')[0]

@@ -18,7 +18,8 @@ import tomllib
 
 DEFAULT_BACKEND = 'llvm'
 BACKENDS = ('llvm', 'mlf-ncg')
-FIXED_LLVM_DRIVER_OVERRIDES = {'mlf-backend-drivers/0.3.0/target-llvm': 'llvm'}
+TOOLCHAIN_VERSION = (Path(__file__).resolve().parents[2] / 'VERSION').read_text(encoding='utf-8').strip()
+FIXED_LLVM_DRIVER_OVERRIDES = {f'mlf-backend-drivers/{TOOLCHAIN_VERSION}/target-llvm': 'llvm'}
 FORMAT = 'mlf-test-driver-cache-v1'
 KEY_FORMAT = 'mlf-test-driver-cache-key-v3'
 OUTPUTS = {'llvm': 'program.ll', 'object': 'program.o', 'linked': 'program',

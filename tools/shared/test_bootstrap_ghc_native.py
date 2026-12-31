@@ -36,7 +36,7 @@ class GateControls(unittest.TestCase):
     def add_crate(self, name):
         manifest = b.ROOT / 'libraries' / ('mlf-' + name) / 'mlf.toml'
         count = len(tomllib.loads(manifest.read_text(encoding='utf-8'))['library']['modules'])
-        crate = 'mlf-' + name + '/0.3.0/library'
+        crate = 'mlf-' + name + '/0.4.0/library'
         self.gate['results'][crate] = {'module_count': count, 'reused_groups': 0}
         self.gate['commands'].append({'crate': crate, 'status': 'passed', 'resource': {'complete': True}})
 
@@ -58,13 +58,13 @@ class GateControls(unittest.TestCase):
         self.check()
 
     def test_misassigned_module_counts(self):
-        self.gate['results']['mlf-foundation/0.3.0/library']['module_count'] -= 1
-        self.gate['results']['mlf-frontend/0.3.0/library']['module_count'] += 1
+        self.gate['results']['mlf-foundation/0.4.0/library']['module_count'] -= 1
+        self.gate['results']['mlf-frontend/0.4.0/library']['module_count'] += 1
         with self.assertRaisesRegex(ValueError, 'module inventory'):
             self.check()
 
     def test_missing_required(self):
-        del self.gate['results']['mlf-frontend/0.3.0/library']
+        del self.gate['results']['mlf-frontend/0.4.0/library']
         self.expect_rejection('incomplete foundational gate')
 
     def test_wrong_producer(self):
@@ -92,7 +92,7 @@ class GateControls(unittest.TestCase):
 
     def test_reused_extra_row(self):
         self.add_crate('inference')
-        self.gate['results']['mlf-inference/0.3.0/library']['reused_groups'] = 1
+        self.gate['results']['mlf-inference/0.4.0/library']['reused_groups'] = 1
         self.expect_rejection('foundational gate is not cold')
 
     def test_extra_evidence_drift(self):

@@ -2,10 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0 — Developer preview
+
 - Add a native Linux ARM64 developer preview for glibc systems. Build and
   qualify it on Ubuntu 24.04 ARM64 alongside the Linux x64, macOS ARM64 and
   Windows x64 packages. Verify all four archives against the same source.
-
+- Use the built-in generational compact collector. Rebuild native objects
+  with the matching compiler and runtime. The SDK no longer needs BDWGC.
+- Use `mlf.toml` for package manifests. Convert older manifests to TOML and
+  run `mlfpkg lock` for projects with remote dependencies.
 - Add ordered Boolean guards on binding right-hand sides and braced guard
   expressions, with a required final `otherwise` fallback. Lower guards to
   existing conditionals, preserving lazy branch selection, type checking,
@@ -16,7 +21,7 @@
   cells, timers, bounded fan-out, cancellation and interpreter/native parity
   gates. CPU-parallel work remains isolated in child processes. The explicit
   two-stage bootstrap builds the primitive-aware compiler and matching package
-  manager; released tools cannot directly execute the new async primitives.
+  manager. Earlier releases cannot execute the new async primitives.
 
 - Add tuple and list expression, pattern and type sugar, including datatype
   fields and right-associative list cons. Lower to in-scope `Pair`, `Triple`,

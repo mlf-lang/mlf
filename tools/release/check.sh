@@ -11,7 +11,7 @@ if [ "${1:-}" = --metadata-only ]; then
   grep -Eq "^[[:space:]]*version = \"$version\";?[[:space:]]*$" libraries/mlf-foundation/Bootstrap/Version.hs
   release_pass
   release_begin release/metadata/manifest-versions
-  python3 - "$version" mlf.toml bootstrap/MLF/mlf.toml libraries/*/mlf.toml tests/mlf.toml <<'PYTHON'
+  python3 - "$version" mlf.toml bootstrap/{,MLF/}mlf.toml libraries/*/mlf.toml tests/{,shared/}mlf.toml <<'PYTHON'
 import sys
 import tomllib
 
