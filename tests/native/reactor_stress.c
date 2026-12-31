@@ -128,7 +128,15 @@ static int test_poll(struct pollfd *fds,nfds_t count,int ms) {
 static ssize_t test_write(int fd,const void *p,size_t size);
 #define write test_write
 #define poll test_poll
+/* Freeze only the completion driver's clock during the deadline checks.
+ * The supervisor itself always uses the real clock, including shutdown. */
+#define mlf_process_monotonic_seconds supervisor_clock
 #include "../../runtime/mlf_process_supervisor.c"
+#undef mlf_process_monotonic_seconds
+static double completion_time;
+double mlf_process_monotonic_seconds(void) {
+    return completion_time ? completion_time : supervisor_clock();
+}
 #ifdef __APPLE__
 #undef waitid
 #endif
@@ -432,7 +440,7 @@ static void exercise_group(int count) {
 
 /* Exercise primitive 94 through the IO driver with an unrelated active
  * lifetime. No timer means EMPTY even for an indefinite wait. */
-static MlfValue *scope_value,*timer;
+static MlfValue *scope_value,*timer,*early;
 static unsigned stage;
 static const char *bad_wait;
 static MlfValue *pass(MlfEnv *env,MlfValue *value) {
@@ -444,7 +452,11 @@ static MlfValue *poison(MlfEnv *env,MlfValue *value) {
 static MlfValue *drive(MlfEnv *env,MlfValue *value) {
     (void)env;
     MlfValue *op;
-    static const char *expected[]={NULL,NULL,NULL,"1","1","1",NULL,"1","0","1",NULL,"0",NULL,"3"};
+    static const char *expected[]={
+        NULL,NULL,NULL,"1","1","1",NULL,"1","0","1",NULL,"0",NULL,"3",
+        NULL,"-1",NULL,"4294967295",NULL,"500","500","375","0","4294967170",
+        "0","-1","1",NULL,"-3"
+    };
     assert(stage<sizeof(expected)/sizeof(expected[0]));
     if(expected[stage]) assert(mlf_truth(mlf_eq_int(value,mlf_integer(expected[stage]))));
     switch(stage++) {
@@ -464,6 +476,25 @@ static MlfValue *drive(MlfEnv *env,MlfValue *value) {
     case 10: op=mlf_prim2(94,scope_value,mlf_integer("0")); break;
     case 11: op=mlf_prim1(84,scope_value); break;
     case 12: op=mlf_prim2(94,scope_value,mlf_integer("-1")); break;
+    case 13: op=mlf_prim2(83,mlf_integer("0"),mlf_integer("2")); break;
+    case 14:
+        scope_value=value;
+        completion_time=86400.0;
+        op=mlf_prim1(158,scope_value);
+        break;
+    case 15: op=mlf_prim3(93,scope_value,mlf_integer("4294967295"),mlf_thunk(poison,mlf_env_new(0))); break;
+    case 16: timer=value; op=mlf_prim1(158,scope_value); break;
+    case 17: op=mlf_prim3(93,scope_value,mlf_integer("500"),mlf_thunk(poison,mlf_env_new(0))); break;
+    case 18: early=value; op=mlf_prim1(158,scope_value); break;
+    case 19: op=mlf_apply1(mlf_primitive(158),scope_value); break;
+    case 20: completion_time+=0.125; op=mlf_prim1(158,scope_value); break;
+    case 21: op=mlf_prim1(90,early); break;
+    case 22: op=mlf_prim1(158,scope_value); break;
+    case 23: op=mlf_prim1(90,timer); break;
+    case 24: op=mlf_prim1(158,scope_value); break;
+    case 25: op=mlf_prim2(94,scope_value,mlf_integer("-1")); break;
+    case 26: completion_time=0; op=mlf_prim1(84,scope_value); break;
+    case 27: op=mlf_prim1(158,scope_value); break;
     default: return mlf_prim1(0,mlf_constructor(0,0));
     }
     return mlf_prim2(1,op,mlf_closure(drive,mlf_env_new(0)));
@@ -473,9 +504,10 @@ static void wait_contract(void) {
     mlf_process_scope s=bad_wait ? 0 : start_group(1,&release);
     mlf_register_roots(&scope_value,&scope_value+1);
     mlf_register_roots(&timer,&timer+1);
+    mlf_register_roots(&early,&early+1);
     MlfValue *start=mlf_prim2(83,mlf_integer("1"),mlf_integer("2"));
     assert(!mlf_run(mlf_prim2(1,start,mlf_closure(drive,mlf_env_new(0))),1));
-    assert(!bad_wait && stage==14);
+    assert(!bad_wait && stage==29);
     /* mlf_run shuts down all process scopes on exit. */
     mlf_process_event ev;
     assert(mlf_process_poll(s,&ev)==MLF_PROCESS_INVALID_SCOPE);

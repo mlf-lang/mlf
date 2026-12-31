@@ -983,6 +983,7 @@ primitiveCode primitive = case primitive of
   PByteBufAbort -> 155
   PWriteByteBufOrError -> 156
   PCopyByteArraySliceOrError -> 157
+  PAsyncNextDelay -> 158
 
 primitiveFromCode :: Int -> Either String Primitive
 primitiveFromCode code =
@@ -1423,6 +1424,7 @@ bytePrimitiveFromCode code = case code of
   155 -> Right PByteBufAbort
   156 -> Right PWriteByteBufOrError
   157 -> Right PCopyByteArraySliceOrError
+  158 -> Right PAsyncNextDelay
   _ -> malformed "primitive code"
 
 toPrimitive :: Primitive -> W.Value

@@ -176,6 +176,7 @@ primitiveCode p =
     PByteBufAbort -> 155
     PWriteByteBufOrError -> 156
     PCopyByteArraySliceOrError -> 157
+    PAsyncNextDelay -> 158
 
 primitiveName :: Primitive -> String
 primitiveName p =
@@ -338,6 +339,7 @@ primitiveName p =
     PByteBufAbort -> "byteBufAbort"
     PWriteByteBufOrError -> "writeByteBufOrError"
     PCopyByteArraySliceOrError -> "copyByteArraySliceOrError"
+    PAsyncNextDelay -> "asyncNextDelay"
 
 legacyPrimitives :: [Primitive]
 legacyPrimitives =
@@ -347,7 +349,7 @@ allPrimitives :: [Primitive]
 allPrimitives =
   S.append
     legacyPrimitives
-    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual, POpenByteReaderOrError, PReadByteRangeOrError, POpenByteWriterOrError, PWriteByteSliceOrError, PCloseByteHandleOrError, PSha256StartOrError, PSha256FeedOrError, PSha256FeedByteBufOrError, PSha256FinishOrError, PSha256Abort, PNewByteBufOrError, PByteBufPutU8, PByteBufPutVarInt, PByteBufPutUtf8, PByteBufPutSlice, PByteBufLengthOrError, PByteBufFinishOrError, PByteBufAbort, PWriteByteBufOrError, PCopyByteArraySliceOrError]
+    [PTextToChars, PTextFromChars, PCharCode, PCharFromCode, PUserError, PIOError, PCatchIOError, PIOErrorString, PEmptyCallStack, PPushCallStack, PPrettyCallStack, PIOErrorWithStack, PConcatStringList, POrInt, PXorInt, PShiftLInt, PShiftRInt, PUnsignedShiftRInt, PCountLeadingZerosInt, PCountTrailingZerosInt, PPopCountInt, PIntToInteger, PIntegerToInt, PAddInteger, PSubInteger, PMulInteger, PQuotInteger, PRemInteger, PEqInteger, PLtInteger, PShowInteger, PReadInteger, PIntegerToDouble, PUnsignedLtInt, PReadByteFileOrError, PWriteByteFileOrError, PByteArrayDigest, PFreezeSTArray, PSTToIO, PByteArrayCRC32, PPackStringFields, PStringUtf8Length, PByteArrayEqual, POpenByteReaderOrError, PReadByteRangeOrError, POpenByteWriterOrError, PWriteByteSliceOrError, PCloseByteHandleOrError, PSha256StartOrError, PSha256FeedOrError, PSha256FeedByteBufOrError, PSha256FinishOrError, PSha256Abort, PNewByteBufOrError, PByteBufPutU8, PByteBufPutVarInt, PByteBufPutUtf8, PByteBufPutSlice, PByteBufLengthOrError, PByteBufFinishOrError, PByteBufAbort, PWriteByteBufOrError, PCopyByteArraySliceOrError, PAsyncNextDelay]
 
 lookupTargetPrimitive :: String -> Maybe Primitive
 lookupTargetPrimitive name = S.find (\p -> eqString (primitiveName p) name) allPrimitives
@@ -804,6 +806,8 @@ primitiveSignature p =
       )
     PAsyncStep ->
       ([], Function (Applied "AsyncScope" []) (Applied "IO" [Applied "Int" []]))
+    PAsyncNextDelay ->
+      ([], Function (Applied "AsyncScope" []) (Applied "IO" [Applied "Int" []]))
     PAsyncEnqueue ->
       ( [],
         Function
@@ -1049,6 +1053,7 @@ primitiveArity p =
     PByteBufAbort -> 1
     PWriteByteBufOrError -> 2
     PCopyByteArraySliceOrError -> 3
+    PAsyncNextDelay -> 1
 
 -- Contiguous wire codes dispatched by the native mlf_io_exec family.
 isByteIOPrimitive :: Primitive -> Bool

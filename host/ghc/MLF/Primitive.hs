@@ -29,7 +29,7 @@ module MLF.Primitive
   , readSTArray, writeSTArray, lengthSTArray, freezeSTArray, getEnv, setEnv, unsetEnv, runProcess
   , listDirectory, directoryExists, fileDigest, acquireFileLock, releaseFileLock, processSupervisor, asyncScopeNew
   , asyncScopeClose, asyncNewCompletion, asyncResolveCompletion, asyncReadCompletion, asyncSubscribeCompletion, asyncSubscriptionStatus, asyncCancelSubscription
-  , asyncStep, asyncEnqueue, asyncDelay, asyncWait
+  , asyncStep, asyncEnqueue, asyncDelay, asyncWait, asyncNextDelay
   , orInt, xorInt, shiftLInt, shiftRInt, unsignedShiftRInt, countLeadingZerosInt, countTrailingZerosInt, popCountInt, intToInteger, integerToInt, addInteger, subInteger, mulInteger, quotInteger, remInteger, eqInteger, ltInteger, showInteger, readInteger, integerToDouble, unsignedLtInt
   , implementationHost, bind, negate, otherwise
   , ($), (+), (-), (*), (/), (%), (<), (<=), (>), (>=), (++), (&&), (||)
@@ -471,6 +471,8 @@ asyncDelay = Async.v_asyncDelay
 
 asyncWait :: AsyncScope -> Int -> IO Int
 asyncWait = Async.v_asyncWait
+asyncNextDelay :: AsyncScope -> IO Int
+asyncNextDelay = Async.v_asyncNextDelay
 implementationHost :: String
 implementationHost = Base.literal "GHC"
 

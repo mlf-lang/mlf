@@ -374,6 +374,21 @@ int mlf_sys_run_async_action(MlfObj *operation, Stack *continuations,
                 result = async_subscription_value(resume, status);
                 break;
             }
+            case ASYNC_NEXT_DELAY: {
+                MlfCompletionScope *scope = expect(a, ASYNC_SCOPE)->as.async_scope;
+                if (scope->closed) result = small(-MLF_COMPLETION_CLOSED);
+                else if (scope->dispatching) result = small(-MLF_COMPLETION_BUSY);
+                else if (scope->ready_head) result = small(0);
+                else if (!scope->timer_head) result = small(-1);
+                else {
+                    /* Cancelled timers are unlinked. Leave due timers in place
+                     * so this observation cannot change FIFO dispatch order. */
+                    uint64_t deadline = scope->timer_head->deadline_ms;
+                    uint64_t now = async_clock_ms();
+                    result = small(deadline > now ? (int64_t)(deadline - now) : 0);
+                }
+                break;
+            }
             case ASYNC_WAIT: {
                 MlfCompletionScope *scope = expect(a, ASYNC_SCOPE)->as.async_scope;
                 MlfValue *limit_value = expect_value(mlf_env_get(arguments, 1), INTEGER);

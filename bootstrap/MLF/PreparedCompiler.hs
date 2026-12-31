@@ -277,6 +277,7 @@ loadNativeInstallation =
           afterRead <- fileDigest NativeData.manifestPath
           let inspected = do
                 ensure (eqString afterRead NativeData.manifestSHA) "installed native manifest changed while reading"
+                ensure (eqString NativeData.primitiveABI Lexer.primitiveAbi) "installed native primitive ABI mismatch"
                 let raw = case filter
                       (\candidate -> eqString NativeData.identity (Libraries.inputIdentity candidate))
                       LibraryData.libraries of

@@ -54,7 +54,8 @@ def decoded(raw, schema, family=None):
     return values[0]
 
 # Fixed append-only identities: 132/133 from ABI134-v9, 134..136 from
-# ABI137-v12, 137 from byteArrayEqual and 138..157 from byte streams.
+# ABI137-v12, 137 from byteArrayEqual and 138..157 from byte streams,
+# and 158 from the completion deadline snapshot.
 # Review each extension independently of the compiler registry.
 CURRENT_DEPENDENCY_PRIMITIVES = {
     132: ('Prelude', 'freezeSTArray'), 133: ('Prelude', 'stToIO'),
@@ -80,18 +81,19 @@ CURRENT_DEPENDENCY_PRIMITIVES = {
     155: ('Prelude', 'byteBufAbort'),
     156: ('Prelude', 'writeByteBufOrError'),
     157: ('Prelude', 'copyByteArraySliceOrError'),
+    158: ('Prelude', 'asyncNextDelay'),
 }
 
 def current_dependency_decoded(raw):
-    """Whole canonical dependency bytes plus exact bidirectional v14 identities.
+    """Whole canonical dependency bytes plus exact bidirectional v15 identities.
 
     Own artifacts and linked terms retain the original 0..131 domain.
-    This entry point alone allows the explicitly named 132..157 declarations.
+    This entry point alone allows the explicitly named 132..158 declarations.
     """
     require(isinstance(raw, bytes), 'comparison input must be original bytes')
     doc = read_document(raw, 3)
     require(len(doc.roots) == 1, 'exactly one dependency interface root')
-    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=157)
+    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=158)
     values = doc.values()
     require(tree_document(values, 3) == raw, 'canonical whole dependency bytes')
     reverse = {identity: code for code, identity in CURRENT_DEPENDENCY_PRIMITIVES.items()}
@@ -647,7 +649,7 @@ def current_reference_interface(value):
     # dependency keys, multiplicities and the path check remain exact.
     key = string('mlf:builtin-shared-haskell-v1:16')
     if fs[1] == sequence([node(3, key, string(''), string('2068103862-2055615327'))]):
-        fs[1] = sequence([node(3, key, string(''), string('1641408591-261252981'))])
+        fs[1] = sequence([node(3, key, string(''), string('798354941-1066733449'))])
     if fs[13] == node(220, *(sequence([]) for _ in range(6))):
         fs[13] = node(220, *(sequence([]) for _ in range(7)))
     return node(242, *fs)

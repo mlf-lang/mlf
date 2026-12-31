@@ -1,11 +1,27 @@
-0
-0
+-1
+1
+-1
 1
 0
+0
+0
+0
+future
+0
+-1
+1
+0
+0
+0
+0
 ready-first
+-8
 8
 0
+0
 timer-zero
+0
+timer-second
 0
 6
 0
@@ -18,5 +34,6 @@ nested ready
 0
 nested timer
 0
+-3
 3
 3

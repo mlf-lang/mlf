@@ -5910,7 +5910,7 @@ static MlfValue *async_action(Primitive operation, size_t count,
 static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValue *c) {
     switch (p) {
     case ASYNC_SCOPE_CLOSE: case ASYNC_SUBSCRIPTION_STATUS: case ASYNC_CANCEL_SUBSCRIPTION:
-    case ASYNC_STEP: return async_action(p,1,a,NULL,NULL);
+    case ASYNC_STEP: case ASYNC_NEXT_DELAY: return async_action(p,1,a,NULL,NULL);
     case ASYNC_SCOPE_NEW: case ASYNC_RESOLVE_COMPLETION: case ASYNC_SUBSCRIBE_COMPLETION:
     case ASYNC_ENQUEUE: case ASYNC_WAIT: return async_action(p,2,a,b,NULL);
     case ASYNC_NEW_COMPLETION: case ASYNC_READ_COMPLETION: case ASYNC_DELAY: return async_action(p,3,a,b,c);
@@ -6036,7 +6036,8 @@ static const size_t primitive_arities[] = {
     1,2,1,2,2,3,1,
     1,2,1,2,1,1,1,1,1,1, 2,1,3,2,3,2,1,1,1,2,3,2, 1,1,1,1,1,1,2,1, 0,2,1,2, 1,
     2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2,
-    2,3,1,3,1,0,3,2,1,1,2,2,2,2,3,1,1,1,2,3
+    2,3,1,3,1,0,3,2,1,1,2,2,2,2,3,1,1,1,2,3,
+    1
 };
 _Static_assert(sizeof(primitive_arities) / sizeof(primitive_arities[0]) == PRIMITIVE_COUNT,
                "primitive arity inventory mismatch");
@@ -6433,7 +6434,7 @@ MlfValue *mlf_prim1(int64_t p, MlfValue *a) {
     case BYTE_ARRAY_DIGEST:
     case PANIC: case READ_FILE: case FILE_EXISTS: case CANONICAL_PATH: case GET_ARG: case PUT_ERR: case EXIT_WITH:
     case GET_ENV: case UNSET_ENV: case LIST_DIRECTORY: case DIRECTORY_EXISTS: case FILE_DIGEST: case ACQUIRE_FILE_LOCK: case RELEASE_FILE_LOCK: case PROCESS_SUPERVISOR:
-    case ASYNC_SCOPE_CLOSE: case ASYNC_SUBSCRIPTION_STATUS: case ASYNC_CANCEL_SUBSCRIPTION: case ASYNC_STEP:
+    case ASYNC_SCOPE_CLOSE: case ASYNC_SUBSCRIPTION_STATUS: case ASYNC_CANCEL_SUBSCRIPTION: case ASYNC_STEP: case ASYNC_NEXT_DELAY:
     case ST_RETURN: case RUN_ST: case LENGTH_ST_ARRAY: case FREEZE_ST_ARRAY: case ST_TO_IO:
         return primitive_result((Primitive)p,a,NULL,NULL);
     default: fail("unary primitive arity mismatch");

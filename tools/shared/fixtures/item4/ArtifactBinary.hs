@@ -506,7 +506,8 @@ constructorTests = sequence [
   checkCase "PByteBufFinishOrError" A.toPrimitive A.fromPrimitive T.PByteBufFinishOrError (W.VNode 32 [W.VInt 154]),
   checkCase "PByteBufAbort" A.toPrimitive A.fromPrimitive T.PByteBufAbort (W.VNode 32 [W.VInt 155]),
   checkCase "PWriteByteBufOrError" A.toPrimitive A.fromPrimitive T.PWriteByteBufOrError (W.VNode 32 [W.VInt 156]),
-  checkCase "PCopyByteArraySliceOrError" A.toPrimitive A.fromPrimitive T.PCopyByteArraySliceOrError (W.VNode 32 [W.VInt 157])
+  checkCase "PCopyByteArraySliceOrError" A.toPrimitive A.fromPrimitive T.PCopyByteArraySliceOrError (W.VNode 32 [W.VInt 157]),
+  checkCase "PAsyncNextDelay" A.toPrimitive A.fromPrimitive T.PAsyncNextDelay (W.VNode 32 [W.VInt 158])
   ]
 
 graphChecks = [
@@ -823,7 +824,8 @@ graphChecks = [
   \g root -> checkGraph "PByteBufFinishOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 154]),
   \g root -> checkGraph "PByteBufAbort" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 155]),
   \g root -> checkGraph "PWriteByteBufOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 156]),
-  \g root -> checkGraph "PCopyByteArraySliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 157])
+  \g root -> checkGraph "PCopyByteArraySliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 157]),
+  \g root -> checkGraph "PAsyncNextDelay" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 158])
   ]
 
 checkGraph label encode decode graph root expected = do
@@ -955,7 +957,7 @@ semanticEdges directory = do
     need "IEEE exact signed bits; not numeric equality" (P.doubleToBits value == bits && same (A.toDouble value) (W.VBits bits))
     term <- expect "IEEE term decode" (A.fromXTerm (W.VNode 78 [W.VBits bits]))
     case term of T.XDoubleTerm d -> need "IEEE term exact" (P.doubleToBits d == bits); _ -> error "IEEE wrong constructor"
-  forM_ [-1,158,2147483647] $ \code -> do
+  forM_ [-1,159,2147483647] $ \code -> do
     let value=W.VNode 32 [W.VInt code]
     reject "unknown primitive ABI code" (A.fromPrimitive value)
     bytes <- W.encode W.defaultLimits 7 [value] >>= expect "unknown primitive is valid wire"

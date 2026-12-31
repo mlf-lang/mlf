@@ -675,7 +675,8 @@ bigIntegerDivide f a b = do
 
 isAction primitive =
   let n = P.primitiveCode primitive
-   in ( (n >= 137 && n <= 157)
+   in ( P.eqPrimitive primitive PAsyncNextDelay
+          || (n >= 137 && n <= 157)
           || (n == 134)
           || (n == 133)
           || ( ((n == 129) || (n == 131))
@@ -2033,6 +2034,23 @@ rAsyncMature store owner now =
                       )
                   )
 
+rAsyncNextDelay :: RAsyncStore -> RAsyncScopeState -> IO (Either String (RAsyncStore, RIOOutcome))
+rAsyncNextDelay store scope =
+  let finish n = rAsyncFinished store (RInteger n)
+   in case scope of
+        RAsyncScopeState closed busy _ _ _ _ ready timers ->
+          if closed
+            then finish (-3)
+            else
+              if busy
+                then finish (-8)
+                else case ready of
+                  _ : _ -> finish 0
+                  [] ->
+                    case timers of
+                      [] -> finish (-1)
+                      (deadline, _) : _ -> ioBind ProcessHost.clock (\now -> finish (max 0 (deadline - now)))
+
 rAsyncWait ::
   RAsyncStore ->
   Int ->
@@ -2177,7 +2195,7 @@ runActionState args ds store thunk =
                             )
                 )
             _ ->
-              if ((P.primitiveCode primitive >= 83) && (P.primitiveCode primitive <= 94))
+              if P.eqPrimitive primitive PAsyncNextDelay || ((P.primitiveCode primitive >= 83) && (P.primitiveCode primitive <= 94))
                 then performAsync args ds store primitive arguments
                 else
                   ioBind
@@ -2314,6 +2332,13 @@ performAsync args ds store primitive arguments =
                                 (\(updated, result) -> rAsyncFinished updated result)
                           )
                     )
+                PAsyncNextDelay ->
+                  checkedIO
+                    ( do
+                        owner <- rAsyncScopeHandle a
+                        rAsyncLookupScope store owner
+                    )
+                    (rAsyncNextDelay store)
                 PAsyncWait ->
                   checkedIO
                     ( do

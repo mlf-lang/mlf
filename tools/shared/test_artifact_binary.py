@@ -497,9 +497,9 @@ def main():
             record['dependency_parser_controls'] = dependency_parser_controls()
         producer = td.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
         manifest = tomllib.loads(source_manifest.read_text(encoding='utf-8'))
-        require(manifest['primitive_abi'] == 'mlf-primitive-158-v14' and
-                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/21',
-                'this finite suite requires the byte stream primitive ABI')
+        require(manifest['primitive_abi'] == 'mlf-primitive-159-v15' and
+                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/22',
+                'this finite suite requires the asyncNextDelay primitive ABI')
         lexer = (source / 'libraries/mlf-frontend/Bootstrap/Lexer.hs').read_text()
         require(re.findall(r'^primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],
                 'package native primitive ABI differs from the source inventory')

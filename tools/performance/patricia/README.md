@@ -179,8 +179,8 @@ its publicly linked schema-6 XTerm. Only physical dependency paths and the
 reference object checksum are removed from the interface comparison; the
 actual current wire checksum, pinned builtin path, complete dependency bytes,
 and dependency association are checked separately. For the sole builtin
-dependency, v14/MLFCI-7 maps the frozen export fingerprint `2068103862-2055615327`
-to `1641408591-261252981` (and empty 6-field `FrontendMetadata` to 7 fields).
+dependency, v15/MLFCI-7 maps the frozen export fingerprint `2068103862-2055615327`
+to `798354941-1066733449` (and empty 6-field `FrontendMetadata` to 7 fields).
 The comparison still requires that exact fingerprint. The frozen Query_ labels
 are reference data; only current v3 group owners are accepted in live results.
 
@@ -203,7 +203,7 @@ are unchanged. Source paths in the reference use named placeholders; each
 one is resolved to that case's exact path, including the missing source. The
 receipts pin the snapshot, source and independent reader plus toolchain
 artifacts. Dependency view checks keep the exact
-additional Prelude identities 132–157, and own/linked views use 0–131.
+additional Prelude identities 132–158, and own/linked views use 0–131.
 
 ## Performance
 

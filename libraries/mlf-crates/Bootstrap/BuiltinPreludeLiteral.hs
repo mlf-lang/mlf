@@ -282,6 +282,7 @@ primitive value = case value of
   PByteBufAbort -> "PByteBufAbort"
   PWriteByteBufOrError -> "PWriteByteBufOrError"
   PCopyByteArraySliceOrError -> "PCopyByteArraySliceOrError"
+  PAsyncNextDelay -> "PAsyncNextDelay"
 
 sourceType :: SType -> String
 sourceType value = case value of

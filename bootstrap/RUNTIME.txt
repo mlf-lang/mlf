@@ -208,6 +208,7 @@ sources. Historical profile runs use that checkout's bootstrap script and shim.
 92 asyncEnqueue : AsyncScope -> IO Unit -> IO AsyncSubscription
 93 asyncDelay : AsyncScope -> Int -> IO Unit -> IO AsyncSubscription
 94 asyncWait : AsyncScope -> Int -> IO Int
+158 asyncNextDelay : AsyncScope -> IO Int
 
 AsyncScope, Completion a and AsyncSubscription are opaque primitive types.
 Allocation quantifiers are outside the IO action; executing one cold allocator
@@ -243,5 +244,14 @@ Closed scopes are removed rather than retained as tombstones; unforgeable,
 monotonic issued identities distinguish stale handles without a historical map.
 Only clock/pause metadata crosses the bootstrap host bridge. Results and resume
 closures stay in the traced typed store. Native objects are traced runtime roots.
-The native runtime guard covers the completion primitives and their object
-layouts.
+NextDelay reads the current scope without maturing timers, invoking callbacks,
+consuming ready work or polling processes. Closed takes precedence (-3), then
+dispatching (-8), ready work or a due timer (0), and no timer (-1). Otherwise
+the result is the positive time until the first live deadline in milliseconds
+(at most 4294967295), measured on the same monotonic clock as wait. A pending
+cell alone supplies no deadline. A later call can observe a different result.
+
+Opcode 158 is unary and outside byte IO (138..157). It requires the primitive
+ABI mlf-primitive-159-v15 and builtin interface /22. The native v10 guard
+checks object layout, not the primitive inventory. Keep compiler, package
+artifacts and runtime from the same build when linking objects by hand.

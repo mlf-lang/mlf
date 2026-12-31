@@ -293,7 +293,7 @@ checkStatic = do
 
 checkPrimitives :: IO ()
 checkPrimitives = do
-  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 157])
+  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 158])
   forM_ P.primitiveCoverage $ \(p, P.PrimitivePlan code arity strict entry) -> do
     check "direct byte IO range" (B.isByteIOPrimitive p == (code >= 138 && code <= 157))
     if B.isByteIOPrimitive p
