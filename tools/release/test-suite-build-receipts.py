@@ -41,7 +41,7 @@ def main():
     source = root / 'tests/shared/MLF/Tests/BuildReceipts.hs'
     tool = (args.compiler or args.executable).resolve(strict=True)
     inputs = [source, root/'tests/shared/Tests/BuildReceipts.hs', root/'tests/Tests/CompilerTests.hs',
-              root/'shared-sources.json', Path(__file__).resolve()]
+              root/'shared-sources.toml', Path(__file__).resolve()]
     inputs += sorted((root/'libraries/mlf-foundation').rglob('*.hs'))
     inputs += sorted((root/'libraries/mlf-package-core').rglob('*.hs'))
     hashes = {str(p.relative_to(root)): digest(p) for p in inputs}

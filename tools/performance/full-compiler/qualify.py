@@ -3,6 +3,7 @@
 from pathlib import Path
 import argparse,inspect,json,os,re,subprocess,sys,time,types
 import fused_plan
+from crate_workload import read_manifest, shared_sources_name
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'compiler-shapes'))
@@ -39,9 +40,9 @@ def target_inventory(workload, H):
     # independently of the supplied workload and its module count.
     entry = Path(listed[workload['entry']]).resolve(strict=True)
     source = entry.parents[3]
-    manifest_path = source / 'shared-sources.json'
+    manifest_path = source / shared_sources_name(workload)
     H.require(manifest_path.is_file(), 'frozen checkout source root')
-    manifest = H.load(manifest_path)
+    manifest = read_manifest(manifest_path, workload)
     known = {row['module']: source / row['path'] for row in manifest['modules']}
     H.require(len(known) == len(manifest['modules']), 'unique checkout manifest modules')
     closure, outside = {}, set()

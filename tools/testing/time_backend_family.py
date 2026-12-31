@@ -15,6 +15,7 @@ import subprocess
 import time
 
 from backend_shard import case_inventory, verify_execution, worker_command
+import tomllib
 
 
 def main():
@@ -25,7 +26,7 @@ def main():
     parser.add_argument("cache_dir", type=Path, help="Build cache; use equivalent cache state for matched samples")
     args = parser.parse_args()
 
-    catalog = json.loads(Path("tests/test-catalog.json").read_text())
+    catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
     families = [f for f in catalog["families"] if f["unit"] == "backends"]
     selected = [f for f in families if f["id"] == args.family]
     if len(selected) != 1:

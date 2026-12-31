@@ -3174,7 +3174,7 @@ campaignMain args =
                               if eqString selectedBackend "mlf-ncg"
                                 then record c "backend" (J.str "mlf-ncg")
                                 else return ()
-                              catalogHash <- fileDigest (root ++ "/tests/test-catalog.json")
+                              catalogHash <- fileDigest (root ++ "/tests/test-catalog.toml")
                               record
                                 c
                                 "scope"
@@ -3195,7 +3195,7 @@ campaignMain args =
                                 "test_catalog"
                                 ( J.set
                                     "path"
-                                    (J.str (root ++ "/tests/test-catalog.json"))
+                                    (J.str (root ++ "/tests/test-catalog.toml"))
                                     ( J.set
                                         "sha256"
                                         (J.str catalogHash)

@@ -20,6 +20,7 @@ import qualified Package.Build as Build
 import qualified Package.Json as J
 import qualified Package.OS as O
 import qualified Package.Verification as V
+import qualified Package.Toml as Toml
 
 -- Untimed mathematical and sequence oracles. Measured programs cannot read them.
 power :: Int -> Int -> Int
@@ -1217,7 +1218,7 @@ runGuarded :: String -> J.Json -> IO (Either String ()) -> IO (Either String ())
 runGuarded reportPath configuration action =
   do
     J.write reportPath (J.Object [("status", J.str "running")])
-    manifest <- J.read "benchmarks/manifest.json"
+    manifest <- Toml.read "benchmarks/manifest.toml"
     case validateSelection configuration manifest of
       Left error ->
         do

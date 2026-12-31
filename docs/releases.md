@@ -103,7 +103,7 @@ passing it as `tag`. The workflow checks that its own source SHA is the tagged
 commit, reruns complete qualification and Benchmark Game, then packages and
 relocates all four SDKs before publishing. Existing tags/releases/assets are
 never replaced; the workflow does not create tags. A change to
-`.github/release-request.json` alone no longer triggers publication.
+`.github/release-request.toml` alone no longer triggers publication.
 
 To qualify a CI change without publishing, push its feature branch and dispatch
 **Cross-platform release** on that branch with `validation_only=true` and no

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import types
 import unittest
 from unittest import mock
@@ -1116,7 +1117,7 @@ time.sleep(30)
         repo_root = E.HERE.parents[1]
         sys.path.insert(0, str(repo_root / 'tools/testing'))
         import receipt_adapter
-        suite_spec = json.loads((repo_root / 'tools/testing/language-suites.json').read_text())['direct-candidate']
+        suite_spec = tomllib.loads((repo_root / 'tools/testing/language-suites.toml').read_text(encoding='utf-8'))['direct-candidate']
         expected_ids = ['direct-candidate/' + name for name in suite_spec['receipt']['inventory']]
 
         with tempfile.TemporaryDirectory() as directory:

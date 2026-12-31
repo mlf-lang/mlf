@@ -31,7 +31,7 @@ class RunnerControls(unittest.TestCase):
     def test_source_changes_invalidate_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ['shared-sources.json', 'tools/shared/FormatterCompatibility.hs',
+            for name in ['shared-sources.toml', 'tools/shared/FormatterCompatibility.hs',
                          'tools/shared/test_formatter_compatibility.py', 'host/ghc/cbits/host.c',
                          'runtime/mlf_process_supervisor.c', 'libraries/a/A.hs']:
                 path = root / name
@@ -246,7 +246,7 @@ class RunnerControls(unittest.TestCase):
     def test_pure_emlf_source_inputs_and_plan_snapshot_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ['shared-sources.json', 'tools/shared/FormatterCompatibility.hs',
+            for name in ['shared-sources.toml', 'tools/shared/FormatterCompatibility.hs',
                          'tools/shared/test_formatter_compatibility.py', 'host/ghc/cbits/host.c',
                          'runtime/mlf_process_supervisor.c', 'libraries/a/A.hs']:
                 path = root / name

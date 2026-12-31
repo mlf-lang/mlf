@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-MANIFEST = ROOT / 'tools/testing/language-suites.json'
+MANIFEST = ROOT / 'tools/testing/language-suites.toml'
 sys.path.insert(0, str(MANIFEST.parent))
 from receipt_selection import identity, select
 
@@ -30,7 +31,7 @@ DELEGATES = {
 
 
 def selected_label():
-    catalog = json.loads(MANIFEST.read_text())
+    catalog = tomllib.loads(MANIFEST.read_text(encoding='utf-8'))
     return select(PREFIX, catalog['direct-candidate']['receipt']['inventory'])
 
 

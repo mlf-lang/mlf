@@ -4,7 +4,6 @@ import tomllib
 import argparse
 import copy
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -87,7 +86,7 @@ class ModularControls(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.manifest = json.loads((SOURCE / 'shared-sources.json').read_text())
+        cls.manifest = tomllib.loads((SOURCE / 'shared-sources.toml').read_text(encoding='utf-8'))
         cls.fixture = SOURCE / 'tools/shared/fixtures/item4/RawBinaryShared.hs'
         cls.rows = M.native_source_closure(SOURCE, cls.fixture, cls.manifest)
 

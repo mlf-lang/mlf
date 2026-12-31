@@ -2,11 +2,12 @@
 """Focused inventory-marker tests; not a replacement for the compiler lexer."""
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+import manifest_toml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -201,7 +202,7 @@ class SourcePrologueTests(unittest.TestCase):
     def test_shared_build_inventory_cannot_claim_a_nested_comment_header(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'shared-sources.json').write_text(json.dumps({
+            (root / 'shared-sources.toml').write_text(manifest_toml.dumps({
                 'format': 1, 'source_syntax': 'shared-haskell-v1',
                 'modules': [{'module': 'Fake', 'path': 'Example.hs'}],
             }))
@@ -223,7 +224,7 @@ class SourcePrologueTests(unittest.TestCase):
     def test_build_inventory_rejects_comment_only_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'shared-sources.json').write_text(json.dumps({
+            (root / 'shared-sources.toml').write_text(manifest_toml.dumps({
                 'format': 1, 'source_syntax': 'shared-haskell-v1',
                 'modules': [{'module': 'Example', 'path': 'Example.hs'}],
             }))

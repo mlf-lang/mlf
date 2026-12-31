@@ -2,6 +2,7 @@
 """Independent controls for slot supplies, rank views and integer state stores."""
 from pathlib import Path
 import argparse, json, os, signal, sys, types, traceback
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
@@ -69,10 +70,10 @@ def qualify(a, out, record, save):
     literal = (ROOT/'bootstrap/MLF/BuiltinPreludeData.hs').read_bytes()
     H.require(literal.count(b'builtin-source-v1:') == 1 and literal.count(identity.encode()) == 1,
         'regenerate the canonical builtin before qualifying the changed source closure')
-    manifest = H.load(ROOT/'shared-sources.json')
+    manifest = tomllib.loads((ROOT/'shared-sources.toml').read_text(encoding='utf-8'))
     inputs = [ROOT/x['path'] for x in manifest['modules']]
     inputs += list((ROOT/'host/ghc').rglob('*.hs')) + list(controls.iterdir())
-    inputs += [Path(__file__), hp, direct_path, identity_helper, ROOT/'shared-sources.json', ROOT/'tools/testing/receipt_selection.py']
+    inputs += [Path(__file__), hp, direct_path, identity_helper, ROOT/'shared-sources.toml', ROOT/'tools/testing/receipt_selection.py']
     pins = {str(f):H.sha(f) for f in inputs if f.is_file()}
     limits = dict(address_space_per_process_bytes=6*1024**3, disk_free_floor_bytes=5*1024**3,
         host_available_floor_bytes=3*1024**3, process_tree_rss_bytes=5*1024**3,

@@ -2,7 +2,7 @@
 
 Sources come from Benchmarks Game revision
 `40296663ed350d5fe4a6ab5e367bab61cb77c219`. Original files, exact patches,
-Git blob IDs, URLs and SHA256 hashes are retained in the [manifest](../manifest.json).
+Git blob IDs, URLs and SHA256 hashes are retained in the [manifest](../manifest.toml).
 The shared [BSD license](../LICENSE.BenchmarksGame) applies.
 
 - C: Greg Buchholz's `mandelbrot-gcc-2`, the scalar sequential implementation.

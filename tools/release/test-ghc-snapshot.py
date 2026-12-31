@@ -197,7 +197,7 @@ class SnapshotTests(unittest.TestCase):
                 'source_syntax': 'shared-haskell-v1', 'builtin_interface': 'bi',
                 'frontend_semantics': 'fs', 'manifest_sha256': manifest_sha,
                 'build_driver': {'path': str(root_dir / 'tools/shared/build.py'), 'sha256': driver_sha},
-                'configuration_inputs': {'shared-sources.json': {'path': str(root_dir / 'shared-sources.json'), 'sha256': cfg_sha}},
+                'configuration_inputs': {'shared-sources.toml': {'path': str(root_dir / 'shared-sources.toml'), 'sha256': cfg_sha}},
                 'host_inputs': {'host/ghc/MLF/Primitive.hs': {'path': str(root_dir / 'host/ghc/MLF/Primitive.hs'), 'sha256': host_sha}},
                 'prepared_verification': {'kind': prepared_kind},
             }
@@ -275,7 +275,7 @@ class SnapshotTests(unittest.TestCase):
                 'source_syntax': 'shared-haskell-v1', 'builtin_interface': 'bi',
                 'frontend_semantics': 'fs', 'manifest_sha256': manifest_sha,
                 'build_driver': {'path': str(root_dir / 'tools/shared/build.py'), 'sha256': driver_sha},
-                'configuration_inputs': {'shared-sources.json': {'path': str(root_dir / 'shared-sources.json'), 'sha256': cfg_sha}},
+                'configuration_inputs': {'shared-sources.toml': {'path': str(root_dir / 'shared-sources.toml'), 'sha256': cfg_sha}},
                 'host_inputs': {'host/ghc/MLF/Primitive.hs': {'path': str(root_dir / 'host/ghc/MLF/Primitive.hs'), 'sha256': host_sha}},
                 'prepared_verification': empty_prepared if prepared is None else prepared,
             }

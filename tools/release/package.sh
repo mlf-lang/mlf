@@ -240,7 +240,7 @@ jq -e --arg hash "$compiler_hash" --arg backend "$backend" '
 ' "$build/compiler-tests/self-host/verification.json" >/dev/null
 jq -e '.parity.cases == 7086 and .parity.source_compilations == 7075 and .parity.shared_source_cases == 11 and .parity.runtime_executions == 160' "$build/compiler-tests/parity/verification.json" >/dev/null
 if [ "$backends_sharded" -eq 1 ]; then
-  tools/release/verify-backends-evidence.sh --backend="$backend" "$build/compiler-tests" tests/test-catalog.json
+  tools/release/verify-backends-evidence.sh --backend="$backend" "$build/compiler-tests" tests/test-catalog.toml
 else
   jq -e '(.backend // "llvm") == "llvm" and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .backend_names == ["interpreter","llvm"] and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
 fi

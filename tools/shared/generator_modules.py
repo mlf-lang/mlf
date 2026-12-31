@@ -11,6 +11,7 @@ import platform
 import runpy
 import shutil
 import subprocess
+import tomllib
 
 
 def require(condition, message):
@@ -59,7 +60,7 @@ def inventory(job):
     """Enumerate a fresh compiler output, never a list of paths from a receipt."""
     root = job / "sources"
     base = job / "build/generate-prepared-libraries-objects"
-    manifest = json.loads((root / "shared-sources.json").read_bytes())
+    manifest = tomllib.loads((root / "shared-sources.toml").read_text(encoding='utf-8'))
     sources = {row["module"]: row["path"] for row in manifest["modules"]}
     for name in ("MLF.Primitive", "MLF.Host.IO", "MLF.Host.Base", "MLF.Host.Async"):
         sources[name] = "host/ghc/" + name.replace(".", "/") + ".hs"
@@ -98,7 +99,7 @@ def seed(job, first, destination, ghc, cc):
     # Compare the receipt to caller-selected tools before probing either executable.
     ghc, cc = ghc.resolve(strict=True), cc.resolve(strict=True)
     canonical = runpy.run_path(str(root / "tools/shared/verify_prepared_libraries.py"))
-    expected = canonical["producer_commands"](root, job, json.loads((root / "shared-sources.json").read_bytes()),
+    expected = canonical["producer_commands"](root, job, tomllib.loads((root / "shared-sources.toml").read_text(encoding='utf-8')),
                                               str(ghc), str(cc), first["ghc_jobs"])
     require(len(rows) == len(expected) and argv == expected and all(r["exit_code"] == 0 for r in rows),
             "noncanonical producer")

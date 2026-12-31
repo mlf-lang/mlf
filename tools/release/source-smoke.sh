@@ -10,7 +10,7 @@ sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
 source_extension=emlf
 mode=interpreted-checkout-source
 producer_receipt=
-if [ -f shared-sources.json ] && [ -z "${MLF_SOURCE_SMOKE_RUNNER:-}" ] &&
+if [ -f shared-sources.toml ] && [ -z "${MLF_SOURCE_SMOKE_RUNNER:-}" ] &&
    [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
   hosted=${MLF_GHC_BUILD_DIR:-"$build/ghc"}
   if [ -z "${MLF_GHC_BUILD_DIR:-}" ]; then
@@ -22,13 +22,14 @@ fi
 if [ -n "${MLF_SOURCE_SMOKE_RUNNER:-}" ]; then
   # The fast CI route executes the same maintained smoke module compiled
   # directly by GHC. Authenticate its full raw-source build before running it.
-  test -f "$PWD/shared-sources.json"
+  test -f "$PWD/shared-sources.toml"
   seed=$(cd -- "$(dirname -- "$MLF_SOURCE_SMOKE_RUNNER")" && pwd)/$(basename -- "$MLF_SOURCE_SMOKE_RUNNER")
   producer_receipt=${MLF_SOURCE_SMOKE_RECEIPT:?direct shared-source build receipt required}
   test -x "$seed"
-  jq -e --arg runner "$seed" --arg binary "$(sha256 "$seed")" \
-    --arg manifest_hash "$(sha256 shared-sources.json)" --arg root "$PWD/" \
-    --slurpfile manifest_file shared-sources.json '
+  python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < shared-sources.toml |
+    jq -e --arg runner "$seed" --arg binary "$(sha256 "$seed")" \
+    --arg manifest_hash "$(sha256 shared-sources.toml)" --arg root "$PWD/" \
+    --slurpfile manifest_file /dev/stdin '
     . as $receipt | $manifest_file[0] as $manifest |
     .complete == true and .typecheck_only == false and .producer_host == "GHC" and
     .implementation_identity == "MLF/shared-haskell-v1 GHC" and .ghc.version == "9.14.1" and
@@ -59,7 +60,7 @@ if [ -n "${MLF_SOURCE_SMOKE_RUNNER:-}" ]; then
 else
   seed=${MLF_COMPILER:?verified native seed compiler required}
   test -x "$seed"
-  if [ -f "$PWD/shared-sources.json" ]; then
+  if [ -f "$PWD/shared-sources.toml" ]; then
     identity=$("$seed" --implementation-identity 2>/dev/null) || identity=
     case "$identity" in
       'MLF/shared-haskell-v1 native-MLF'|'MLF/shared-haskell-v1 GHC') ;;

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import test_item4_contracts as contract
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = {'pattern-do': 'PatternDo.hs', 'source': 'SourceSemantics.hs',
@@ -60,7 +61,7 @@ def main():
     driver = str(Path(__file__).resolve().relative_to(ROOT))
     before[driver] = contract.sha(__file__)
     fixture = 'tools/shared/fixtures/item4/' + FIXTURES[args.suite]
-    closure = {driver, 'tools/shared/test_item4_contracts.py', 'shared-sources.json',
+    closure = {driver, 'tools/shared/test_item4_contracts.py', 'shared-sources.toml',
                fixture, 'host/ghc/cbits/host.c', 'runtime/mlf_process_supervisor.c'}
     closure.update(k for k in before if k.startswith('runtime/') and k.endswith('.h'))
     receipt = {'scope': 'focused-item4-optimized-' + args.suite,
@@ -107,7 +108,7 @@ def main():
         for tool in [ghc, lib.parent / 'bin/ghc-9.14.1', lib / 'settings',
                      Path(shutil.which('cc')).resolve()]:
             receipt['tools'][str(tool)] = contract.sha(tool)
-        manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+        manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
         objects, cbits = out / 'objects', out / 'cbits'
         objects.mkdir()
         cbits.mkdir()

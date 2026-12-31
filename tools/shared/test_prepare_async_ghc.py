@@ -199,7 +199,7 @@ class Preparation(unittest.TestCase):
 
     def test_real_authentication_rejects_partial_and_wrong_host_receipts(self):
         self.output.mkdir()
-        (self.root / 'shared-sources.json').write_text('{}')
+        (self.root / 'shared-sources.toml').write_text('')
         receipt = self.output / 'receipt.json'
         for value in [{'complete': False}, {'complete': True, 'typecheck_only': True},
                       {'complete': True, 'typecheck_only': False, 'producer_host': 'native-MLF'}]:

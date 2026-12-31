@@ -6,7 +6,7 @@ scripts that repeatedly reconstructed them, are archived at commit
 current benchmark gate.
 
 Current workload sources, upstream provenance, explicit adaptations and input
-hashes remain in `benchmarks/manifest.json`. The native benchmark campaign
+hashes remain in `benchmarks/manifest.toml`. The native benchmark campaign
 still checks execution results and the retained timing-report contract.
 
 See [historical infrastructure retirement](../../docs/testing-history-retirement.md)

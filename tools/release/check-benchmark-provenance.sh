@@ -5,7 +5,6 @@ cd -- "$(dirname -- "$0")/../.."
 if [ "${1:-}" = --framework-list ]; then
   exec python3 -B tools/release/benchmark_provenance_cases.py --framework-list
 fi
-manifest=benchmarks/manifest.json
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 framework=false
 work=
@@ -41,6 +40,12 @@ check() {
 }
 trap finish EXIT
 
+mkdir -p .mlf-build
+temporary=$(mktemp -d "$PWD/.mlf-build/benchmark-provenance.XXXXXX")
+case "$temporary" in "$PWD"/.mlf-build/benchmark-provenance.*) work=$temporary ;; *) exit 1 ;; esac
+manifest="$work/manifest.json"
+python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < benchmarks/manifest.toml > "$manifest"
+
 if selected manifest; then
   start manifest
   jq -e '
@@ -57,9 +62,6 @@ if selected manifest; then
   pass
 fi
 
-mkdir -p .mlf-build
-temporary=$(mktemp -d "$PWD/.mlf-build/benchmark-provenance.XXXXXX")
-case "$temporary" in "$PWD"/.mlf-build/benchmark-provenance.*) work=$temporary ;; *) exit 1 ;; esac
 if selected pinned-inputs; then
   start pinned-inputs
   jq -r '.pinned_sha256 | to_entries[] | "\(.value)  \(.key)"' "$manifest" > "$work/SHA256SUMS"

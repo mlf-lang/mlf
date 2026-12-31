@@ -3,7 +3,6 @@
 python3 -B tools/shared/test_traversal_stack.py --build-receipt .mlf-build/shared-ghc/receipt.json
 """
 import argparse
-import json
 import os
 from pathlib import Path
 import resource
@@ -13,6 +12,7 @@ import tempfile
 
 import manifest_toml
 from test_direct import authenticate_build
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,7 +43,7 @@ def build(work, tools, ghc):
         subprocess.run(args, cwd=work, timeout=1200, check=True)
 
     runtime = ROOT / 'runtime'
-    roots = json.loads((ROOT / 'shared-sources.json').read_bytes())['source_roots']
+    roots = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))['source_roots']
     # GHC can place C objects beside its inputs. Compile only private copies.
     cbits = [ROOT / 'host/ghc/cbits/host.c', runtime / 'mlf_process_supervisor.c']
     copies = [shutil.copyfile(src, work / src.name) for src in cbits]

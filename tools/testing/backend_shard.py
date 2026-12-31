@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 
 # Weights are elapsed wall seconds from GitHub-hosted GHC O2 run 47658640088
@@ -401,7 +402,7 @@ def main():
         raise ValueError("--jobs must be between 1 and 8")
     backend = args.backend if args.backend is not None else (os.environ.get("MLF_BACKEND") or "llvm")
     backends_for(backend)
-    catalog = json.loads(Path("tests/test-catalog.json").read_text())
+    catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
     families = [family for family in catalog["families"] if family["unit"] == "backends"]
     inventory = case_inventory(families)
     if len(inventory) != 541 or sum(count for _, count in inventory.values()) != 599:

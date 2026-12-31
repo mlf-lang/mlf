@@ -9,6 +9,7 @@ import qualified Package.Benchmark as B
 import qualified Package.Build as Build
 import qualified Package.RuntimeLibs as RuntimeLibs
 import qualified Package.Verification as V
+import qualified Package.Toml as Toml
 
 data BenchRuntime = FreshRuntime String String | ArchiveRuntime String String String [String] J.Json
 data RuntimeSelection = RuntimeSelection BenchRuntime String String [String] J.Json
@@ -262,7 +263,7 @@ main = do
    O.require (n >= 3 && remInt n 2 == 1) "use an odd number of samples, at least three"
    let report = directory ++ "/results.json"
    J.write report (row (one (pair "status" (J.str "running"))))
-   manifest <- J.read "benchmarks/manifest.json"
+   manifest <- Toml.read "benchmarks/manifest.toml"
    let chosen = if eqString exact "" then selected else exactWorkloads
    let workloads = S.filter (\work -> S.null chosen || S.elem eqString (V.text "name" work) chosen) (V.array "workloads" manifest)
    O.require (S.not checkOnly || S.not (eqString exact "") || S.eqList eqString (S.sortBy compareString (S.map (V.text "name") workloads)) (S.sortBy compareString V.workloads)) "check-only requires the complete canonical workload inventory"
@@ -318,9 +319,9 @@ main = do
    if S.any usesFasta workloads
      then O.run "" (clang : S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator")))
      else return ()
-   let files = S.append (candidate : clang : O.words "benchmarks/manifest.json tools/bench/Main.emlf") (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
+   let files = S.append (candidate : clang : O.words "benchmarks/manifest.toml tools/bench/Main.emlf") (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
    runner <- getExecutablePath
-   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gmpIdentity)) (J.items (J.get "libraries" gmpIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-package-core/Package/RuntimeLibs.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf.toml")
+   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gmpIdentity)) (J.items (J.get "libraries" gmpIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-package-core/Package/RuntimeLibs.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/Toml.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf.toml")
    runtimeInputs <- runtimeFiles runtime
    let extraFiles = S.append extraArchiveFiles (S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads)))
    fingerprints <- S.mapM (\path -> do { hash <- fileDigest path; return (path, hash) }) (S.nubBy eqString (S.append extraFiles (S.append files dependencies)))

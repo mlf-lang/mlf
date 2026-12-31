@@ -112,9 +112,9 @@ class ManifestParity(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix='mlf-parity-control-')
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
-        manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+        manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
         paths = {x['path'] for x in manifest['modules']} | set(manifest['host_only'])
-        paths |= {'shared-sources.json', 'mlf-shared.cabal', 'mlf.toml',
+        paths |= {'shared-sources.toml', 'mlf-shared.cabal', 'mlf.toml',
                   'bootstrap/MLF/mlf.toml',
                   'tests/mlf.toml', 'tests/shared/mlf.toml',
                   'testing/mlf.toml', 'testing/tools/mlf.toml'}
@@ -351,7 +351,7 @@ class DirectProducerReceipt(unittest.TestCase):
         manifest['host_only'] = ['host/ghc/MLF/Primitive.hs', 'host/ghc/MLF/Host/Base.hs',
             'host/ghc/MLF/Host/IO.hs', 'host/ghc/MLF/Host/Async.hs', 'runtime/mlf_process_supervisor.c']
         manifest['executables'].append({'name': 'probe', 'module': 'Example'})
-        self.file('shared-sources.json', json.dumps(manifest))
+        self.file('shared-sources.toml', manifest_toml.dumps(manifest))
         modules = {row['module']: self.root / row['path'] for row in manifest['modules']}
         hosts = {name: self.file(path) for name, path in {'MLF.Primitive': 'host/ghc/MLF/Primitive.hs', 'MLF.Host.Base': 'host/ghc/MLF/Host/Base.hs', 'MLF.Host.IO': 'host/ghc/MLF/Host/IO.hs', 'MLF.Host.Async': 'host/ghc/MLF/Host/Async.hs'}.items()}
         runtime = self.file('runtime/mlf_process_supervisor.c')
@@ -365,7 +365,7 @@ class DirectProducerReceipt(unittest.TestCase):
             'implementation_identity': 'MLF/shared-haskell-v1 GHC', 'optimization': '0',
             'flags': ['-fpedantic-bottoms', '-fno-state-hack', '-clear-package-db', '-global-package-db', '-no-user-package-db'], **{x: manifest[x] for x in
                 ['source_syntax', 'frontend_semantics', 'builtin_interface', 'primitive_abi']},
-            'manifest_sha256': direct.sha(self.root / 'shared-sources.json'),
+            'manifest_sha256': direct.sha(self.root / 'shared-sources.toml'),
             'shared_inputs': {name: direct.identified(path) for name, path in modules.items()},
             'resolved_modules': {name: direct.identified(path) for name, path in modules.items()},
             'inferred_shared_interfaces': {name: {'signatures': audit,
@@ -382,7 +382,7 @@ class DirectProducerReceipt(unittest.TestCase):
                                ('build_driver', 'tools/shared/build.py'), ('cabal_manifest', 'mlf-shared.cabal'),
                                ('ghc_settings', 'installed/settings')]:
             self.receipt[name] = direct.identified(self.file(relative))
-        configs = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml',
+        configs = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.toml', 'mlf.toml',
                    'bootstrap/MLF/mlf.toml',
                    'tests/mlf.toml', 'tests/shared/mlf.toml', 'testing/mlf.toml',
                    'testing/tools/mlf.toml']

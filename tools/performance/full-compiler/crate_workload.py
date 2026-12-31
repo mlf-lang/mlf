@@ -4,13 +4,18 @@ import tomllib
 from pathlib import Path
 
 
-# The two historical split endpoints in README.md and the frozen-build gate
+# The two historical split endpoints in README.md and both frozen-build pins
 # predate TOML. Select their input by exact revision, never by probing files.
 HISTORICAL_REVISIONS = frozenset({
     '13751c08c807a64a5790381f4c14bb085f1da888',
     '67261eb15c88d3f88dc1d0906e71467cb5f3a9b3',
     '12661950e73943b1272188d3e59683650ea42fb6',
+    'b58dab38143101ee877f81bdeeb403514900e07a',
 })
+
+
+def shared_sources_name(workload):
+    return 'shared-sources.json' if workload.get('baseline_ref') in HISTORICAL_REVISIONS else 'shared-sources.toml'
 
 
 def manifest_name(workload):

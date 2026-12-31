@@ -55,7 +55,7 @@ def applications(args):
     if args.check_only and args.workload:
         raise SystemExit('--check-only runs all application workloads')
     # mlfpkg run changes to the manifest directory. The native benchmark reads
-    # benchmarks/manifest.json and its pinned workload sources from the repo root.
+    # benchmarks/manifest.toml and its pinned workload sources from the repo root.
     build = [*manager(), '--manifest', 'tools/bench/mlf.toml', '--compiler', candidate,
              '--clang', clang, '--runtime', ROOT / 'runtime/mlf_runtime.c', '--build-dir', args.driver_dir,
              '--timeout', '21600', 'build', '--target', 'bench']

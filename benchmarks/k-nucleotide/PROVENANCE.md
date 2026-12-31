@@ -2,7 +2,7 @@
 
 Sources are extracted from Benchmarks Game revision
 `40296663ed350d5fe4a6ab5e367bab61cb77c219`. Upstream files, exact patches,
-HTML Git blob IDs, URLs and SHA-256 hashes are in the [manifest](../manifest.json).
+HTML Git blob IDs, URLs and SHA-256 hashes are in the [manifest](../manifest.toml).
 The shared [BSD license](../LICENSE.BenchmarksGame) applies to baseline sources.
 The [official description](https://benchmarksgame-team.pages.debian.net/benchmarksgame/description/knucleotide.html)
 requires library hash tables and complete counts for all requested lengths.

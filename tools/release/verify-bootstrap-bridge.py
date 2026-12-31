@@ -331,7 +331,7 @@ def verify(build, producer, expected_backend="llvm"):
         and all(c["cwd"] == str(source) for c in commands),
         "missing cold GHC invocation",
     )
-    modules = {m['module']: m['path'] for m in read(repo/"shared-sources.json")['modules']}
+    modules = {m['module']: m['path'] for m in tomllib.loads((repo/"shared-sources.toml").read_text(encoding='utf-8'))['modules']}
     require(modules.keys() == ghc["shared_inputs"].keys(), "incomplete GHC source inventory")
     for name, rel in modules.items():
         item = ghc["shared_inputs"][name]
@@ -342,7 +342,7 @@ def verify(build, producer, expected_backend="llvm"):
             ghc["ghc"]["version"] == "9.14.1" and ghc["implementation_identity"] == s0["identity"] == GHC and
             s0["receipt"] == path_id(seed/"stage0/receipt.json", orig_seed/"stage0/receipt.json") and
             all(s0["tools"][n] == ghc["outputs"][n] for n in ("emlf","mlfpkg","compiler-tests")) and
-            ghc["manifest_sha256"] == digest(repo/"shared-sources.json") and
+            ghc["manifest_sha256"] == digest(repo/"shared-sources.toml") and
             s1["identity"] == NATIVE and s1["report"] == path_id(seed/"build-report.json", orig_seed/"build-report.json"),
             "invalid current-to-native producer chain")
     require("ncg" not in native, "unexpected external ncg in bootstrap checkpoint")

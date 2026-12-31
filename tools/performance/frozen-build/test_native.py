@@ -289,6 +289,7 @@ class NativeProducerAndArtifacts(unittest.TestCase):
                 self.assertEqual((out / 'lib/Leaf.hs').read_bytes(), leaf.read_bytes())
                 self.assertFalse((source / '.git').exists())
                 projector.source_roots(out, identity['modules'])
+                # compute_workload_tree_sha256 hashes the immutable archive inputs.
                 (source / 'shared-sources.json').write_text('{}')
                 (source / 'host/ghc/app/emlf').mkdir(parents=True)
                 (source / 'host/ghc/app/emlf/Main.hs').write_text('module Main where')

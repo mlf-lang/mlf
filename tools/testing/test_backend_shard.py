@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest import mock
 
@@ -31,7 +32,7 @@ from backend_shard import (
 
 class HostedBackendTests(unittest.TestCase):
     def test_catalog_partition(self):
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         original = case_inventory(families)
         groups = partition(families)
@@ -53,7 +54,7 @@ class HostedBackendTests(unittest.TestCase):
         self.assertEqual(sum(n for _, n in seen.values()), 599)
 
     def test_worker_partition_preserves_catalog_order_and_disjoint_coverage(self):
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         catalog_order = {family["id"]: idx for idx, family in enumerate(families)}
         for shard_group in partition(families):
@@ -198,7 +199,7 @@ class HostedBackendTests(unittest.TestCase):
     def test_family_timing_cli_runs_and_verifies_one_fresh_selection(self):
         root = self.directory
         family = "backends/io-monad-laws"
-        families = json.loads(Path("tests/test-catalog.json").read_text())["families"]
+        families = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))["families"]
         toolset = self._make_fake_toolset(root, [f for f in families if f["id"] == family])
         script = Path(__file__).with_name("time_backend_family.py")
 
@@ -242,7 +243,7 @@ class HostedBackendTests(unittest.TestCase):
                 self.assertTrue((output / "build/selected/backends/compact-gc.cases.jsonl").exists())
 
     def test_parallel_execute_shard_verifies_and_fails_closed(self):
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         shard2 = partition(families)[1]
         expected_pairs = sum(f["evidence"]["rows"] for f in shard2)
@@ -276,7 +277,7 @@ class HostedBackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported backend"):
             backends_for("bogus")
 
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         shard2 = partition(families)[1]
         expected_pairs = sum(f["evidence"]["rows"] for f in shard2)
@@ -303,7 +304,7 @@ class HostedBackendTests(unittest.TestCase):
 
 
     def test_release_four_shard_table_matches_catalog(self):
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         by_id = {family["id"]: family for family in families}
         order = {family["id"]: idx for idx, family in enumerate(families)}
@@ -327,7 +328,7 @@ class HostedBackendTests(unittest.TestCase):
         self.assertEqual((total_cases, total_rows), (541, 599))
 
     def test_verify_backends_evidence_union_and_tamper_guards(self):
-        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        catalog = tomllib.loads(Path("tests/test-catalog.toml").read_text(encoding='utf-8'))
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         by_id = {family["id"]: family for family in families}
         source = Path("tests/Tests/CompilerTests.hs").read_text()
@@ -404,7 +405,7 @@ class HostedBackendTests(unittest.TestCase):
                 (sdir / "verification.json").write_text(json.dumps(ver) + "\n")
 
         script = str(Path("tools/release/verify-backends-evidence.sh").resolve())
-        cat_path = str(Path("tests/test-catalog.json").resolve())
+        cat_path = str(Path("tests/test-catalog.toml").resolve())
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

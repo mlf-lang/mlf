@@ -17,7 +17,7 @@ admission and the independent final target checker remain mandatory.
 Run `prepare.py --library-manifest libraries/mlf-foundation/mlf.toml
 --module Bootstrap.Regex --output NEW_DIRECTORY` after the canonical core,
 literal renderer, and `MLF.PreparedLibraryData` module are registered in
-`shared-sources.json`. Requested module names are generic library roots, never
+`shared-sources.toml`. Requested module names are generic library roots, never
 program or benchmark selectors. Multiple `--module` arguments form one union
 closure. No extra module is included in the resulting registry merely because
 it appears in the library manifest.

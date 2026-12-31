@@ -20,6 +20,27 @@ import run as runner
 
 
 class RunBatchTests(unittest.TestCase):
+    def test_only_the_performance_adapter_reads_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / "catalog.toml"
+            performance = root / "tools/performance/phase1-test-suites.json"
+            performance.parent.mkdir(parents=True)
+            adapter = root / "suite.toml"
+            catalog.write_text('external_adapters = ["suite.toml", "tools/performance/phase1-test-suites.json"]\n')
+            adapter.write_text('[first]\nkind = "exit"\ncommand = ["true"]\nids = ["first/ok"]\n')
+            spec = {"kind": "exit", "command": ["true"], "ids": ["second/ok"]}
+            performance.write_text(json.dumps({"second": spec}))
+            with patch.object(runner, "ROOT", root), patch.object(runner, "CATALOG", catalog):
+                self.assertEqual(list(runner.read_catalog()), ["first", "second"])
+                adapter.write_text(json.dumps({"first": spec}))
+                with self.assertRaises(ValueError):
+                    runner.read_catalog()
+                adapter.unlink()
+                adapter.with_suffix(".json").write_text(json.dumps({"first": spec}))
+                with self.assertRaises(FileNotFoundError):
+                    runner.read_catalog()
+
     def test_batch_executes_suites_in_order_with_single_catalog_load(self):
         catalog = {
             "alpha": {"kind": "exit", "command": ["true"], "ids": ["alpha/ok"]},

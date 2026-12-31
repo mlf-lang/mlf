@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -273,7 +274,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
     def test_external_suites_receipt_contract_reconciles_full_and_exact_runs(self):
         import receipt_adapter
 
-        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        suites = tomllib.loads((run_suite.ROOT / "tests/external-suites.toml").read_text(encoding='utf-8'))
         spec = suites["patricia-controls"]
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
@@ -346,7 +347,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
     def test_suite_filter_selects_stages_records_timings_and_reconciles_receipt(self):
         import receipt_adapter
 
-        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        suites = tomllib.loads((run_suite.ROOT / "tests/external-suites.toml").read_text(encoding='utf-8'))
         spec = suites["patricia-controls"]
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
@@ -398,7 +399,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
     def test_suite_files_schedules_builtin_prerequisite_and_respects_explicit_prefix(self):
         import receipt_adapter
 
-        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        suites = tomllib.loads((run_suite.ROOT / "tests/external-suites.toml").read_text(encoding='utf-8'))
         spec = suites["patricia-controls"]
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
@@ -513,7 +514,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
         canonical_names = [name for name, _, _, _ in stages]
-        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        suites = tomllib.loads((run_suite.ROOT / "tests/external-suites.toml").read_text(encoding='utf-8'))
         spec = suites["patricia-controls"]
         buf = io.StringIO()
         with patch.dict(os.environ, {}, clear=False), patch("sys.stdout", buf):
@@ -1257,7 +1258,7 @@ class PatriciaSuiteRunnerTests(unittest.TestCase):
 
         stages = run_suite.stage_definitions("standalone")
         expected_by_stage = {name: labels for name, _, _, labels in stages}
-        suites = json.loads((run_suite.ROOT / "tests/external-suites.json").read_text(encoding="utf-8"))
+        suites = tomllib.loads((run_suite.ROOT / "tests/external-suites.toml").read_text(encoding='utf-8'))
         spec = suites["patricia-controls"]
         focused_prefix = expected_by_stage["focused"][:2]
         noisy_focused = [focused_prefix[0], focused_prefix[1], "unknown-bogus-check", focused_prefix[0]]

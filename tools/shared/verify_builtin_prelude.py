@@ -15,6 +15,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tomllib
 import types
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,7 +64,7 @@ def native_manifests(root):
 
 
 def configuration_paths(root):
-    return [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.json',
+    return [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.toml',
             *native_manifests(root)]
 
 
@@ -75,7 +76,7 @@ def input_snapshot(root, compiler, generator):
     verifier = identified(__file__)
     require(sha(root / HELPERS[1]) == verifier['sha256'],
             'executing builtin verifier differs from canonical helper')
-    manifest_input = identified(root / 'shared-sources.json')
+    manifest_input = identified(root / 'shared-sources.toml')
     module = types.ModuleType('builtin_source_identity')
     # Execute the pinned source, never a timestamp-selected .pyc from a prior
     # checkout, and do not create bytecode inside an immutable source tree.
@@ -83,7 +84,7 @@ def input_snapshot(root, compiler, generator):
     identity, source_inputs = module.source_identity(root)
     verify_file(helper)
     verify_file(manifest_input)
-    manifest = json.loads((root / 'shared-sources.json').read_text())
+    manifest = tomllib.loads((root / 'shared-sources.toml').read_text(encoding='utf-8'))
     rows = manifest['modules']
     require(len({row['module'] for row in rows}) == len(rows) and
             len({row['path'] for row in rows}) == len(rows), 'duplicate canonical builtin source inventory')

@@ -152,7 +152,8 @@ jq -se --slurpfile inventory "$root/tests/golden/unit-inventory.json" '
 cmp <(jq -cs 'map(select(.event != "start" and .event != "summary"))' \
   "$unit/core-crates.coverage.jsonl" "$unit/core-solver.coverage.jsonl" "$unit/core-language.coverage.jsonl" "$unit/core-modules.coverage.jsonl") \
   <(jq -cs 'map(select(.event != "start" and .event != "summary"))' "$unit/core.coverage.jsonl")
-jq -se --slurpfile catalog "$root/tests/test-catalog.json" '
+python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < "$root/tests/test-catalog.toml" |
+  jq -se --slurpfile catalog /dev/stdin '
   .[0].event == "start" and .[0].scope == "full" and
   .[0].selected == [$catalog[0].families[] | select(.unit == "core") | .id] and
   ([.[] | select(.event == "start")] | length) == 1 and

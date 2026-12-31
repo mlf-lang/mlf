@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 
 BUDGET = 5_500_000_000
@@ -175,7 +176,7 @@ def root_files(build, original, commit, restored, framework_report, backend="llv
     name = "checkpoint-evidence/root-framework.json"
     framework = build / name if restored else framework_report
     receipt = read(framework)
-    spec = read(Path("tools/release/test-suites.json"))[SUITE]
+    spec = tomllib.loads(Path("tools/release/test-suites.toml").read_text(encoding="utf-8"))[SUITE]
     ids = spec["ids"]
     results = [{"id": key, "status": "pass", "observed_exit": 0} for key in ids]
     require(receipt["schema"] == "mlf-external-test-run-v1" and receipt["platform"] == {"system": "Darwin", "machine": "arm64"} and

@@ -68,7 +68,7 @@ def main():
         print('PASS exact disabled registry')
         with changed(data, data.read_bytes() + b'\n'):
             rejects('changed disabled registry', lambda: N.verify(root))
-        (root / 'shared-sources.json').write_text('{"modules": []}')
+        (root / 'shared-sources.toml').write_text('modules = []')
         producer = root / 'tools/experimental/prepared-libraries/GenerateNative.hs'
         producer.parent.mkdir(parents=True)
         producer.write_text('import MLF.PreparedNativeData\n')
@@ -298,7 +298,7 @@ def main():
             tnative = tjob / 'native'
             troot.mkdir(parents=True)
             tnative.mkdir(parents=True)
-            (troot / 'shared-sources.json').write_text(json.dumps({'primitive_abi': 'mlf-primitive-108-v5'}))
+            (troot / 'shared-sources.toml').write_text('primitive_abi = "mlf-primitive-108-v5"')
             dump_req = {'input_identity': '0' * 64, 'source_root': 'libraries'}
             (tjob / 'request.json').write_text(json.dumps(dump_req))
             tmeta = {

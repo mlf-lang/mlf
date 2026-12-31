@@ -23,6 +23,8 @@ SHARED_DIR = ROOT / 'tools/shared'
 if str(SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_DIR))
 
+import manifest_toml
+
 
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -104,7 +106,7 @@ class SharedTransferFixture:
                          ('Tests.IndependentType', 'tests/Tests/IndependentType.hs')]:
             self.write_repo_file(rel, f'module {mod} where\n')
             manifest['modules'].append({'module': mod, 'path': rel})
-        self.write_repo_file('shared-sources.json', json.dumps(manifest))
+        self.write_repo_file('shared-sources.toml', manifest_toml.dumps(manifest))
 
         modules = {row['module']: self.root / row['path'] for row in manifest['modules']}
         hosts = {
@@ -131,7 +133,7 @@ class SharedTransferFixture:
             self.write_repo_file(rel, (ROOT / rel).read_text(encoding='utf-8'))
 
         configs = [
-            'cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml',
+            'cabal.project', 'mlf-shared.cabal', 'shared-sources.toml', 'mlf.toml',
             'bootstrap/MLF/mlf.toml',
             'tests/mlf.toml', 'tests/shared/mlf.toml',
             'testing/mlf.toml', 'testing/tools/mlf.toml',
@@ -251,7 +253,7 @@ class SharedTransferFixture:
                 '-clear-package-db', '-global-package-db', '-no-user-package-db',
             ],
             **{k: manifest[k] for k in ['source_syntax', 'frontend_semantics', 'builtin_interface', 'primitive_abi']},
-            'manifest_sha256': direct.sha(self.root / 'shared-sources.json'),
+            'manifest_sha256': direct.sha(self.root / 'shared-sources.toml'),
             'shared_inputs': {name: direct.identified(path) for name, path in modules.items()},
             'resolved_modules': {name: direct.identified(path) for name, path in modules.items()},
             'inferred_shared_interfaces': {
@@ -427,7 +429,7 @@ class SharedTransferAuthTests(unittest.TestCase):
             ]
             with mock.patch.object(direct, 'ROOT', self.fixture.root), \
                  mock.patch.object(sys, 'argv', argv), \
-                 mock.patch.object(direct, 'ORACLES', ['shared-sources.json'] * 4):
+                 mock.patch.object(direct, 'ORACLES', ['shared-sources.toml'] * 4):
                 direct.main(runner_factory=RecordingRunner)
             self.assertTrue(json.loads((self.fixture.base / 'direct-out/receipt.json').read_text())['complete'])
             self.assertIn('metadata-receipt', [name for name, _ in calls])

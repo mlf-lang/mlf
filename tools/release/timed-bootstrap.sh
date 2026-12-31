@@ -55,14 +55,14 @@ if [ "$saw_build" -eq 0 ]; then
   build=.mlf-build/bootstrap-stage1
 fi
 if [ "$backend" = mlf-ncg ]; then
-  test -f shared-sources.json || { echo 'A shared-source checkout is required for --backend=mlf-ncg.' >&2; exit 2; }
+  test -f shared-sources.toml || { echo 'A shared-source checkout is required for --backend=mlf-ncg.' >&2; exit 2; }
 fi
 backend_args=()
 if [ "$backend" = mlf-ncg ]; then
   backend_args=(--backend=mlf-ncg)
 fi
 if [ "$mode" != whole ]; then
-  test -f shared-sources.json || { echo 'A shared-source checkout is required for a manager checkpoint.' >&2; exit 2; }
+  test -f shared-sources.toml || { echo 'A shared-source checkout is required for a manager checkpoint.' >&2; exit 2; }
   if [ -n "${MLF_COMPILER:-}${MLF_PACKAGE_MANAGER:-}${MLF_GHC_BUILD_DIR:-}${MLF_BUILD_RUNNER:-}" ]; then
     echo 'A manager checkpoint requires the current cold source producer.' >&2; exit 2
   fi
@@ -174,7 +174,7 @@ finish() {
 trap finish EXIT
 if [ "$mode" != --from-manager ]; then release_begin bootstrap/macos/native-bridge; fi
 # Select the transition by source architecture, never by a mutable tool hint.
-if [ -f shared-sources.json ]; then
+if [ -f shared-sources.toml ]; then
   # Measure the native manager rebuild separately from the GHC seed producer.
   if [ "$mode" != --from-manager ]; then
     MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \

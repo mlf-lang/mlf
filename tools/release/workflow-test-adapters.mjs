@@ -1,13 +1,23 @@
 // Project a workflow's registered invocation onto its actual adapter command
 // for the existing argument, guard, and retention controls. Direct framework
 // references can also be asserted on the unprojected workflow.
+import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 
+function readToml(path) {
+  return JSON.parse(execFileSync('python3', ['-c', 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)'], {
+    input: fs.readFileSync(path), encoding: 'utf8',
+  }));
+}
+
 const catalog = new Map();
-const declarations = JSON.parse(fs.readFileSync('tests/test-catalog.json', 'utf8'));
+const declarations = readToml('tests/test-catalog.toml');
 for (const manifest of declarations.external_adapters) {
-  for (const [suite, spec] of Object.entries(JSON.parse(fs.readFileSync(manifest, 'utf8')))) {
+  const suites = manifest === 'tools/performance/phase1-test-suites.json'
+    ? JSON.parse(fs.readFileSync(manifest, 'utf8'))
+    : readToml(manifest);
+  for (const [suite, spec] of Object.entries(suites)) {
     assert.ok(!catalog.has(suite), 'Duplicate registered suite: ' + suite);
     catalog.set(suite, spec);
   }

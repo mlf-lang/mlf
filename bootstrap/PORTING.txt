@@ -14,7 +14,7 @@ and interpreter/LLVM matrices in the compact-GC layout. A self-rebuild alone is
 not sufficient validation. See README.md and ../tests/README.md.
 
 Keep shared .hs modules registered in their package manifest,
-../shared-sources.json and ../mlf-shared.cabal. The formatter-compatibility
+../shared-sources.toml and ../mlf-shared.cabal. The formatter-compatibility
 gate checks the shared library sources with Ormolu. Use .emlf for MLF
 programs, including bootstrap drivers, port fixtures and language examples.
 Give functions in recursive shared binding groups explicit signatures.

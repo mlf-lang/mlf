@@ -1,5 +1,4 @@
 import hashlib
-import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,11 +9,28 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
 import manifest_toml
 
+from crate_workload import HISTORICAL_REVISIONS, read_manifest, shared_sources_name
 from split_run import report_evidence
 from split_workload import partition, prepare, project, source_roots
 
 
 class FrozenWorkload(unittest.TestCase):
+    def test_shared_sources_format_is_bound_to_the_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = {'baseline_ref': 'HEAD'}
+            path = root / shared_sources_name(current)
+            path.write_text('modules = ["current"]\n')
+            for revision in HISTORICAL_REVISIONS:
+                archive = {'baseline_ref': revision}
+                historic = root / shared_sources_name(archive)
+                historic.write_text('{"modules": ["archive"]}')
+                self.assertEqual(read_manifest(historic, archive)['modules'], ['archive'])
+            self.assertEqual(read_manifest(path, current)['modules'], ['current'])
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                read_manifest(root / shared_sources_name(current), current)
+
     def test_project_only_tracked_imports_through_their_packages(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -37,7 +53,7 @@ class FrozenWorkload(unittest.TestCase):
             modules = [{'module': n, 'path': p} for n, p in
                        [('MLF.Entry.Emlf', 'src/MLF/Entry/Emlf.hs'), ('Leaf', 'lib/Leaf.hs'),
                         ('Extra', 'lib/Extra.hs')]]
-            (source / 'shared-sources.json').write_text(json.dumps({'modules': modules}))
+            manifest_toml.write(source / 'shared-sources.toml', {'modules': modules})
 
             def git(*args):
                 return subprocess.check_output(['git', '-C', source, *args], text=True).strip()

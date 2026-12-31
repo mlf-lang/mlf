@@ -3,6 +3,7 @@ import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Tests.Helpers as H
 import qualified Test.Assert as A
 import qualified Test.Case as C
@@ -50,7 +51,7 @@ countTarget catalog name expected = do
 inspect :: A.Test ()
 inspect = do
   root <- A.liftIO (canonicalPath ".")
-  catalog <- A.liftIO (J.read (root ++ "/tests/test-catalog.json"))
+  catalog <- A.liftIO (Toml.read (root ++ "/tests/test-catalog.toml"))
   inventory <- A.liftIO (J.read (root ++ "/tests/golden/unit-inventory.json"))
   S.mapM_ (\(family, entries) -> do
     expected <- catalogLabels catalog family

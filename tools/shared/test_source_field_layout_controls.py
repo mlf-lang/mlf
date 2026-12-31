@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -85,8 +86,8 @@ class InventoryControls(unittest.TestCase):
         gate.verify_inventory(wire())
 
     def test_discovery_and_exact_selection_follow_the_reviewed_inventory(self):
-        manifest = gate.ROOT / 'tools/testing/language-suites.json'
-        spec = json.loads(manifest.read_text(encoding='utf-8'))['source-field-layouts']
+        manifest = gate.ROOT / 'tools/testing/language-suites.toml'
+        spec = tomllib.loads(manifest.read_text(encoding='utf-8'))['source-field-layouts']
         self.assertEqual(spec['prefix'], 'source-field-layouts/')
         self.assertTrue(spec['exact'])
         self.assertEqual(spec['receipt']['inventory'], LABELS)

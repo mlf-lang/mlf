@@ -28,7 +28,7 @@ error phase, and other behavior outside the request.
 Shared modules use two-space nesting. Align sibling declarations and `do`
 statements. Types and modules use `UpperCamelCase`, functions `lowerCamelCase`.
 Mark shared modules `-- mlf:syntax shared-haskell-v1` and register them in
-their package manifest, `shared-sources.json`, and `mlf-shared.cabal`.
+their package manifest, `shared-sources.toml`, and `mlf-shared.cabal`.
 CI compares parse trees after Ormolu formatting. [Formatter check](docs/shared-source/Formatter-Compatibility.md)
 
 ## Testing Guidelines

@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tools/shared/fixtures/item4'
@@ -53,9 +54,9 @@ def sources():
                          ('tools/shared/fixtures/item4', '*')]:
         paths.update(p for p in (ROOT / folder).rglob(glob) if p.is_file()
                      and p.suffix in {'.hs', '.c', '.h'})
-    manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+    manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
     paths.update(ROOT / entry['path'] for entry in manifest['modules'])
-    paths.update([ROOT / 'shared-sources.json', Path(__file__).resolve()])
+    paths.update([ROOT / 'shared-sources.toml', Path(__file__).resolve()])
     return {str(p.relative_to(ROOT)): sha(p) for p in sorted(paths)}
 
 
@@ -152,7 +153,7 @@ def main():
                 raise RuntimeError('cannot identify actual GHC bindist executable: ' + str(actual))
             receipt['tools'][str(actual)] = sha(actual)
             receipt['tools'][str(libdir / 'settings')] = sha(libdir / 'settings')
-            manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+            manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
             fixture = HOST_FIXTURES[args.suite]
             flags = ['-I' + str(ROOT / 'runtime'), '--make', '-j1', '-O0', '-fforce-recomp', '-fpedantic-bottoms', '-fno-state-hack', '-rtsopts',
                      '-package-env', '-', '-no-user-package-db', '-i', '-i' + str(FIXTURES),
@@ -214,7 +215,7 @@ def main():
         receipt.update(status='failed', error=str(exc))
     finally:
         after = sources()
-        closure = {'tools/shared/test_item4_contracts.py', 'shared-sources.json',
+        closure = {'tools/shared/test_item4_contracts.py', 'shared-sources.toml',
                    'runtime/mlf_process_supervisor.c', 'host/ghc/cbits/host.c'}
         closure.update(k for k in before if k.startswith('runtime/') and k.endswith('.h'))
         if args.suite in {'native', 'native-stack', 'native-unit'}:

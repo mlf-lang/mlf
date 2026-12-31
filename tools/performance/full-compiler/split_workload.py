@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
 import manifest_toml
 
-from crate_workload import partition, read_manifest
+from crate_workload import partition, read_manifest, shared_sources_name
 from prepare_workload import freeze
 
 
@@ -40,7 +40,7 @@ def prepare(source, output, revision):
     frozen = freeze(source, revision)
     rows, paths = partition(source, frozen)
     inputs = [str(p.relative_to(source)) for p in paths]
-    inputs += ['shared-sources.json', *[item['relative'] for item in frozen['modules']]]
+    inputs += [shared_sources_name(frozen), *[item['relative'] for item in frozen['modules']]]
     subprocess.run(['git', '-C', source, 'ls-files', '--error-unmatch', '--', *inputs],
                    stdout=subprocess.DEVNULL, check=True)
     subprocess.run(['git', '-C', source, 'diff', '--quiet', revision, '--', *inputs], check=True)

@@ -7,6 +7,7 @@ import sys
 
 from default_stdlib import configuration
 from test_direct import CommandRunner, authenticate_build, sha
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / 'tools/shared/fixtures/OwnerEncodingControls.hs'
@@ -43,8 +44,8 @@ def main():
         producer = authenticate_build(receipt, build / 'bin')
         native = configuration(args.clang)
         record['native_configuration'] = native
-        manifest_path = ROOT / 'shared-sources.json'
-        manifest = json.loads(manifest_path.read_text())
+        manifest_path = ROOT / 'shared-sources.toml'
+        manifest = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
         modules = ['Bootstrap.Separate', 'Bootstrap.NameEncoding']
         sources = [Path(producer['shared_inputs'][name]['path']) for name in modules]
         include_args = [arg for path in manifest['source_roots'] for arg in ['-i', ROOT / path]]

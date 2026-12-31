@@ -13,7 +13,12 @@ Run from the repository root with the current compiler and each shared source
 root except `host/ghc` on its `-i` search path, for example:
 
 ```sh
-emlf $(jq -r '.source_roots[] | select(. != "host/ghc") | "-i " + .' shared-sources.json) \
+emlf $(python3 -c '
+import sys, tomllib
+for root in tomllib.load(sys.stdin.buffer)["source_roots"]:
+    if root != "host/ghc":
+        print("-i", root)
+' < shared-sources.toml) \
   --run tests/recursive-inference/RecursiveInventoryDiscovery.emlf
 ```
 

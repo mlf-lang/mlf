@@ -421,7 +421,7 @@ def main():
             'output overlaps read-only producer')
     sys.dont_write_bytecode = True
     python = regular(Path(sys.executable).resolve(strict=True))
-    source_manifest = regular(source / 'shared-sources.json')
+    source_manifest = regular(source / 'shared-sources.toml')
     native_manifests = [regular(source / 'libraries' / name / 'mlf.toml')
                         for name in sorted(NATIVE_LIBRARIES)]
     runtime = regular(source / 'runtime/mlf_runtime.c')
@@ -496,7 +496,7 @@ def main():
         if 'shared-native' in necessary:
             record['dependency_parser_controls'] = dependency_parser_controls()
         producer = td.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
-        manifest = json.loads(source_manifest.read_text())
+        manifest = tomllib.loads(source_manifest.read_text(encoding='utf-8'))
         require(manifest['primitive_abi'] == 'mlf-primitive-158-v14' and
                 manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/21',
                 'this finite suite requires the byte stream primitive ABI')

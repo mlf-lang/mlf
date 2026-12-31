@@ -1,7 +1,7 @@
 # spectral-norm
 
 Sources are pinned at Benchmarks Game revision
-`40296663ed350d5fe4a6ab5e367bab61cb77c219`. The [manifest](../manifest.json)
+`40296663ed350d5fe4a6ab5e367bab61cb77c219`. The [manifest](../manifest.toml)
 records original Git blob IDs, URLs, build sources and SHA256 hashes;
 the shared [BSD license](../LICENSE.BenchmarksGame) applies.
 

@@ -64,8 +64,8 @@ class FakeMainAdmission(unittest.TestCase):
             for source in [host, supervisor]:
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_text('/* no local includes in this fake transport */\n')
-            manifest = root/'shared-sources.json'
-            manifest.write_text('{"source_roots":["libraries","tests/shared","host/ghc"]}')
+            manifest = root/'shared-sources.toml'
+            manifest.write_text('source_roots = ["libraries", "tests/shared", "host/ghc"]')
             tools = {}
             for name in ['ghc', 'cc']:
                 path = root/name
@@ -92,7 +92,7 @@ class FakeMainAdmission(unittest.TestCase):
                           '-global-package-db','-no-user-package-db','-hide-all-packages'],
                 'shared_inputs': {'Bootstrap.ClassDemand': item(implementation, 'implementation')},
                 'host_inputs': {str(p.relative_to(root)): item(p) for p in [host,supervisor]},
-                'configuration_inputs': {'shared-sources.json':item(manifest)}, 'object_inputs': objects,
+                'configuration_inputs': {'shared-sources.toml':item(manifest)}, 'object_inputs': objects,
                 'toolchain': {'files': {}}, 'installed_dependencies': {'files': {}},
             }
             if change:

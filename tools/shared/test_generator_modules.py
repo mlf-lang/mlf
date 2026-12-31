@@ -1,11 +1,12 @@
 """Black-box eligibility and failure controls for intra-install GHC reuse."""
 import importlib.util
-import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 from unittest import mock
+
+import manifest_toml
 
 HERE = Path(__file__).resolve().parent
 
@@ -33,7 +34,7 @@ class HandoffTests(unittest.TestCase):
         self.dest.mkdir(parents=True)
         self.manifest = {"source_roots": ["libraries"],
                          "modules": [{"module": "Example.Pair", "path": "libraries/Example/Pair.hs"}]}
-        self.write(self.root / "shared-sources.json", json.dumps(self.manifest))
+        self.write(self.root / "shared-sources.toml", manifest_toml.dumps(self.manifest))
         self.write(self.root / "libraries/Example/Pair.hs", "module Example.Pair where")
         self.write(self.root / "host/ghc/MLF/Primitive.hs", "module MLF.Primitive where")
         for name in ["Example/Pair", "MLF/Primitive", "Main"]:

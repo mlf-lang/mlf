@@ -66,7 +66,7 @@ git fetch origin
 git worktree add --no-track -b "$WORK_BRANCH" "$WORKTREE" origin/codex/issue-37-declid-migration
 ```
 
-执行命令时从仓库根目录出发。分别从固定起点和候选建立独立安装，`BEFORE`、`AFTER` 指向其绝对路径，`OUT` 是新的证据目录。新增 shared 模块时核对 `shared-sources.json`、`mlf-shared.cabal` 和所属包 manifest。修改 builtin 生成闭包后重新生成 literal 并校验来源，最后用包管理器刷新 `mlf.lock`。[构建约定](../CONTRIBUTING.md) · [安装流程](../tools/shared/prepared-build.md)
+执行命令时从仓库根目录出发。分别从固定起点和候选建立独立安装，`BEFORE`、`AFTER` 指向其绝对路径，`OUT` 是新的证据目录。新增 shared 模块时核对 `shared-sources.toml`、`mlf-shared.cabal` 和所属包 manifest。修改 builtin 生成闭包后重新生成 literal 并校验来源，最后用包管理器刷新 `mlf.lock`。[构建约定](../CONTRIBUTING.md) · [安装流程](../tools/shared/prepared-build.md)
 
 ```sh
 # 在两个 checkout 分别执行，各自使用新的 INSTALL 路径

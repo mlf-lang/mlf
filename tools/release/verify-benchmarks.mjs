@@ -1,5 +1,6 @@
 // Fail closed on incomplete/filtered runs, weakened limits, stale inputs,
 // missing measurement telemetry or an inconsistent native performance verdict.
+import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -376,7 +377,10 @@ function main() {
   const runtimes = {
     mlf: fs.realpathSync('runtime/mlf_runtime.c'),
   };
-  verify(report, JSON.parse(fs.readFileSync(manifestFile)), runtimes);
+  const manifest = execFileSync('python3', ['-c', 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)'], {
+    input: fs.readFileSync(manifestFile), encoding: 'utf8',
+  });
+  verify(report, JSON.parse(manifest), runtimes);
   for (const file of [candidate, clang]) assert.equal(report.fingerprints[fs.realpathSync(file)], hash(file));
   for (const [file, digest] of Object.entries(report.fingerprints)) assert.equal(hash(file), digest, `changed benchmark input: ${file}`);
   if (report.runtime_mode === 'precompiled-archive') {

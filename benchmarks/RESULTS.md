@@ -386,7 +386,7 @@ Median sum of nine fresh compilations: **4.906 s** for MLF and
 ## Stage 2 runtime
 
 Wall-clock medians in seconds, including startup, input, output, GC and exit.
-Inputs, flags and independent oracles are in the [manifest](manifest.json)
+Inputs, flags and independent oracles are in the [manifest](manifest.toml)
 and [methodology](README.md). FASTA input generation is outside timing;
 reading the resulting stdin bytes is timed.
 

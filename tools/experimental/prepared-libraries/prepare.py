@@ -34,9 +34,9 @@ def main() -> None:
     parser.add_argument("--no-prelude", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    source_manifest = (ROOT / "shared-sources.json").resolve(strict=True)
+    source_manifest = (ROOT / "shared-sources.toml").resolve(strict=True)
     library_manifest = args.library_manifest.resolve(strict=True)
-    source_description = json.loads(source_manifest.read_text())
+    source_description = tomllib.loads(source_manifest.read_text(encoding='utf-8'))
     library_description = tomllib.loads(library_manifest.read_text(encoding='utf-8'))
     if source_description.get("format") != 1 or library_description.get("format") != 1:
         raise ValueError("unsupported source/library manifest format")

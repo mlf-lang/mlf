@@ -229,7 +229,7 @@ def comparison_command(binary, original, formatted, package_args):
 def source_inputs(root, roots, include_pure_emlf=False, exclude_dir=None):
     root_path = Path(root)
     exclude_resolved = Path(exclude_dir).resolve() if exclude_dir is not None else None
-    paths = {root_path / 'shared-sources.json', root_path / 'tools/shared/FormatterCompatibility.hs',
+    paths = {root_path / 'shared-sources.toml', root_path / 'tools/shared/FormatterCompatibility.hs',
              root_path / 'tools/shared/test_formatter_compatibility.py',
              root_path / 'host/ghc/cbits/host.c', root_path / 'runtime/mlf_process_supervisor.c'}
     for directory in roots:
@@ -388,7 +388,7 @@ def main():
         receipt['tools'] = {'ghc': {'path': str(ghc), 'sha256': sha(ghc), 'version': ghc_version,
                                     'actual_path': str(actual_ghc), 'actual_sha256': sha(actual_ghc)},
                             'ormolu': {'path': str(ormolu), 'sha256': sha(ormolu), 'version': formatter_version}}
-        manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+        manifest = tomllib.loads((ROOT / 'shared-sources.toml').read_text(encoding='utf-8'))
         roots = manifest['source_roots']
         if ('host/ghc' not in roots or len(set(roots)) != len(roots)
                 or any(Path(p).is_absolute() or '..' in Path(p).parts

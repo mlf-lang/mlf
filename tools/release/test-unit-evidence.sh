@@ -16,9 +16,10 @@ jq -n --argjson shards "$shards" --arg digest "$(printf '%064d' 7)" \
   '{complete:true,implementation:"MLF",group:"unit",scope:"full",compiler:"/compiler",compiler_sha256:$digest,
     manager:"/manager",manager_sha256:$digest,build_runner_sha256:$digest,
     prepared_suite_targets:{},suite_builds:[],family_reports:{},suites:{core:{aggregate:true,scope:"full",targets:$shards,components:{}}}}' > "$report"
+python3 -c 'import json, sys, tomllib; json.dump(tomllib.load(sys.stdin.buffer), sys.stdout)' < "$root/tests/test-catalog.toml" > "$scratch/catalog.json"
 # Fixture shards partition real catalog metadata. They are synthetic reports;
 # they never claim that the compiler actions ran.
-jq '[.families[] | select(.unit == "core")] | [.[0:9],.[9:18],.[18:26],.[26:35]]' "$root/tests/test-catalog.json" > "$scratch/families.json"
+jq '[.families[] | select(.unit == "core")] | [.[0:9],.[9:18],.[18:26],.[26:35]]' "$scratch/catalog.json" > "$scratch/families.json"
 index=0
 for name in core-crates core-solver core-language core-modules; do
   jq -c --argjson index "$index" '
@@ -70,7 +71,7 @@ jq -cs 'map(select(.event != "start" and .event != "summary")) |
 jq -c '[.families[] | select(.unit=="core") | .id] as $ids |
   [{schema_version:1,unit:"core",event:"start",scope:"full",selected:$ids}] +
   [$ids[] | {schema_version:1,unit:"core",event:"family",id:.,status:"passed"}] +
-  [{schema_version:1,unit:"core",event:"summary",complete:true,families:($ids|length)}] | .[]' "$root/tests/test-catalog.json" > "$unit/core.families.jsonl"
+  [{schema_version:1,unit:"core",event:"summary",complete:true,families:($ids|length)}] | .[]' "$scratch/catalog.json" > "$unit/core.families.jsonl"
 for name in core core-crates core-solver core-language core-modules; do
   printf 'synthetic %s fixture\n' "$name" > "$unit/$name.log"
   scope=partial; test "$name" != core || scope=full

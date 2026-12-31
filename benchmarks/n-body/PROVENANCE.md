@@ -2,7 +2,7 @@
 
 The baseline revision is `40296663ed350d5fe4a6ab5e367bab61cb77c219` of the
 Benchmarks Game repository. Original files, Git blob identities, URLs and SHA256
-hashes are pinned in [the manifest](../manifest.json); the shared
+hashes are pinned in [the manifest](../manifest.toml); the shared
 [BSD license](../LICENSE.BenchmarksGame) applies.
 
 - C: Christoph Bauer's `nbody-gcc-1`, unchanged.

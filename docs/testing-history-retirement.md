@@ -71,7 +71,7 @@ frontend-produced IO terms.
 `BinaryP2WriterControls.hs`, `API.md` and `WIRE.md`: these still support current
 semantic and binary compatibility checks. The rest of that directory's old
 source-transition machinery has been removed. Current benchmark sources and
-upstream adaptations remain pinned by `benchmarks/manifest.json`; obsolete
+upstream adaptations remain pinned by `benchmarks/manifest.toml`; obsolete
 historical transition manifests are no longer benchmark inputs.
 
 The full-compiler timing-analysis tests and current source-manifest checker
