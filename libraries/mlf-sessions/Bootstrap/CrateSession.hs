@@ -5002,9 +5002,17 @@ installModulePrelude (OutputGuard _ locks checked outputs slot) files output spe
 moduleInputs files spec rows =
   append files (append (map snd (Crate.specSources spec)) (concatMap (compose dependencyFiles fst) rows))
 
-moduleKey context resolved dependencies =
+-- The logical fingerprint sorts instances. Evidence binders depend on
+-- their actual positions, including positions across transitive imports.
+-- Keep that order in the private key so even a missing old graph cannot
+-- authorize a header-only reseal after a permutation.
+instanceOrder iface = map fst (Artifact.crateInstances iface)
+
+moduleKey context resolved interfaces dependencies =
   let location (AM.Dependency pkg semantic path digest) = Separate.pack [pkg,semantic,path,digest]
-   in Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies)]
+      order iface = Separate.pack (instanceOrder iface)
+   in Separate.pack [context,Crate.canonicalSpec resolved,Separate.pack (map location dependencies),
+                     Separate.pack (map order interfaces)]
 
 -- We still parse the spec and source and load the entire closure on an
 -- exact hit. Bind the actual parser inputs, including their spellings,
@@ -5015,7 +5023,7 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
   dependencies <- physicalRows memo pins rows
   let contextWith values = Separate.pack ["MLF-MODULES-3",ruleFields rules,localWith local values]
       context = contextWith inputs
-      expected = moduleKey context resolved dependencies
+      expected = moduleKey context resolved (map (compose fst snd) rows) dependencies
       providers = M.fromList compareString (map (\(path,(iface,hash)) -> (Artifact.crateId iface,(path,hash))) rows)
       edges = concatMap (\(_,(iface,_)) -> Artifact.crateDependencies iface) rows
       checkBuiltin = if implicit then do
@@ -5050,12 +5058,13 @@ moduleSnapshot guard plan rules file output raw stamps original resolved rows me
 -- same path and package. Failure to recover the old closure is a miss.
 data Prior = Prior String String Artifact.CrateInterface ArtifactGraph.Summary
 
+providerInterface ((iface,_),_,_) = iface
+
 previousModule history prefix budget name paths ci co providers matches = AP.attempt (do
   pin <- byteArrayDigest ci
   pending <- AP.snapshot budget ci pin name >>= AP.need
   let AP.Metadata actual saved _ _ _ = AP.pendingMetadata pending
-  permitted <- matches saved
-  Transaction.check (permitted && eqString actual name && length saved == length providers) Cut.invalid
+  Transaction.check (eqString actual name && length saved == length providers) Cut.invalid
   known <- stToIO (readSTArray history 0)
   let recover (old@(AM.Dependency pkg logical path digest),now@(_,AM.Dependency p stamp file current,summary)) = do
         ensure (eqString pkg p && eqString path file) Cut.invalid
@@ -5070,14 +5079,17 @@ previousModule history prefix budget name paths ci co providers matches = AP.att
                 ensure (eqString previous digest && eqString before logical && eqString pkg (Artifact.crateId iface)) Cut.invalid
                 Right (Artifact.dependencyContract iface,old,Just prior)
               Nothing -> Left Cut.invalid
-      changed (AM.Dependency _ logical _ _,(_,AM.Dependency _ stamp _ _,_)) = not (eqString logical stamp)
-      aligned = zip saved providers
-  previous <- AP.need (traverseEither recover aligned)
+      changed (((before,_),AM.Dependency _ logical _ old,_),((after,_),AM.Dependency _ stamp _ new,_)) =
+        not (eqString logical stamp) ||
+        (not (eqString old new) && not (eqList eqString (instanceOrder before) (instanceOrder after)))
+  previous <- AP.need (traverseEither recover (zip saved providers))
+  permitted <- matches (map providerInterface previous) saved
+  Transaction.check permitted Cut.invalid
   (iface,_,summary) <- ArtifactGraph.restorePending pending co name paths previous
   logical <- ArtifactGraph.logicalDigest iface
   let next = M.insert compareString (prefix ++ ".mlfci") (Prior pin logical iface summary) known
   seq next (stToIO (writeSTArray history 0 next))
-  ioReturn (previous,logical,any changed aligned,pending))
+  ioReturn (previous,logical,any changed (zip previous providers),pending))
 
 -- Recover class identities from the same resolved bindings as the file
 -- checker. A dictionary type is not necessarily a source class spelling.
@@ -5420,8 +5432,8 @@ recoverChanged :: ModuleRecovery -> String -> (String,String) -> ([Crate.SourceI
 recoverChanged state@(ModuleRecovery (ModuleContext (ModuleRun _ _ _ _ history) spec _ _ _ _ _ _) _ _ _ _ prefix _ _ _ _ sourceInputs budget providers ci co _ _) prior (origin,key) saved@(_,dirty,proofs) witness charges = do
   let name = specIdentity spec
       paths = specDependencies spec
-      matches previous = do
-        digest <- generationDigest (moduleKey prior spec previous)
+      matches interfaces previous = do
+        digest <- generationDigest (moduleKey prior spec interfaces previous)
         context <- generationDigest prior
         ioReturn (eqString digest key && eqString context origin)
   previous <- previousModule history prefix budget name paths ci co providers matches
@@ -5429,7 +5441,7 @@ recoverChanged state@(ModuleRecovery (ModuleContext (ModuleRun _ _ _ _ history) 
     Right (historical,logical,True,pending) ->
       publishRelay state pending saved historical logical witness charges
     _ -> do
-      candidate <- ArtifactGraph.resealStep budget ci name providers matches
+      candidate <- ArtifactGraph.resealStep budget ci name providers (matches (map providerInterface providers))
       case candidate of
         Left _ -> missingModule "no-exact-generation"
         Right (changed,bytes) ->

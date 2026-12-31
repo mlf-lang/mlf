@@ -2783,33 +2783,29 @@ updateParameterInventory scope initial seen params ids = case ids of
                   Nothing -> params
              in seq nextSeen (seq nextParams (updateParameterInventory scope initial nextSeen nextParams rest))
 
--- This is the single adapter for the three indexed evidence paths.
--- The ordinary query graph has no per-attempt module receipt. Keep its
--- resolver shared and its observer off. The direct checker returns a
--- private accumulator only on success. Recursive solver and lowering
--- events are still unavailable, so root observations remain conservative.
+-- All indexed paths use the same candidate order and resolver. Build
+-- the reachability index only for a managed finish batch with requests.
 indexedEvidence make env candidates =
   make
     (Open.dataEnvironment env)
     M.empty
     (map Boundary.candidateTriple candidates)
 
--- Keep the state with this attempt. The observer-enabled inference
--- entry points will also supply the initial state of the finish pass.
 observeIndexed run declarations givens candidates =
   let resolve = Evidence.indexedResolver declarations givens candidates
-   in \queries goal ->
-        let next = case run of
-              Nothing -> queries
-              Just _ -> Cut.observeGoal goal queries
-         in (next,resolve goal)
+   in case run of
+        Nothing -> \queries goal -> (queries,resolve goal)
+        Just _ ->
+          let index = Evidence.buildClassReachIndex candidates
+           in \queries goal -> case Evidence.observeClassResolution index resolve goal of
+                (result,summary) -> (Cut.combine queries (Cut.observed summary),result)
 
 resolveRequestsDirect trial env slots batch =
   mapEither fst (resolveObservedRequests Nothing trial env slots batch)
 
 resolveObservedRequests run trial env slots (Boundary.RequestBatch candidates requests) =
   case requests of
-    [] -> Right ([],Cut.unknownQueries)
+    [] -> Right ([],Cut.noQueries)
     _ -> case evidenceNames slots candidates of
       Left e -> Left e
       Right _ ->
@@ -2823,9 +2819,26 @@ resolveObservedRequests run trial env slots (Boundary.RequestBatch candidates re
                       Left (Evidence.NoEntailment _) -> proceed Nothing
                       Left (Evidence.InvalidEvidence message) -> if trial then proceed Nothing else Left message
                       Right proof -> proceed (Just proof)
-         in walk [] Cut.unknownQueries requests
+         in walk [] Cut.noQueries requests
 
-rejectedDirectStep trial message = if trial then ioReturn (Right DirectReplayOrdinary) else ioReturn (Left message)
+-- Observe before completing the finish so an abandoned trial still
+-- contributes all its requests, including a swallowed limit failure.
+finishRequests run trial env slots batch =
+  case resolveObservedRequests run trial env slots batch of
+    Left e -> ioReturn (Left e)
+    Right (answers,queries) -> do
+      Cut.observe run queries
+      ioReturn (Right answers)
+
+rejectedDirectStep run trial message =
+  if trial then do
+    case run of
+      Just _ -> if Evidence.isLimitFailure (Evidence.NoEntailment message) || Evidence.isLimitFailure (Evidence.InvalidEvidence message)
+        then Cut.observe run Cut.unknownQueries
+        else ioReturn ()
+      Nothing -> ioReturn ()
+    ioReturn (Right DirectReplayOrdinary)
+  else ioReturn (Left message)
 
 runCheckedGroupsDirect = runDirectGroupsWithDeps NoFunDeps Nothing
 
@@ -2942,7 +2955,7 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
           let scope = Source.checkedScope contracts
               names = map (Source.declName scope) owners
               group = groupName names
-              rejectDiagnostic msg = rejectedDirectStep trial (if trial then msg else attachDiagnosticLocation memberFile scriptEntry prepared msg)
+              rejectDiagnostic msg = rejectedDirectStep run trial (if trial then msg else attachDiagnosticLocation memberFile scriptEntry prepared msg)
            in do
                 graphStarted <- G.clock statistics
                 let declarations =
@@ -2985,6 +2998,17 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                   GroupedRootCheck -> "grouped"
                                   GroundDispatchCheck -> "ground"
                                   LocalEvidenceCheck -> "evidence"
+                                indexed = Source.indexedMembers slots prepared
+                                arguments = Source.expectedParameters slots prepared
+                                activeDeps = groupFunDeps deps prepared
+                                reads = if owned && Source.usesIndexedTerms scope
+                                  then case indexed of
+                                    Left _ -> Cut.unknownQueries
+                                    Right members -> Cut.observed (Inference.summarizeGroupClassQueries activeDeps arguments members)
+                                  else Cut.unknownQueries
+                            case run of
+                              Nothing -> ioReturn ()
+                              Just _ -> Cut.observe run reads
                             choice <- Cut.choose run deps routeName newtypes slots prepared contracts declarations syntax
                             case choice of
                               Left e -> ioReturn (Left e)
@@ -2999,19 +3023,19 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                 let bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads)
                                     compileOwned =
                                       if unsignedLocalTrial
-                                        then Inference.compileLocalFileTrialWithDeps (groupFunDeps deps prepared) newtypes
-                                        else Inference.compileFileGroupWithDeps (groupFunDeps deps prepared) newtypes False
+                                        then Inference.compileLocalFileTrialWithDeps activeDeps newtypes
+                                        else Inference.compileFileGroupWithDeps activeDeps newtypes False
                                     compiler =
                                       if owned
                                         then compileOwned env (bind Dependency.fileLastDeclarationOccurrences)
-                                        else Inference.compileOpenGroupIndexedWithDeps (groupFunDeps deps prepared) newtypes (bind declarationReads)
+                                        else Inference.compileOpenGroupIndexedWithDeps activeDeps newtypes (bind declarationReads)
                                     lower = do
                                       if Source.usesIndexedTerms scope
                                           then do
-                                            members <- Source.indexedMembers slots prepared
-                                            Right (compiler group (Source.expectedParameters slots prepared) declarations members)
+                                            members <- indexed
+                                            Right (compiler group arguments declarations members)
                                           else
-                                            Right (Inference.compileNamedOpenGroupWithDeps (groupFunDeps deps prepared)
+                                            Right (Inference.compileNamedOpenGroupWithDeps activeDeps
                                               newtypes
                                               scriptEntry
                                               group
@@ -3038,10 +3062,11 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                     finishStarted <- G.clock statistics
                                     case Source.prepareOpenFinish slots contracts prepared fragment of
                                       Left e -> rejectDiagnostic e
-                                      Right finish ->
-                                        case resolveObservedRequests run trial env slots (Source.openFinishRequestBatch finish) of
+                                      Right finish -> do
+                                        response <- finishRequests run trial env slots (Source.openFinishRequestBatch finish)
+                                        case response of
                                           Left e -> ioReturn (Left (if trial then e else attachDiagnosticLocation memberFile scriptEntry prepared e))
-                                          Right (answers,queries) ->
+                                          Right answers ->
                                             case Source.completeOpenFinish contracts finish answers of
                                               Left e -> rejectDiagnostic e
                                               Right completed@(Source.OpenFinalGroup body delta) ->
@@ -3072,7 +3097,7 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                                         let keep = case body of
                                                               Source.KeepRawBody -> True
                                                               Source.AdaptedBody _ -> False
-                                                        publish proof False final delta ids queries keep
+                                                        publish proof False final delta ids Cut.noQueries keep
 
 -- One canonical content address for a fragment and its ordered environment,
 -- regardless of how it was produced. KeepRawBody proves the body is exactly
