@@ -317,8 +317,19 @@ A fresh check verifies the staged pair against the source projection
 before publishing it. Add `--verify-artifacts` to force this path without
 reading or sealing a generation. Audit and profiling modes also bypass
 generation reuse. With `--no-incremental` or `MLF_INCREMENTAL=0`, a
-successful step clears its report. Neither typed mode accepts
-`-Zincremental-verify-ich`.
+successful step clears its report.
+
+For `checked-modules`, use `-Zincremental-verify-ich` before `build`,
+after `checked-modules` or at the end of the command. This flag overrides
+`MLF_INCREMENTAL=0` and conflicts with `--no-incremental`. It applies to
+each step and the root. Before reuse the compiler decodes the saved
+surfaces, original group index and final bodies, re-encodes them within
+the original limits and recomputes both SHA-256 pins. A mismatch triggers
+a fresh check of that package. A matching pair remains eligible for
+normal reuse, even if the optional dependency trace is empty. This
+fingerprint check does not repeat type inference or audit the bodies.
+With `--verify-artifacts` there is no saved result to check.
+`checked-artifacts` still requires `--no-incremental` and rejects ICH.
 
 Each incremental step writes `PREFIX.queries` in `MLF-MODULE-REPORT-1`
 format. The report lists the modules in source table order. Modules in

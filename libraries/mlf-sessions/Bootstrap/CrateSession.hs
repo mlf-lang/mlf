@@ -247,7 +247,7 @@ data ArtifactOutput = PairsOnly | ModulePairs String (Maybe ModuleRun) (Maybe (S
 
 -- Run-local delivery and persistent generation authority are separate.
 -- The latter requires the explicit private store and a plan snapshot.
-data ModuleRun = ModuleRun (Maybe (ArtifactGraph.PlanReader,ArtifactGraph.Fresh -> IO ())) (Maybe (GenerationAuthority,ObservationRules)) (STArray IOWorld PlanSnapshot) (String -> IO ()) (STArray IOWorld (Map String Prior))
+data ModuleRun = ModuleRun (Maybe (ArtifactGraph.PlanReader,ArtifactGraph.Fresh -> IO ())) (Maybe (GenerationAuthority,ObservationRules,Bool)) (STArray IOWorld PlanSnapshot) (String -> IO ()) (STArray IOWorld (Map String Prior))
 
 data Publication = Publication ByteArray Artifact.CrateInterface [AM.Dependency] !(Maybe ArtifactGraph.Summary)
 
@@ -1695,9 +1695,9 @@ runCheckedWithFresh handoff deliver mode verify witness install plan file prefix
               digest <- stToIO (readSTArray request 0)
               give digest item
          in (reader,save)
-  runModuleSteps (mapOptional capture handoff) (Just request) remember complete mode verify witness install plan file prefix
+  runModuleSteps (mapOptional capture handoff) (Just request) remember complete mode verify False witness install plan file prefix
 
-runModuleSteps handoff request remember complete mode verify witness install plan file prefix =
+runModuleSteps handoff request remember complete mode verify verifyIch witness install plan file prefix =
   if isNonIncremental mode then runArtifactSteps complete (ModulePairs file Nothing request) True witness install plan file prefix
   else do
     policy <- reusePolicy mode verify
@@ -1711,7 +1711,7 @@ runModuleSteps handoff request remember complete mode verify witness install pla
               Just context -> Builtin.inputIdentity (Builtin.preparedRaw context)
               Nothing -> Artifact.builtinCrateIdentity
         rules <- observationRules FreshSession builtin "checked-modules/2"
-        ioReturn (either (const Nothing) (\r -> Just (authority,r)) rules)
+        ioReturn (either (const Nothing) (\r -> Just (authority,r,verifyIch)) rules)
     snapshot <- stToIO (newSTArray 1 NoPlan)
     history <- stToIO (newSTArray 1 M.empty)
     runArtifactSteps complete (ModulePairs file (Just (ModuleRun handoff managed snapshot remember history)) request) True witness install plan file prefix
@@ -5368,7 +5368,7 @@ buildModules (ModuleContext (ModuleRun handoff managed _ remember _) spec source
                     format <- AP.need (renderDecision remember spec graph value choice)
                     text <- format False False
                     stream <- case managed of
-                      Just (_,rules) -> stageTrace dir rules iface sourceInputs classes events
+                      Just (_,rules,_) -> stageTrace dir rules iface sourceInputs classes events
                       Nothing -> newByteArray 0 0
                     publish (relayReceipt receipt witness costs,stream) dir ci co text
                     ioReturn (Right (HeaderOnly value)))
@@ -5452,13 +5452,17 @@ recoverChanged state@(ModuleRecovery (ModuleContext (ModuleRun _ _ _ _ history) 
             Right (historical,logical,_,_) -> recoverTrial state saved historical logical changed
             Left _ -> missingModule "no-exact-generation"
 
-restoreModules ctx@(ModuleContext _ _ _ rows _ _ _ (ArtifactSnapshot _ published _ _)) guard inputs store rules prefix q local expected dependencies current contextWith sourceInputs = do
+restoreModules verifyIch ctx@(ModuleContext _ _ _ rows _ _ _ (ArtifactSnapshot _ published _ _)) guard inputs store rules prefix q local expected dependencies current contextWith sourceInputs = do
   saved <- readGeneration Image.openModules store prefix q local expected (\_ _ _ -> True)
   case saved of
     Right (Just (old,(ci,co,_,(receipt,stream)))) -> do
       providers <- stepRows published rows dependencies
       budget <- AP.need (AT.start W.defaultLimits 268435456)
+      -- Verify the saved pair before selecting any shortcut, including
+      -- exact hits without a trace and relays that skip encoded bodies.
+      verified <- if verifyIch then AP.verifyResults budget ci co else ioReturn (Right ())
       let readReceipt = do
+            verified
             (prior,witness,charges) <- relayRecord receipt
             candidate <- Cut.previous sourceInputs prior
             Right (mapOptional (\x -> (x,witness,charges)) candidate)
@@ -5503,7 +5507,7 @@ compileModules moduleRun@(ModuleRun _ managed slot _ _) guard files output raw s
             text <- byteArrayFromString report
             installReported prefix ci co (prefix ++ ".queries") text) [] "unmanaged" Cut.empty
       case (managed,files) of
-        (Just (store,rules),file : _) -> do
+        (Just (store,rules,verifyIch),file : _) -> do
           plan <- stToIO (readSTArray slot 0)
           snapshotResult <- AP.attempt (do
             Transaction.check (not (Host.hasNul directory 0)) "file path contains NUL"
@@ -5522,7 +5526,7 @@ compileModules moduleRun@(ModuleRun _ managed slot _ _) guard files output raw s
                   reuse :: String -> String -> IO (Either String (Either (String,Cut.Count) (StepProduct CompiledCrate)))
                   reuse prefix q = AP.attempt (do
                     validate prefix q
-                    restoreModules ctx guard inputs store rules prefix q local expected dependencies current contextWith sourceInputs)
+                    restoreModules verifyIch ctx guard inputs store rules prefix q local expected dependencies current contextWith sourceInputs)
                   rebuild (reason,spent) prefix q = do
                     ready <- AP.attempt (validate prefix q)
                     case ready of
