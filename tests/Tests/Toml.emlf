@@ -1,0 +1,675 @@
+module Tests.Toml where
+
+import Bootstrap.Types
+import MLF.Primitive
+import qualified Bootstrap.Std as S
+import qualified Package.Json as J
+import qualified Package.OS as O
+import qualified Package.Toml as T
+import qualified Test.Assert as A
+import qualified Tests.Basic as H
+
+expectOk :: String -> String -> J.Json -> A.Test ()
+expectOk label source expected = do
+  actual <- A.right (\err -> label ++ ": unexpected TOML parse error: " ++ err) (T.parse source)
+  A.assert (J.equal actual expected) (label ++ ": mismatch\n  expected: " ++ J.render expected ++ "\n  actual:   " ++ J.render actual)
+
+expectErr :: String -> String -> String -> A.Test ()
+expectErr label source fragment =
+  case T.parse source of
+    Right val -> A.fail (label ++ ": expected error (" ++ fragment ++ "), got: " ++ J.render val)
+    Left err ->
+      A.assert
+        (eqString fragment "" || H.contains fragment err)
+        (label ++ ": error missing '" ++ fragment ++ "': " ++ err)
+
+isBareChar :: Int -> Bool
+isBareChar c =
+  (c >= 65 && c <= 90)
+    || (c >= 97 && c <= 122)
+    || (c >= 48 && c <= 57)
+    || c == 95
+    || c == 45
+
+isBareKey :: String -> Bool
+isBareKey text =
+  let len = stringLength text
+      go i =
+        if i >= len
+          then True
+          else isBareChar (stringCodeAt text i) && go (i + 1)
+   in len > 0 && go 0
+
+renderTomlKey :: String -> String
+renderTomlKey k = if isBareKey k then k else J.quote k
+
+renderTomlPath :: [String] -> String
+renderTomlPath segs = S.intercalate "." (S.map renderTomlKey segs)
+
+renderInlineValue :: J.Json -> String
+renderInlineValue val =
+  case val of
+    J.String s -> J.quote s
+    J.Number n -> n
+    J.Boolean b -> if b then "true" else "false"
+    J.Null -> panic "TOML does not support JSON null"
+    J.Array xs ->
+      case xs of
+        [] -> "[]"
+        _ -> "[\n  " ++ S.intercalate ",\n  " (S.map renderInlineValue xs) ++ ", # trailing comma\n]"
+    J.Object entries ->
+      case entries of
+        [] -> "{}"
+        _ ->
+          "{ "
+            ++ S.intercalate
+              ", "
+              (S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ renderInlineValueSingleLine v) entries)
+            ++ " }"
+
+renderInlineValueSingleLine :: J.Json -> String
+renderInlineValueSingleLine val =
+  case val of
+    J.String s -> J.quote s
+    J.Number n -> n
+    J.Boolean b -> if b then "true" else "false"
+    J.Null -> panic "TOML does not support JSON null"
+    J.Array xs -> "[" ++ S.intercalate ", " (S.map renderInlineValueSingleLine xs) ++ "]"
+    J.Object entries ->
+      case entries of
+        [] -> "{}"
+        _ ->
+          "{ "
+            ++ S.intercalate
+              ", "
+              (S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ renderInlineValueSingleLine v) entries)
+            ++ " }"
+
+isSmallInlineObject :: J.Json -> Bool
+isSmallInlineObject val =
+  case val of
+    J.Object entries ->
+      case entries of
+        [(_, J.String _)] -> True
+        _ -> False
+    _ -> False
+
+isSubTable :: J.Json -> Bool
+isSubTable val =
+  case val of
+    J.Object entries -> S.not (S.null entries) && S.not (isSmallInlineObject val)
+    _ -> False
+
+renderTableSections :: [String] -> [(String, J.Json)] -> [String]
+renderTableSections prefix entries =
+  let scalars = S.filter (\e -> S.not (isSubTable (S.snd e))) entries
+      subTables = S.filter (\e -> isSubTable (S.snd e)) entries
+      headerLine =
+        case prefix of
+          [] -> []
+          _ -> ["[" ++ renderTomlPath prefix ++ "]"]
+      scalarLines =
+        S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ renderInlineValue v) scalars
+      ownBlock =
+        if S.null scalarLines
+          then if S.null subTables then headerLine else []
+          else S.append headerLine scalarLines
+      subBlocks =
+        S.concatMap
+          ( \e ->
+              case e of
+                (k, J.Object subEntries) ->
+                  renderTableSections (S.snoc prefix k) subEntries
+                _ -> []
+          )
+          subTables
+   in S.append ownBlock subBlocks
+
+renderIdiomaticToml :: J.Json -> String
+renderIdiomaticToml val =
+  case val of
+    J.Object entries ->
+      "# Auto-generated idiomatic TOML for manifest equivalence check\n"
+        ++ S.intercalate "\n" (renderTableSections [] entries)
+        ++ "\n"
+    _ -> panic "manifest root must be an object"
+
+renderFlatDottedToml :: J.Json -> String
+renderFlatDottedToml val =
+  let emit prefix entries =
+        S.concatMap
+          ( \e ->
+              case e of
+                (k, J.Object sub) ->
+                  case sub of
+                    [] -> [renderTomlPath (S.snoc prefix k) ++ " = {}"]
+                    _ -> emit (S.snoc prefix k) sub
+                (k, v) -> [renderTomlPath (S.snoc prefix k) ++ " = " ++ renderInlineValueSingleLine v]
+          )
+          entries
+   in case val of
+        J.Object entries -> S.intercalate "\n" (emit [] entries) ++ "\n"
+        _ -> panic "manifest root must be an object"
+
+realManifestPaths :: [String]
+realManifestPaths =
+  [ "bootstrap/MLF/mlf-package.json",
+    "bootstrap/mlf-package.json",
+    "examples/packages/greeting/mlf-package.json",
+    "examples/packages/message/mlf-package.json",
+    "examples/packages/mlf-package.json",
+    "libraries/mlf-artifacts/mlf-package.json",
+    "libraries/mlf-async/mlf-package.json",
+    "libraries/mlf-base/mlf-package.json",
+    "libraries/mlf-crates/mlf-package.json",
+    "libraries/mlf-developer-tools/mlf-package.json",
+    "libraries/mlf-foundation/mlf-package.json",
+    "libraries/mlf-frontend/mlf-package.json",
+    "libraries/mlf-inference/mlf-package.json",
+    "libraries/mlf-interpreter/mlf-package.json",
+    "libraries/mlf-language-core/mlf-package.json",
+    "libraries/mlf-llvm-core/mlf-package.json",
+    "libraries/mlf-llvm/mlf-package.json",
+    "libraries/mlf-package-core/mlf-package.json",
+    "libraries/mlf-sessions/mlf-package.json",
+    "libraries/mlf-xmlf/mlf-package.json",
+    "mlf-package.json",
+    "testing/mlf-package.json",
+    "testing/tools/mlf-package.json",
+    "tests/async-package/mlf-package.json",
+    "tests/fixtures/hackage-mtl/mtl-2.3.2.mlf-package.json",
+    "tests/fixtures/hackage-mtl/mtl-core22-smoke/mlf-package.json",
+    "tests/fixtures/hackage-mtl/mtl-full24-smoke/mlf-package.json",
+    "tests/fixtures/hackage-mtl/transformers-0.6.3.0.mlf-package.json",
+    "tests/fixtures/hackage-mtl/transformers-smoke/mlf-package.json",
+    "tests/mlf-package.json",
+    "tests/shared/mlf-package.json",
+    "tools/bench/mlf-package.json",
+    "tools/experimental/prepared-libraries/fixtures/mlf-package.json"
+  ]
+
+positiveCases :: A.Test ()
+positiveCases = do
+  -- 1. Empty & comments-only documents (LF and CRLF, tabs in comments).
+  expectOk "empty document" "" J.empty
+  expectOk "comments and whitespace only" "# header\tcomment\n  \t \r\n# tail" J.empty
+
+  -- 2. Bare, quoted, empty, and dotted keys; manifest-realistic layout.
+  expectOk
+    "keys and manifest tables"
+    ( "format = 1\n"
+        ++ "name = \"mlf-package-core\"\n"
+        ++ "123-456 = true\n"
+        ++ "\"\" = \"empty-basic\"\n"
+        ++ "'a.b' = \"literal-dot\"\n"
+        ++ "a . \"\" . 'c' = 7\n"
+        ++ "\n"
+        ++ "[dependencies]\n"
+        ++ "mlf-base = { path = \"../mlf-base\" }\n"
+        ++ "\n"
+        ++ "[executables.emlf.modules]\n"
+        ++ "\"Control.Monad\" = \"Control/Monad.hs\"\n"
+        ++ "\"Data.Map\" = 'Data/Map.hs'\n"
+    )
+    ( J.Object
+        [ ("format", J.num 1),
+          ("name", J.str "mlf-package-core"),
+          ("123-456", J.Boolean True),
+          ("", J.str "empty-basic"),
+          ("a.b", J.str "literal-dot"),
+          ("a", J.Object [("", J.Object [("c", J.num 7)])]),
+          ("dependencies", J.Object [("mlf-base", J.Object [("path", J.str "../mlf-base")])]),
+          ( "executables",
+            J.Object
+              [ ( "emlf",
+                  J.Object
+                    [ ( "modules",
+                        J.Object
+                          [ ("Control.Monad", J.str "Control/Monad.hs"),
+                            ("Data.Map", J.str "Data/Map.hs")
+                          ]
+                      )
+                    ]
+                )
+              ]
+          )
+        ]
+    )
+
+  -- 3. Super-table after sub-table, dotted key into implicit table, sub-table under dotted table, empty quoted header & tight comments.
+  expectOk
+    "super-table after sub-table"
+    "[a.b.c]\nz = 9\n[a]\nx = 1\n"
+    (J.Object [("a", J.Object [("b", J.Object [("c", J.Object [("z", J.num 9)])]), ("x", J.num 1)])])
+  expectOk
+    "dotted key under implicit super-table then sub-table"
+    "[a.b.c]\nx = 1\n[a]\nb.y = 2\n[a.b.d]\nz = 3\n"
+    ( J.Object
+        [ ( "a",
+            J.Object
+              [ ( "b",
+                  J.Object
+                    [ ("c", J.Object [("x", J.num 1)]),
+                      ("d", J.Object [("z", J.num 3)]),
+                      ("y", J.num 2)
+                    ]
+                )
+              ]
+          )
+        ]
+    )
+  expectOk
+    "sub-table under dotted key"
+    "[a]\nb.c = 1\n[a.b.e]\nf = 2\n"
+    (J.Object [("a", J.Object [("b", J.Object [("c", J.num 1), ("e", J.Object [("f", J.num 2)])])])])
+  expectOk
+    "root dotted key then sub-table, empty quoted header, tight comment"
+    "a.b = 1#tight comment\n[a.c]#header comment\nd = true#bool comment\n[\"\"]\nk = 2\n"
+    ( J.Object
+        [ ("", J.Object [("k", J.num 2)]),
+          ("a", J.Object [("b", J.num 1), ("c", J.Object [("d", J.Boolean True)])])
+        ]
+    )
+
+  -- 4. Array of tables (nested, sub-tables, empty elements, super-table after AoT).
+  expectOk
+    "array of tables with sub-tables and nested AoT"
+    ( "[[items]]\n"
+        ++ "name = \"first\"\n"
+        ++ "[items.meta]\n"
+        ++ "ok = true\n"
+        ++ "[[items.tags]]\n"
+        ++ "k = 1\n"
+        ++ "[[items.tags]]\n"
+        ++ "k = 2\n"
+        ++ "[[items]]\n"
+        ++ "name = \"second\"\n"
+        ++ "[items.meta]\n"
+        ++ "ok = false\n"
+        ++ "[[empty_aot]]\n"
+        ++ "[[empty_aot]]\n"
+        ++ "[[parent.child]]\n"
+        ++ "v = 10\n"
+        ++ "[parent]\n"
+        ++ "id = 5\n"
+    )
+    ( J.Object
+        [ ( "items",
+            J.Array
+              [ J.Object
+                  [ ("name", J.str "first"),
+                    ("meta", J.Object [("ok", J.Boolean True)]),
+                    ("tags", J.Array [J.Object [("k", J.num 1)], J.Object [("k", J.num 2)]])
+                  ],
+                J.Object
+                  [ ("name", J.str "second"),
+                    ("meta", J.Object [("ok", J.Boolean False)])
+                  ]
+              ]
+          ),
+          ("empty_aot", J.Array [J.empty, J.empty]),
+          ("parent", J.Object [("child", J.Array [J.Object [("v", J.num 10)]]), ("id", J.num 5)])
+        ]
+    )
+
+  -- 5. Inline tables (empty, nested, dotted keys inside, multiline array & multiline string value inside).
+  expectOk
+    "inline tables"
+    ( "empty = {   }\n"
+        ++ "nested = { a.b = 1, a.c = 2, d = { x = \"hi\" } }\n"
+        ++ "arr_in_inline = { xs = [\n  # comment inside array\n  1,\n  2,\n] }\n"
+        ++ "mlb_in_inline = { s = \"\"\"\nhi\nthere\"\"\" }\n"
+    )
+    ( J.Object
+        [ ("empty", J.empty),
+          ( "nested",
+            J.Object
+              [ ("a", J.Object [("b", J.num 1), ("c", J.num 2)]),
+                ("d", J.Object [("x", J.str "hi")])
+              ]
+          ),
+          ("arr_in_inline", J.Object [("xs", J.Array [J.num 1, J.num 2])]),
+          ("mlb_in_inline", J.Object [("s", J.str "hi\nthere")])
+        ]
+    )
+
+  -- 6. Multi-line arrays with comments, trailing commas, and heterogeneous elements.
+  expectOk
+    "multiline arrays with comments and trailing commas"
+    ( "empty = [\n  # only comment\n]\n"
+        ++ "mixed = [\n"
+        ++ "  1, # int\n"
+        ++ "  \"two\", # str\n"
+        ++ "  true, # bool\n"
+        ++ "  { k = 'v' }, # inline table\n"
+        ++ "  [3, 4,], # nested trailing comma\n"
+        ++ "]\n"
+    )
+    ( J.Object
+        [ ("empty", J.Array []),
+          ( "mixed",
+            J.Array
+              [ J.num 1,
+                J.str "two",
+                J.Boolean True,
+                J.Object [("k", J.str "v")],
+                J.Array [J.num 3, J.num 4]
+              ]
+          )
+        ]
+    )
+
+  -- 7. All 4 string forms, valid escapes, CRLF normalization, line-ending backslash, and quote runs.
+  expectOk
+    "basic and literal strings with escapes and tabs"
+    ( "esc = \"\\b\\t\\n\\f\\r\\\"\\\\\\u03BB\\U0001F600\"\n"
+        ++ "tab_basic = \"a\tb\"\n"
+        ++ "lit = 'C:\\Users\\mlf\\t\\n\"ok\"'\n"
+        ++ "tab_lit = 'a\tb'\n"
+    )
+    ( J.Object
+        [ ( "esc",
+            J.str
+              ( stringFromCode 8
+                  ++ "\t\n"
+                  ++ stringFromCode 12
+                  ++ "\r\"\\"
+                  ++ stringFromCode 955
+                  ++ stringFromCode 128512
+              )
+          ),
+          ("tab_basic", J.str "a\tb"),
+          ("lit", J.str "C:\\Users\\mlf\\t\\n\"ok\""),
+          ("tab_lit", J.str "a\tb")
+        ]
+    )
+  expectOk
+    "multiline basic and literal strings"
+    ( "mlb1 = \"\"\"\r\nline1\r\nline2\"\"\"\n"
+        ++ "mlb2 = \"\"\"hello \\  \t \r\n  \t \n  world\"\"\"\n"
+        ++ "mlb_q0 = \"\"\"\"\"\"\n"
+        ++ "mlb_q1 = \"\"\"\"\"\"\"\n"
+        ++ "mlb_q2 = \"\"\"\"\"\"\"\"\n"
+        ++ "mlb_tail = \"\"\"say \"hi\" and \"\"ok\"\"\"\"\"\n"
+        ++ "mlb_esc_end = \"\"\"a\\\"\"\"\"\n"
+        ++ "mlb_esc_slash = \"\"\"a\\\\\"\"\"\n"
+        ++ "mlb_space_nl = \"\"\" \nkeep\"\"\"\n"
+        ++ "mll1 = '''\nraw \\n \\\\ text\r\nnext'''\n"
+        ++ "mll_q = ''''hi''''\n"
+        ++ "mll_q2 = '''''hi'''''\n"
+    )
+    ( J.Object
+        [ ("mlb1", J.str "line1\nline2"),
+          ("mlb2", J.str "hello world"),
+          ("mlb_q0", J.str ""),
+          ("mlb_q1", J.str "\""),
+          ("mlb_q2", J.str "\"\""),
+          ("mlb_tail", J.str "say \"hi\" and \"\"ok\"\""),
+          ("mlb_esc_end", J.str "a\""),
+          ("mlb_esc_slash", J.str "a\\"),
+          ("mlb_space_nl", J.str " \nkeep"),
+          ("mll1", J.str "raw \\n \\\\ text\nnext"),
+          ("mll_q", J.str "'hi'"),
+          ("mll_q2", J.str "''hi''")
+        ]
+    )
+  nulParsed <- A.right (\err -> "escaped NUL string failed: " ++ err) (T.parse "z = \"\\u0000\"\n")
+  let nulText = J.text (J.get "z" nulParsed)
+  A.assert (stringLength nulText == 1 && stringCodeAt nulText 0 == 0) "escaped NUL string mismatch"
+
+  -- 8. 64-bit signed integers (decimal, +, -, underscores, hex/oct/bin, exact INT64_MIN/MAX) & bools.
+  expectOk
+    "integers and booleans"
+    ( "z1 = 0\n"
+        ++ "z2 = +0\n"
+        ++ "z3 = -0\n"
+        ++ "pos = +1_000_000\n"
+        ++ "neg = -42_000\n"
+        ++ "imax = 9223372036854775807\n"
+        ++ "imin = -9223372036854775808\n"
+        ++ "hx = 0x00_de_AD_be_EF\n"
+        ++ "hmax = 0x7fff_ffff_ffff_ffff\n"
+        ++ "oc = 0o0_755\n"
+        ++ "omax = 0o777777777777777777777\n"
+        ++ "bn = 0b0010_1010\n"
+        ++ "bmax = 0b111111111111111111111111111111111111111111111111111111111111111\n"
+        ++ "bt = true\n"
+        ++ "bf = false\n"
+    )
+    ( J.Object
+        [ ("z1", J.Number "0"),
+          ("z2", J.Number "0"),
+          ("z3", J.Number "0"),
+          ("pos", J.Number "1000000"),
+          ("neg", J.Number "-42000"),
+          ("imax", J.Number "9223372036854775807"),
+          ("imin", J.Number "-9223372036854775808"),
+          ("hx", J.Number "3735928559"),
+          ("hmax", J.Number "9223372036854775807"),
+          ("oc", J.Number "493"),
+          ("omax", J.Number "9223372036854775807"),
+          ("bn", J.Number "42"),
+          ("bmax", J.Number "9223372036854775807"),
+          ("bt", J.Boolean True),
+          ("bf", J.Boolean False)
+        ]
+    )
+
+negativeCases :: A.Test ()
+negativeCases = do
+  -- 1. Duplicate keys & table redefinition / conflict rules.
+  expectErr "duplicate root key" "a = 1\na = 2\n" "line 2, column 1: duplicate key: a"
+  expectErr "duplicate key in table" "[t]\nk = 1\nk = 2\n" "line 3, column 1: duplicate key: k"
+  expectErr "duplicate dotted key" "a.b = 1\na.b = 2\n" "duplicate key: b"
+  expectErr "duplicate empty quoted key" "\"\" = 1\n'' = 2\n" "duplicate key: "
+  expectErr "duplicate key in inline table" "x = { a = 1, a = 2 }\n" "duplicate key: a"
+  expectErr "redefine explicit table" "[a]\nx = 1\n[a]\ny = 2\n" "line 3, column 1: cannot redefine table: a"
+  expectErr "reopen dotted table via header" "[a]\nb.c = 1\n[a.b]\nd = 2\n" "cannot redefine table created via dotted key: b"
+  expectErr "reopen root dotted super-table" "a.b.c = 1\n[a]\nd = 2\n" "cannot redefine table created via dotted key: a"
+  expectErr "reopen implicit-upgraded-to-dotted table" "[a.b.c]\nx = 1\n[a]\nb.d = 2\n[a.b]\ne = 3\n" "cannot redefine table created via dotted key: b"
+  expectErr "extend explicit table via dotted key" "[a.b]\nc = 1\n[a]\nb.d = 2\n" "cannot extend explicit table via dotted key: b"
+  expectErr "extend nested explicit child via dotted key" "[a.b.c]\nx = 1\n[a]\nb.c.y = 2\n" "cannot extend explicit table via dotted key: c"
+  expectErr "mutate inline table via dotted key" "a = { b = 1 }\na.c = 2\n" "cannot mutate inline table: a"
+  expectErr "reopen inline table via header" "a = { b = 1 }\n[a]\nc = 2\n" "cannot redefine inline table: a"
+  expectErr "extend nested inline table via sub-header" "a = { b = { c = 1 } }\n[a.b.d]\ne = 2\n" "cannot extend inline table: a"
+  expectErr "mutate nested inline table inside inline" "a = { b = { c = 1 }, b.d = 2 }\n" "cannot mutate inline table: b"
+  expectErr "dotted then overwrite in inline" "a = { b.c = 1, b = { d = 2 } }\n" "duplicate key: b"
+  expectErr "aot conflicts with static array" "a = [1]\n[[a]]\nx = 1\n" "cannot redefine value as array of tables: a"
+  expectErr "table conflicts with aot" "[[a]]\nx = 1\n[a]\ny = 2\n" "cannot redefine array of tables as table: a"
+  expectErr "aot conflicts with explicit table" "[a]\nx = 1\n[[a]]\ny = 2\n" "cannot redefine table as array of tables: a"
+  expectErr "aot conflicts with implicit table" "[a.b]\nx = 1\n[[a]]\ny = 2\n" "cannot redefine table as array of tables: a"
+  expectErr "aot conflicts with dotted table" "a.b = 1\n[[a]]\nx = 2\n" "cannot redefine table as array of tables: a"
+  expectErr "extend aot via dotted key" "[[a.b]]\nx = 1\n[a]\nb.y = 2\n" "cannot extend array of tables via dotted key: b"
+  expectErr "reopen dotted table inside aot" "[[a]]\nsub.x = 1\n[a.sub]\ny = 2\n" "cannot redefine table created via dotted key: sub"
+  expectErr "reopen subtable in same aot elem" "[[a]]\n[a.b]\nx = 1\n[a.b]\ny = 2\n" "cannot redefine table: b"
+  expectErr "extend array of inline tables as table" "a = [{ b = 1 }]\n[a.c]\nd = 2\n" "cannot traverse non-table key: a"
+  expectErr "scalar traversed by table header" "a = 1\n[a.b]\nc = 2\n" "cannot traverse non-table key: a"
+
+  -- 2. Inline table, key, header, and statement boundary violations.
+  expectErr "inline table trailing comma" "a = { b = 1, }\n" "trailing comma is not allowed in inline table"
+  expectErr "inline table newline" "a = {\n b = 1 }\n" "expected bare or quoted key"
+  expectErr "inline table comment" "a = { # bad\n b = 1 }\n" "expected bare or quoted key"
+  expectErr "multiline basic key" "\"\"\"a\"\"\" = 1\n" "multiline string is not allowed as a key"
+  expectErr "multiline literal key" "'''a''' = 1\n" "multiline literal string is not allowed as a key"
+  expectErr "leading dot key" ".a = 1\n" "expected bare or quoted key"
+  expectErr "trailing dot key" "a. = 1\n" "expected bare or quoted key"
+  expectErr "double dot key" "a..b = 1\n" "expected bare or quoted key"
+  expectErr "empty table header" "[]\n" "expected bare or quoted key"
+  expectErr "empty aot header" "[[]]\n" "expected bare or quoted key"
+  expectErr "spaced double bracket header" "[ [a] ]\n" "expected bare or quoted key"
+  expectErr "spaced closing double bracket" "[[a] ]\n" "expected ']]'"
+  expectErr "unclosed double bracket" "[[a]\n" "expected ']]'"
+  expectErr "extra closing bracket" "[a]]\n" "expected newline or comment"
+  expectErr "non-ascii bare key" ("caf" ++ stringFromCode 233 ++ " = 1\n") "expected '='"
+  expectErr "two statements on one line" "a = 1 b = 2\n" "line 1, column 7: expected newline or comment"
+  expectErr "trailing token after table header" "[a] b = 1\n" "line 1, column 5: expected newline or comment"
+  expectErr "missing value" "a =\n" "expected value"
+  expectErr "missing equals" "a 1\n" "expected '='"
+
+  -- 3. Control characters, bare CR, BOM, escapes, and string termination.
+  expectErr "utf8 BOM rejected" (stringFromCode 65279 ++ "a = 1\n") "line 1, column 1"
+  expectErr "bare CR at top level" "a = 1\rb = 2\n" "line 1, column 6: bare carriage return"
+  expectErr "bare CR in comment" "# bad\rnext\n" "bare carriage return"
+  expectErr "bare CR in multiline basic" "a = \"\"\"hi\rthere\"\"\"\n" "bare carriage return"
+  expectErr "bare CR in multiline literal" "a = '''hi\rthere'''\n" "bare carriage return"
+  expectErr "DEL control char in comment" ("a = 1 # hi" ++ stringFromCode 127 ++ "\n") "control character"
+  expectErr "NUL control char in basic string" ("a = \"hi" ++ stringFromCode 0 ++ "\"\n") "control character"
+  expectErr "DEL control char in literal string" ("a = 'hi" ++ stringFromCode 127 ++ "'\n") "control character"
+  expectErr "control char in multiline basic" ("a = \"\"\"hi" ++ stringFromCode 11 ++ "\"\"\"\n") "control character"
+  expectErr "control char in multiline literal" ("a = '''hi" ++ stringFromCode 12 ++ "'''\n") "control character"
+  expectErr "newline in single-line basic" "a = \"hi\nthere\"\n" "newline is not allowed"
+  expectErr "newline in single-line literal" "a = 'hi\nthere'\n" "newline is not allowed"
+  expectErr "invalid JSON slash escape" "a = \"\\/\"\n" "invalid escape sequence"
+  expectErr "unknown escape" "a = \"\\a\"\n" "invalid escape sequence"
+  expectErr "truncated u4 escape" "a = \"\\u123\"\n" "invalid hex digit"
+  expectErr "surrogate u4 escape" "a = \"\\uD800\"\n" "invalid Unicode scalar value"
+  expectErr "surrogate low U8 escape" "a = \"\\U0000DFFF\"\n" "invalid Unicode scalar value"
+  expectErr "above max Unicode U8 escape" "a = \"\\U00110000\"\n" "invalid Unicode scalar value"
+  expectErr "backslash space non-newline in multiline" "a = \"\"\"hi \\ there\"\"\"\n" "invalid escape sequence"
+  expectErr "unterminated basic string" "a = \"abc" "unterminated basic string"
+  expectErr "unterminated literal string" "a = 'abc" "unterminated literal string"
+  expectErr "unterminated multiline basic" "a = \"\"\"abc" "unterminated multiline basic string"
+  expectErr "escaped quote eats closing triple quote" "a = \"\"\"a\\\"\"\"\n" "unterminated multiline basic string"
+  expectErr "unterminated multiline literal" "a = '''abc" "unterminated multiline literal string"
+  expectErr "6 quotes after multiline basic" "a = \"\"\"hi\"\"\"\"\"\"\n" "too many consecutive quotes"
+  expectErr "6 quotes after multiline literal" "a = '''hi''''''\n" "too many consecutive quotes"
+
+  -- 4. Integer errors, overflow/underflow, and explicit float/datetime/null rejection.
+  expectErr "leading zero 00" "a = 00\n" "leading zero"
+  expectErr "leading zero 01" "a = 01\n" "leading zero"
+  expectErr "leading zero +01" "a = +01\n" "leading zero"
+  expectErr "leading zero -01" "a = -01\n" "leading zero"
+  expectErr "leading zero 0_0" "a = 0_0\n" "leading zero"
+  expectErr "trailing underscore" "a = 1_\n" "underscore"
+  expectErr "double underscore" "a = 1__2\n" "underscore"
+  expectErr "leading underscore after sign" "a = +_1\n" "expected decimal digit"
+  expectErr "signed hex" "a = +0x1\n" "sign is not allowed on prefixed integer"
+  expectErr "negative hex" "a = -0x1\n" "sign is not allowed on prefixed integer"
+  expectErr "uppercase hex prefix" "a = 0X1\n" "invalid character in integer literal"
+  expectErr "empty hex" "a = 0x\n" "expected digit after integer base prefix"
+  expectErr "hex leading underscore" "a = 0x_1\n" "expected valid digit"
+  expectErr "hex trailing underscore" "a = 0x1_\n" "underscore"
+  expectErr "hex invalid digit" "a = 0x1g\n" "invalid character in prefixed integer"
+  expectErr "octal invalid digit" "a = 0o8\n" "expected valid digit"
+  expectErr "binary invalid digit" "a = 0b2\n" "expected valid digit"
+  expectErr "int64 overflow" "a = 9223372036854775808\n" "integer overflow"
+  expectErr "int64 underflow" "a = -9223372036854775809\n" "integer underflow"
+  expectErr "hex int64 overflow" "a = 0x8000_0000_0000_0000\n" "integer overflow"
+  expectErr "oct int64 overflow" "a = 0o1000000000000000000000\n" "integer overflow"
+  expectErr "bin int64 overflow" "a = 0b1000000000000000000000000000000000000000000000000000000000000000\n" "integer overflow"
+  expectErr "float decimal rejected" "a = 1.5\n" "unsupported TOML float"
+  expectErr "float zero rejected" "a = 0.0\n" "unsupported TOML float"
+  expectErr "float exponent rejected" "a = 1e5\n" "unsupported TOML float"
+  expectErr "inf rejected" "a = inf\n" "unsupported TOML float"
+  expectErr "neg inf rejected" "a = -inf\n" "unsupported TOML float"
+  expectErr "nan rejected" "a = +nan\n" "unsupported TOML float"
+  expectErr "date rejected" "a = 2026-12-31\n" "unsupported TOML datetime/time"
+  expectErr "time rejected" "a = 12:34:56\n" "unsupported TOML datetime/time"
+  expectErr "null rejected" "a = null\n" "unexpected token"
+  expectErr "capitalized bool rejected" "a = True\n" "unexpected token"
+  expectErr "bool trailing junk" "a = true1\n" "unexpected token"
+
+  -- 5. Array syntax errors & multiline CRLF line/column accuracy.
+  expectErr "array leading comma" "a = [, 1]\n" "unexpected token"
+  expectErr "array double comma" "a = [1,, 2]\n" "unexpected token"
+  expectErr "array missing comma" "a = [1 2]\n" "expected ',' or ']'"
+  expectErr "array unclosed" "a = [1, 2\n" "expected ',' or ']'"
+  expectErr "multiline CRLF line/col check" "a = 1\r\nb = 2\r\n  c = @\r\n" "line 3, column 7:"
+
+repeatStrAcc :: Int -> String -> [String] -> String
+repeatStrAcc n chunk acc =
+  if n <= 0
+    then concatStringList (S.reverse acc)
+    else repeatStrAcc (n - 1) chunk (chunk : acc)
+
+repeatStr :: Int -> String -> String
+repeatStr n chunk = repeatStrAcc n chunk []
+
+buildRangeStrAcc :: Int -> Int -> (Int -> String) -> [String] -> String
+buildRangeStrAcc i limit render acc =
+  if i > limit
+    then concatStringList (S.reverse acc)
+    else
+      let piece = render i
+       in seq piece (buildRangeStrAcc (i + 1) limit render (piece : acc))
+
+stackAndDepthCases :: A.Test ()
+stackAndDepthCases = do
+  -- Exact nesting boundary for arrays (1 key + 63 arrays = depth 64 OK; 64 arrays = depth 65 rejected).
+  let maxArr = T.maxNestingDepth - 1
+  let okArr = "a = " ++ repeatStr maxArr "[" ++ "1" ++ repeatStr maxArr "]" ++ "\n"
+  let badArr = "a = " ++ repeatStr T.maxNestingDepth "[" ++ "1" ++ repeatStr T.maxNestingDepth "]" ++ "\n"
+  _ <- A.right (\err -> "array at max nesting depth failed: " ++ err) (T.parse okArr)
+  expectErr "array over max nesting depth" badArr "maximum nesting depth exceeded"
+
+  -- Exact nesting boundary for inline tables & headers.
+  let okHeader = "[" ++ repeatStr (T.maxNestingDepth - 1) "k." ++ "k]\n"
+  let badHeader = "[" ++ repeatStr T.maxNestingDepth "k." ++ "k]\n"
+  _ <- A.right (\err -> "header at max nesting depth failed: " ++ err) (T.parse okHeader)
+  expectErr "header over max nesting depth" badHeader "maximum nesting depth exceeded"
+
+  let okInline = "a = " ++ repeatStr 30 "{ k = " ++ "1" ++ repeatStr 30 " }" ++ "\n"
+  let badInline = "a = " ++ repeatStr 33 "{ k = " ++ "1" ++ repeatStr 33 " }" ++ "\n"
+  _ <- A.right (\err -> "inline table within nesting depth failed: " ++ err) (T.parse okInline)
+  expectErr "inline table over max nesting depth" badInline "maximum nesting depth exceeded"
+
+  -- Large flat document (2000 keys + 2000-element array + multi-chunk escaped string) for 2 MiB stack safety.
+  let manyKeys = buildRangeStrAcc 0 1999 (\idx -> "k_" ++ showInt idx ++ " = " ++ showInt idx ++ "\n") []
+  let manyElems = "items = [\n" ++ buildRangeStrAcc 0 1999 (\idx -> "  \"item_" ++ showInt idx ++ "\",\n") [] ++ "]\n"
+  let longEsc = "long = \"" ++ repeatStr 1024 "ab\\n\\t\\u03BB" ++ "\"\n"
+  parsedLarge <- A.right (\err -> "large 2 MiB stack document failed: " ++ err) (T.parse (manyKeys ++ manyElems ++ longEsc))
+  A.assert (eqString (J.render (J.get "k_0" parsedLarge)) "0" && eqString (J.render (J.get "k_1999" parsedLarge)) "1999") "large document lost boundary keys"
+  A.assert (S.length (J.values (J.get "items" parsedLarge)) == 2000) "large array element count mismatch"
+  A.assert (stringLength (J.text (J.get "long" parsedLarge)) == 5120) "large escaped string length mismatch"
+
+fileIoCases :: A.Test ()
+fileIoCases =
+  A.liftIO
+    ( H.withScratch
+        ( \dir -> do
+            let okPath = dir ++ "/valid.toml"
+            let badPath = dir ++ "/broken.toml"
+            writeFile okPath "format = 1\nname = \"demo\"\n[dependencies]\nbase = { path = \"../base\" }\n"
+            doc <- T.read okPath
+            H.assert (eqString (J.getText "name" "" doc) "demo") "T.read lost package name"
+            H.assert (eqString (J.getText "path" "" (J.getObject "base" (J.getObject "dependencies" doc))) "../base") "T.read lost dependency path"
+            missingRes <- O.catchAnyFatal (T.read (dir ++ "/missing.toml"))
+            case missingRes of
+              Left (O.FatalError msg) -> H.assert (H.contains "missing TOML file" msg) ("unexpected missing file diagnostic: " ++ msg)
+              _ -> H.fail "T.read accepted missing file"
+            writeFile badPath "format = 1\nformat = 2\n"
+            badRes <- O.catchAnyFatal (T.read badPath)
+            case badRes of
+              Left (O.FatalError msg) -> H.assert (H.contains "line 2, column 1: duplicate key: format" msg) ("unexpected broken TOML diagnostic: " ++ msg)
+              _ -> H.fail "T.read accepted broken TOML file"
+        )
+    )
+
+manifestEquivalenceCases :: String -> A.Test ()
+manifestEquivalenceCases root = do
+  A.assert (S.length realManifestPaths == 33) "expected exactly 33 real manifest paths"
+  S.mapM_
+    ( \rel -> do
+        let fullPath = O.join root rel
+        rawJson <- A.liftIO (readFile fullPath)
+        expected <- A.right (\err -> rel ++ ": JSON parse failed: " ++ err) (J.parse rawJson)
+        let idiomatic = renderIdiomaticToml expected
+        parsedIdiomatic <- A.right (\err -> rel ++ ": idiomatic TOML parse failed: " ++ err) (T.parse idiomatic)
+        A.assert
+          (J.equal parsedIdiomatic expected)
+          (rel ++ ": idiomatic TOML roundtrip differed from JSON")
+        let dotted = renderFlatDottedToml expected
+        parsedDotted <- A.right (\err -> rel ++ ": dotted TOML parse failed: " ++ err) (T.parse dotted)
+        A.assert
+          (J.equal parsedDotted expected)
+          (rel ++ ": dotted TOML roundtrip differed from JSON")
+    )
+    realManifestPaths
+
+cases :: String -> A.Test ()
+cases root = do
+  positiveCases
+  negativeCases
+  stackAndDepthCases
+  fileIoCases
+  manifestEquivalenceCases root

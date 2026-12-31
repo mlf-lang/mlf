@@ -5,6 +5,7 @@ import qualified Package.OS as O
 import qualified Tests.Packages as P
 import qualified Tests.PackageResolver as R
 import qualified Tests.TargetDependencies as D
+import qualified Tests.Toml as Toml
 import qualified Tests.BuildScheduler as Scheduler
 import qualified Test.Case as C
 import qualified Test.Runner as Runner
@@ -13,6 +14,7 @@ import qualified Tests.PackageReleases as Releases
 integration tags label action = C.fromIO ("packages/" ++ tags) ["mode:integration"] (label, action)
 registry resolver build root = S.append (R.cases resolver)
  [ C.test "packages/dependency-paths" "dependency proof path shapes" ["mode:integration"] P.dependencyPathShapes
+ , C.test "packages/toml" "TOML v1.0 parser and 33-manifest equivalence" ["mode:integration"] (Toml.cases root)
  , integration "build/isolated-action-results" "isolated build results and cache repair" (P.isolatedActionResults (P.work build))
  , integration "build/publication-recovery" "transaction rollback and interrupted publication recovery" (P.publicationTransactions (P.work build))
  , integration "build/local-cache" "package build, cache, compiler and collector selection" (P.buildCases build root)
