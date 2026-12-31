@@ -2,8 +2,11 @@
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 import zlib
 from pathlib import Path
 
@@ -1833,16 +1836,42 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     missing_builtin_report = work / 'missing-required-builtin.report.json'
     missing_builtin_req = work / 'missing-required-builtin.native-request.json'
     missing_builtin_req.write_text(json.dumps({**base_req, 'report': str(missing_builtin_report)}) + '\n')
+    builtin_id, = [d['dependency'] for d in json.loads(intact_report.read_text())['dependency_modes']
+                   if d['dependency'].startswith('mlf:builtin-') and d['mode'] == 'ir']
+    if str(req_builtin) in base_req['checked_unfoldings']:
+        raise ValueError('expected an unpinned IR builtin')
+    emit = [compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', missing_builtin_req]
     req_builtin.rename(req_builtin_backup)
     try:
-        runner.run('b1-required-builtin-absent', [
-            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
-            '--native-request', missing_builtin_req,
-        ], status=1, expected=b'')
-        if missing_builtin_report.exists():
-            raise ValueError('absent required builtin .mlfco produced a report')
+        for label, data, error in (
+                ('absent', None, 'IO error: byte file read failed'),
+                ('damaged', b'not a crate', 'binary magic mismatch'),
+                ('incompatible', prov_mlfco.read_bytes(), '')):
+            if data is not None:
+                req_builtin.write_bytes(data)
+            result = runner.run('b1-required-builtin-' + label, emit, status=1, expected=b'')
+            diagnostic = f'{builtin_id}: reachable checked implementation required; {req_builtin}: {error}'
+            if diagnostic.encode() not in result.stderr or missing_builtin_report.exists():
+                raise ValueError(f'{label} builtin changed selection failure: {result.stderr!r}')
+        if hasattr(os, 'mkfifo'):
+            # Unlink after the reader opens, before sending any bytes. A second
+            # open would fail deterministically even on a fast machine.
+            req_builtin.unlink()
+            os.mkfifo(req_builtin)
+            writer = ('import os, sys, shutil\n'
+                      'with open(sys.argv[1], "wb") as stream, open(sys.argv[2], "rb") as source:\n'
+                      '    os.unlink(sys.argv[1])\n'
+                      '    shutil.copyfileobj(source, stream)\n')
+            with subprocess.Popen([sys.executable, '-c', writer, req_builtin, req_builtin_backup]) as feed:
+                try:
+                    runner.run('b1-builtin-once', emit, expected=intact_res.stdout)
+                    if feed.wait(timeout=10) or missing_builtin_report.read_bytes() != intact_report.read_bytes():
+                        raise ValueError('single-read builtin changed the dependency report')
+                finally:
+                    feed.kill()
     finally:
-        req_builtin_backup.rename(req_builtin)
+        req_builtin_backup.replace(req_builtin)
 
     # Compatibility control (docs/compiler-entry-unification.md):
     # A pinned program handoff where builtin is unused and not in checked_unfoldings
@@ -1914,9 +1943,8 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         u_backup.rename(u_builtin)
     if absent_res.stdout != present_res.stdout or not absent_rep.exists():
         raise ValueError('absent unused builtin .mlfco diverged from present handoff LLVM')
-    absent_modes = {r['dependency']: r['mode'] for r in json.loads(absent_rep.read_text())['dependency_modes']}
-    if absent_modes != present_modes:
-        raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
+    if json.loads(absent_rep.read_text()) != json.loads(present_rep.read_text()):
+        raise ValueError('absent unused builtin changed the dependency report')
 
     # Short-symbol positive controls:
     # 1) Legacy .mlfco-only mode (unfolding_tables: {}): switching ONLY d5-one's
