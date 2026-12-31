@@ -1089,6 +1089,41 @@ def symbol_cutoff(scratch, compiler):
                 ambiguity=actual.decode('utf-8'))
 
 
+def stale_module_result(work, name, block):
+    """Model a stale writer with consistent outer pins, including the private head."""
+    prefix = work / name
+    base = 'checked-' + digest(os.fsencode(prefix)).decode()
+    commit = work / 'store' / (base + '.commit')
+    record = commit.read_bytes()
+    slot, = [p for p in work.rglob(base + '.*.mlfgen') if digest(p.read_bytes()) in record]
+    old = slot.read_bytes()
+    fields = list(module_frames(old))
+    ci, co = fields[1:3]
+    views, pieces = blocks(ci, 2), blocks(co, 1)
+    if block == 0:
+        # Still decodable, but the CO no longer binds the first CI surface.
+        expected = digest(views[1])
+        tools.require(pieces[0].count(expected) == 1, 'missing surface fingerprint')
+        pieces[0] = pieces[0].replace(expected, digest(b'stale surface'))
+    else:
+        # The original SCC index and the final bodies have separate codecs.
+        tools.require(pieces[block][0] == 1, 'missing result version')
+        pieces[block] = b'\x02' + pieces[block][1:]
+    fields[2] = envelope(1, pieces)
+    tools.require(views[0].count(digest(co)) == 1, 'missing object pin')
+    views[0] = views[0].replace(digest(co), digest(fields[2]))
+    fields[1] = envelope(2, views)
+    image = b''.join(map(frame, fields))
+    tools.require(len(image) == len(old) and record.count(digest(old)) == 1, 'bad generation fixture')
+    slot.write_bytes(image)
+    record = record.replace(digest(old), digest(image))
+    commit.write_bytes(record)
+    commit.with_suffix('.intent').write_bytes(digest(record))
+    for ext in ('.mlfci', '.mlfco'):
+        prefix.with_suffix(ext).unlink()
+    return fields[1:3]
+
+
 def checked_modules(scratch, compiler):
     """Exercise package reuse, mirror recovery and dependency changes on the host."""
     work = (scratch / 'modules').resolve()
@@ -1112,8 +1147,8 @@ def checked_modules(scratch, compiler):
         return write(name + '.spec', pack(['MLF-CRATE-1', f'test-{name}/1.0.0/library', '', 'false',
                                            entries, pack(deps), work / (name + '-cache'), work / 'builtin']))
 
-    def invoke(*args, emit='checked-modules', error=None):
-        result = subprocess.run([compiler, 'build', '--emit', emit, *args], cwd=work,
+    def invoke(*args, emit='checked-modules', error=None, outer=()):
+        result = subprocess.run([compiler, *outer, 'build', '--emit', emit, *args], cwd=work,
                                 capture_output=True, timeout=120, env=env)
         tools.require(result.returncode == int(error is not None) and not result.stdout and
                       (error in result.stderr if error else not result.stderr),
@@ -1144,8 +1179,8 @@ def checked_modules(scratch, compiler):
     def counts(inferred=0, reused=0):
         return dict(inference_calls=inferred, accepted=inferred, reused=reused, rejected_trials=0)
 
-    def check(reasons, statuses, *flags):
-        invoke(*flags, *args)
+    def check(reasons, statuses, *flags, outer=(), suffix=()):
+        invoke(*flags, *args, *suffix, outer=outer)
         for report, rows, reason, (ci, co) in zip(reports, groups, reasons, statuses, strict=True):
             exact = reason == 'exact'
             comparison = 'same' if exact else 'unknown'
@@ -1176,15 +1211,40 @@ def checked_modules(scratch, compiler):
     tools.require(not any(p.exists() for p in reports), 'stale module report')
     check(['exact'] * 2, [retained] * 2)
 
+    # Ordinary exact recovery trusts the committed pair. ICH must detect
+    # a stale result in a plan step or the root and keep canonical hits.
+    ich = '-Zincremental-verify-ich'
+    for name, block, outer, flags, suffix in [('alpha', 0, [ich], [], []),
+                                               ('beta', 1, [], [ich], []),
+                                               ('alpha', 2, [], [], [ich])]:
+        stale = stale_module_result(work, name, block)
+        invoke(*(args if name == 'beta' else [a, '-o', work / name]))
+        hit = json.loads((work / (name + '.queries')).read_bytes())
+        tools.require(hit['reason'] == 'exact' and
+                      [(work / (name + ext)).read_bytes() for ext in ('.mlfci', '.mlfco')] == stale,
+                      'expected ordinary header-only recovery')
+        reasons = ['damaged-generation' if r.stem == name else 'exact' for r in reports]
+        statuses = [written if r.stem == name else retained for r in reports]
+        check(reasons, statuses, *flags, outer=outer, suffix=suffix)
+        check(['exact'] * 2, [retained] * 2, ich)
+    env['MLF_INCREMENTAL'] = '0'
+    check(['exact'] * 2, [retained] * 2, ich)
+    del env['MLF_INCREMENTAL']
+    check(['unmanaged'] * 2, [written] * 2, ich, '--verify-artifacts')
+    invoke('--no-incremental', ich, *args, error=b'cannot be combined')
+    invoke(ich, *args, outer=[ich], error=b'Crate compilation')
+    invoke(*args[:-1], ich, error=b'Crate compilation')
+    invoke('--no-incremental', ich, *args, emit='checked-artifacts', error=b'does not support')
+
     # Changing either member of the import cycle checks both. The self
     # edge in the other component must not turn into a package-wide miss.
-    def edit(file, before, after, dirty, inferred):
+    def edit(file, before, after, dirty, inferred, *flags):
         path = work / file
         original = path.read_text(encoding='utf-8')
         tools.require(original.count(before) == 1, file)
         for content in (original.replace(before, after), original):
             write(file, content)
-            invoke(*args)
+            invoke(*flags, *args)
             report = json.loads(reports[0].read_bytes())
             changed = {r['module'] for r in report['modules'] if r['action'] == 'check'}
             tools.require(report['reason'] == 'partial' and changed == dirty and not report['repinned']
@@ -1197,6 +1257,7 @@ def checked_modules(scratch, compiler):
 
     edit('A.emlf', 'seed = 42', 'seed = 43', {'A', 'B'}, 2)
     edit('Self.emlf', 'local = 5', 'local = 6', {'Self'}, 1)
+    edit('A.emlf', 'seed = 42', 'seed = 43', {'A', 'B'}, 2, ich)
 
     # The inferred public type changes, but neither the other local
     # component nor the external consumer uses that symbol.
@@ -1305,6 +1366,19 @@ def checked_modules(scratch, compiler):
     edited = products()
     invoke('--no-incremental', '--verify-artifacts', *chain_args, emit='checked-artifacts')
     tools.require(products() == edited, 'symbol cutoff differs from full verification')
+
+    # Revert the public edit under ICH. Verify the saved results even
+    # when the downstream replay operates on encoded term blocks.
+    write('Origin.emlf', 'module Origin (seed) where\nhidden = 43\nseed :: Int\nseed = hidden\n')
+    invoke(ich, *chain_args)
+    for name in ('relay', 'top'):
+        decision(name, 'resealed')
+    restored = products()
+    invoke('--no-incremental', '--verify-artifacts', *chain_args, emit='checked-artifacts')
+    tools.require(products() == restored, 'ICH relay differs from full verification')
+    invoke(ich, *chain_args)
+    for name in ('origin', 'relay', 'top'):
+        decision(name, 'exact')
 
     # Bare deriving in the guest syntax uses the intrinsic class even
     # when the source import supplies only Int. The selector stays hidden.

@@ -203,7 +203,7 @@ compileCrateCommand noIncremental verifyAll arguments = case stripCheckedFlags n
 
 -- Keep legacy consumers on their established format until they can
 -- independently check every part of the new interface and object.
-emitArtifacts modules noIncremental arguments = case stripCheckedFlags noIncremental False arguments of
+emitArtifacts modules noIncremental outerIch arguments = case stripCheckedFlags noIncremental outerIch arguments of
   Left message -> fatal message
   Right (disabled, verifyIch, options) ->
     let invalid arg = invalidCheckedPlanArg arg || isCheckedValueOption arg || eqString arg "--verify-artifacts"
@@ -212,9 +212,9 @@ emitArtifacts modules noIncremental arguments = case stripCheckedFlags noIncreme
             then fatal crateUsage
             else do
               let witness () = L.mapOptional L.fst Prepared.cratePrelude
-              mode <- if modules then ioBind (CrateSession.resolveIncrementalMode disabled False) requireResult
+              mode <- if modules then ioBind (CrateSession.resolveIncrementalMode disabled verifyIch) requireResult
                 else ioReturn CrateSession.NonIncremental
-              let run = if modules then CrateSession.runCheckedModules mode verify
+              let run = if modules then CrateSession.runCheckedModules mode verify verifyIch
                         else CrateSession.runCheckedArtifacts verify
               ioBind (run witness Prepared.installCompilerPrelude plan file prefix) requireResult
         select verify args = case args of
@@ -222,9 +222,8 @@ emitArtifacts modules noIncremental arguments = case stripCheckedFlags noIncreme
             if invalid path then fatal crateUsage else run verify (Just path) file prefix
           [file, "-o", prefix] -> run verify Nothing file prefix
           _ -> fatal crateUsage
-     in if verifyIch || L.not (modules || disabled)
-          then if modules then fatal "checked-modules does not support -Zincremental-verify-ich"
-               else fatal "checked-artifacts requires --no-incremental and does not support -Zincremental-verify-ich"
+     in if L.not modules && (verifyIch || L.not disabled)
+          then fatal "checked-artifacts requires --no-incremental and does not support -Zincremental-verify-ich"
           else case options of
             "--verify-artifacts" : rest -> select True rest
             _ -> select False options
@@ -419,8 +418,8 @@ emitLibraryStage noIncremental arguments = case stripNoIncremental noIncremental
 emitStage :: Bool -> String -> [String] -> IO ()
 emitStage noIncremental kind arguments = case kind of
   "checked" -> compileCrateCommand noIncremental False arguments
-  "checked-artifacts" -> emitArtifacts False noIncremental arguments
-  "checked-modules" -> emitArtifacts True noIncremental arguments
+  "checked-artifacts" -> emitArtifacts False noIncremental False arguments
+  "checked-modules" -> emitArtifacts True noIncremental False arguments
   "llvm" -> emitLLVMStage noIncremental False arguments
   "library-llvm" -> emitLibraryStage noIncremental arguments
   "object" -> ioBind (PlanBuild.objectCommandWith noIncremental False kind arguments) requireResult
@@ -465,6 +464,7 @@ verifiedBuild arguments = case arguments of
     if eqString kind "checked"
       then compileCrateCommand False True rest
       else case kind of
+        "checked-modules" -> emitArtifacts True False True rest
         "llvm" -> emitLLVMStage False True rest
         "object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
         "library-object" -> ioBind (PlanBuild.objectCommand True kind rest) requireResult
@@ -987,7 +987,7 @@ crateUsage =
     ++ "  emlf build --emit object --object PATH --interface FILE.mlfci [--cache DIR --query-report FILE | --native-request FILE]\n"
     ++ "  emlf build --emit library-object --object PATH (FILE.mlfci | SPEC -o PREFIX) --native-request FILE [--closure-report FILE]\n"
     ++ "  emlf build --emit checked|llvm SPEC -o PREFIX [--no-incremental] [--codegen-cache DIR --query-report FILE]\n"
-    ++ "  emlf build --emit checked-modules [--no-incremental] [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
+    ++ "  emlf build --emit checked-modules [--no-incremental|-Zincremental-verify-ich] [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
     ++ "  emlf build --emit checked-artifacts --no-incremental [--verify-artifacts] [--steps PLAN] SPEC -o PREFIX\n"
     ++ "  emlf build --emit llvm|object [--object PATH] --interface FILE.mlfci --installed PLAN [--native-request FILE]\n"
     ++ "  emlf build --emit library-llvm|library-object [--object PATH] FILE.mlfci --installed PLAN --native-request FILE\n"

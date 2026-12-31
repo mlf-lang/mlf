@@ -15,7 +15,7 @@ module Bootstrap.ArtifactPair
   ( Interface, Complete, surfaces, contents, schedule, inventory, need, attempt,
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
-    writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal, relocate,
+    writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, verifyResults, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal, relocate,
     relayCosts, openRelay, Rebound, reboundMetadata, Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
@@ -274,12 +274,14 @@ blockHashes images =
           seq digest (collect (digest : acc) rest)
    in collect [] images
 
-contract (M.Context pkg deps _ _ _ _) images = do
-  let dep (M.Dependency p identity _ _) = (p,identity)
-  ids <- blockHashes images
-  ioReturn (pkg,map dep deps,ids)
+logicalDependency (M.Dependency pkg stamp _ _) = (pkg,stamp)
+physicalDependency (M.Dependency _ _ path pin) = (path,pin)
 
-locations (M.Context _ deps _ _ _ _) = map (\(M.Dependency _ _ path pin) -> (path,pin)) deps
+contract (M.Context pkg deps _ _ _ _) images = do
+  ids <- blockHashes images
+  ioReturn (pkg,map logicalDependency deps,ids)
+
+locations (M.Context _ deps _ _ _ _) = map physicalDependency deps
 
 -- Path arguments and returned digests are in interface, object order.
 -- Only the final interface records physical locations and the object pin.
@@ -431,9 +433,8 @@ snapshot budget bytes pin name = attempt (do
 reseal limit bytes (Pending _ (Metadata pkg deps edges object _) (Saved _ cap raw _) after checker) pins = do
   R.require (length pins == length deps && all M.validDigest pins) "artifact replacement pins"
   hashes <- blockHashes raw
-  let logical (M.Dependency p stamp _ _) = (p,stamp)
-      locate (M.Dependency _ _ path _) pin = (path,pin)
-      row = ((pkg,map logical deps,hashes),zipWith locate deps pins,object)
+  let locate (M.Dependency _ _ path _) pin = (path,pin)
+      row = ((pkg,map logicalDependency deps,hashes),zipWith locate deps pins,object)
   (header,_) <- encode (interfaceCodec (Just checker)) cap (row,Just edges)
   (Image _ chunks,_) <- envelope R.InterfaceFile (T.replayLimit limit after) (header : raw)
   size <- lengthByteArray bytes
@@ -445,8 +446,7 @@ reseal limit bytes (Pending _ (Metadata pkg deps edges object _) (Saved _ cap ra
 -- Rewriting the header never supplies admission of either pair.
 relocate :: T.Budget -> Pending -> [(String,String)] -> IO ByteArray
 relocate limit (Pending _ (Metadata pkg deps edges object _) (Saved _ _ raw _) _ checker) locations = do
-  let logical (M.Dependency p stamp _ _) = (p,stamp)
-      valid (path,pin) = stringLength path > 0 && M.validDigest pin
+  let valid (path,pin) = stringLength path > 0 && M.validDigest pin
       account left chunks = case chunks of
         [] -> ioReturn left
         bytes : more -> do
@@ -456,7 +456,7 @@ relocate limit (Pending _ (Metadata pkg deps edges object _) (Saved _ _ raw _) _
   R.require (length deps == length locations && all valid locations) "artifact relocation rows"
   afterViews <- account limit raw
   hashes <- blockHashes raw
-  let row = ((pkg,map logical deps,hashes),locations,object)
+  let row = ((pkg,map logicalDependency deps,hashes),locations,object)
   (header,afterHeader) <- encode (interfaceCodec (Just checker)) afterViews (row,Just edges)
   (Image _ chunks,final) <- envelope R.InterfaceFile afterHeader (header : raw)
   let available left = W.maxBytes (fst (T.allowance left))
@@ -611,17 +611,41 @@ sameBlocks (Indexed (Pending _ _ (Saved _ _ views _) _ _) _ _ _ parts (Saved _ _
       ioReturn (equal && stable && length parts == length fresh && length parts == length bodies)
     _ -> ioReturn False
 
-indexedInput pending@(Pending _ (Metadata _ _ _ pin _) _ next checker) source = attempt (do
+indexedInput pending source = attempt (do
+  (_,indexed) <- decodeIndexed pending source
+  ioReturn indexed)
+
+decodeIndexed pending@(Pending _ (Metadata _ _ _ pin _) _ next checker) source = do
   (_,blocks,initial) <- readEnvelope R.ObjectFile source (Just pin) next
   case blocks of
     header : raw : rest -> do
-      (_,after) <- decode (M.versioned 4 (Just checker) M.objectHeader) initial header
+      (((_,groups),_),after) <- decode (M.versioned 4 (Just checker) M.objectHeader) initial header
       (index,left) <- decode Index.codec after raw
       charged <- need (Index.charge index left)
       (parts,final) <- many (decode M.part) charged rest
       let saved = Saved header (T.replayLimit initial after) rest (T.replayLimit charged final)
-      ioReturn (Indexed pending index raw (T.replayLimit after left) parts saved final)
-    _ -> need (Left "missing artifact object index"))
+      ioReturn (groups,Indexed pending index raw (T.replayLimit after left) parts saved final)
+    _ -> need (Left "missing artifact object index")
+
+-- The original SCC index and the final bodies share a single object.
+-- Recompute both pins from the decoded results, with each block bounded
+-- by its own read charge. This checks content, never grants admission.
+verifyResults :: T.Budget -> ByteArray -> ByteArray -> IO (Either String ())
+verifyResults limit ci co = attempt (do
+  pending@(Pending pin (Metadata pkg deps edges object views) (Saved _ front _ public) next checker) <-
+    discoverFrom limit (Snapshot ci) >>= need
+  (groups,Indexed _ index _ table parts (Saved _ header _ bodies) final) <- decodeIndexed pending (Snapshot co)
+  (surfaces,_) <- many (encode M.surface) public views
+  hashes <- blockHashes surfaces
+  let identity = (pkg,map logicalDependency deps,hashes)
+  (payloads,_) <- many (encode M.part) bodies parts
+  (wire,_) <- encode Index.codec table index
+  (manifest,_) <- encode (M.versioned 4 (Just checker) M.objectHeader) header ((identity,groups),Just edges)
+  (Image actual _,_) <- envelope R.ObjectFile (T.replayLimit next final) (manifest : wire : payloads)
+  checkPin object actual
+  (row,_) <- encode (interfaceCodec (Just checker)) front ((identity,map physicalDependency deps,actual),Just edges)
+  (Image digest _,_) <- envelope R.InterfaceFile (T.replayLimit limit next) (row : surfaces)
+  R.require (eqString digest pin) "artifact result fingerprint")
 
 meterIndexed sizes layouts types (Indexed pending index bytes cap parts saved left) = do
   next <- Index.meter (Index.Source index layouts types sizes) left
@@ -670,9 +694,7 @@ reboundMetadata (Rebound pin metadata) = (pin,metadata)
 openRelay limit pending@(Pending _ (Metadata pkg saved oldEdges object views)
               (Saved _ _ raw surfaceCost) remaining checker) co package charges = do
   (_,blocks,initial) <- readEnvelope R.ObjectFile (Snapshot co) (Just object) remaining
-  let logical (M.Dependency p fingerprint _ _) = (p,fingerprint)
-      location (M.Dependency _ _ path digest) = (path,digest)
-      refuse = "incomplete relay metadata"
+  let refuse = "incomplete relay metadata"
       spend costs budget = case T.debit costs budget of
         Just after -> ioReturn after
         Nothing -> need (Left refuse)
@@ -698,7 +720,7 @@ openRelay limit pending@(Pending _ (Metadata pkg saved oldEdges object views)
     header : wire : bodies -> do
       (((_,schedule),_),second) <- decode codec initial header
       _ <- compareRow codec refuse (T.replayLimit initial second) header
-            (((pkg,map logical saved,hashes),schedule),Just oldEdges)
+            (((pkg,map logicalDependency saved,hashes),schedule),Just oldEdges)
       (index,third) <- decode Index.codec second wire
       checked <- need (Index.charge index third)
       (outlines,_) <- many outline checked bodies
@@ -707,7 +729,7 @@ openRelay limit pending@(Pending _ (Metadata pkg saved oldEdges object views)
       let rebind current direct layouts types widths = do
             let M.Edges _ reach entry = oldEdges
                 edges = Just (M.Edges direct reach entry)
-                identity = (pkg,map logical current,hashes)
+                identity = (pkg,map logicalDependency current,hashes)
                 unchanged (M.Dependency p _ path _) (M.Dependency q _ file _) =
                   eqString p q && eqString path file
             R.require (eqList unchanged saved current) refuse
@@ -720,7 +742,7 @@ openRelay limit pending@(Pending _ (Metadata pkg saved oldEdges object views)
             b4 <- spend (T.costs (T.replayLimit second third)) b3
             b5 <- need (Index.charge index b4) >>= Index.meter (Index.Source index layouts types widths)
             (newObject,newCo,b6) <- join R.ObjectFile b5 (h : wire : bodies)
-            (front,b7) <- encode (interfaceCodec (Just checker)) b6 ((identity,map location current,newObject),edges)
+            (front,b7) <- encode (interfaceCodec (Just checker)) b6 ((identity,map physicalDependency current,newObject),edges)
             (newPin,newCi,b8) <- join R.InterfaceFile b7 (front : raw)
             _ <- spend checks b8
             let bound = Metadata pkg current (M.Edges direct reach entry) newObject views
