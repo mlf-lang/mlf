@@ -1,0 +1,170 @@
+-- Binary64, explicit operation order. IDs 0 and 4 mean sky and ground.
+data Vec3 = Vec3 !Double !Double !Double
+data Ball = Ball !Vec3 !Double !Int
+data Hit = Hit !Double !Int
+
+tMin = 0.000001
+shadowEps = 0.00001
+eye = Vec3 0.0 0.0 0.0
+up = Vec3 0.0 1.0 0.0
+light = Vec3 (-0.48) 0.80 (-0.36)
+highlight = Vec3 (-0.36) 0.48 (-0.80)
+teal = Ball (Vec3 0.40 (-0.02) 5.85) 1.23 1
+coral = Ball (Vec3 (-1.12) (-0.35) 4.30) 0.90 2
+gold = Ball (Vec3 1.14 (-0.69) 3.95) 0.56 3
+miss = Hit 1.0e30 0
+
+sub :: Vec3 -> Vec3 -> Vec3
+sub (Vec3 x y z) (Vec3 i j k) =
+  Vec3 (subDouble x i) (subDouble y j) (subDouble z k)
+
+step :: Vec3 -> Double -> Vec3 -> Vec3
+step (Vec3 x y z) t (Vec3 i j k) =
+  Vec3 (addDouble x (mulDouble t i)) (addDouble y (mulDouble t j)) (addDouble z (mulDouble t k))
+
+dot :: Vec3 -> Vec3 -> Double
+dot (Vec3 x y z) (Vec3 i j k) =
+  addDouble (addDouble (mulDouble x i) (mulDouble y j)) (mulDouble z k)
+
+hitId :: Hit -> Int
+hitId (Hit t ident) = ident
+
+-- Strict comparison preserves the earlier primitive at an exact tie.
+consider :: Hit -> Double -> Int -> Hit
+consider best t ident = case best of
+  Hit bound old -> if ltDouble tMin t && ltDouble t bound then Hit t ident else best
+
+sphere :: Vec3 -> Vec3 -> Double -> Ball -> Hit -> Hit
+sphere o d a (Ball center radius ident) best =
+  let
+    v = sub center o
+    half = dot v d
+    c = subDouble (dot v v) (mulDouble radius radius)
+    disc = subDouble (mulDouble half half) (mulDouble a c)
+  in if ltDouble disc 0.0 then best
+     else
+       let
+         root = sqrtDouble disc
+         near = divDouble (subDouble half root) a
+         t = if ltDouble tMin near then near else divDouble (addDouble half root) a
+       in consider best t ident
+
+trace :: Vec3 -> Vec3 -> Hit
+trace o d =
+  let
+    a = dot d d
+    first = sphere o d a teal miss
+    second = sphere o d a coral first
+    best = sphere o d a gold second
+  in case d of
+    Vec3 x dy z -> if ltDouble dy 0.0 then
+      case o of
+        Vec3 i oy k -> consider best (divDouble (subDouble (-1.25) oy) dy) 4
+      else best
+
+blocked :: Vec3 -> Vec3 -> Bool
+blocked p n = 0 < hitId (trace (step p shadowEps n) light)
+
+-- Adding 2^52 rounds a nonnegative channel to units (ties to even).
+-- On [0,255] the low eight significand bits then contain the result.
+channel :: Double -> Int
+channel x =
+  if ltDouble x 0.0 then 0
+  else if ltDouble 255.0 x then 255
+  else andInt (doubleToBits (addDouble 4503599627370496.0 x)) 255
+
+rgb :: Vec3 -> Int
+rgb (Vec3 r g b) = (channel r * 256 + channel g) * 256 + channel b
+
+normal :: Vec3 -> Ball -> Vec3
+normal p (Ball center radius ident) = step eye (divDouble 1.0 radius) (sub p center)
+
+square :: Double -> Double
+square x = mulDouble x x
+
+glint :: Vec3 -> Double
+glint n =
+  let s = dot n highlight
+  in if ltDouble s 0.0 then 0.0
+     else mulDouble 105.0 (square (square (square (square (square s)))))
+
+shade :: Vec3 -> Vec3 -> Vec3 -> Bool -> Int
+shade p n base ground =
+  let
+    cosine = dot n light
+    lit = if ltDouble 0.0 cosine then if blocked p n then False else True else False
+    k = if lit then addDouble 0.24 (mulDouble 0.76 cosine) else 0.24
+    s = if ground then 0.0 else if lit then glint n else 0.0
+  in rgb (step (Vec3 s s s) k base)
+
+pixel :: Int -> Int -> Int -> Int -> Int
+pixel x y w h =
+  let
+    dx = divDouble (subDouble (mulDouble 2.0 (addDouble (intToDouble x) 0.5)) (intToDouble w)) (intToDouble h)
+    dy = subDouble 0.78 (divDouble (mulDouble 2.0 (addDouble (intToDouble y) 0.5)) (intToDouble h))
+    d = Vec3 dx dy 1.75
+  in case trace eye d of
+    Hit t ident ->
+      if ident == 0 then rgb (step (Vec3 225.0 239.0 250.0) dy (Vec3 (-161.0) (-96.0) (-29.0)))
+      else
+        let p = step eye t d
+        in if ident == 4 then shade p up (step (Vec3 241.0 249.0 255.0) dy (Vec3 48.0 36.0 17.0)) True
+           else if ident == 1 then shade p (normal p teal) (Vec3 31.0 186.0 186.0) False
+           else if ident == 2 then shade p (normal p coral) (Vec3 255.0 88.0 61.0) False
+           else shade p (normal p gold) (Vec3 255.0 191.0 47.0) False
+
+-- No pixel buffer or deferred accumulator in the timed path.
+checksum :: Int -> Int -> Int -> Int -> Int
+checksum w h i acc =
+  if i == w * h then acc
+  else
+    let next = (acc * 65599 + pixel (i % w) (i / w) w h) % 1000000007
+    in seq next (checksum w h (i + 1) next)
+
+emit :: ByteArray -> Int -> Int -> Int -> IO ()
+emit row w h i =
+  if i == w * h then return ()
+  else do
+    let x = i % w
+    let c = pixel x (i / w) w h
+    writeByteArray row (3 * x) (c / 65536)
+    writeByteArray row (3 * x + 1) ((c / 256) % 256)
+    writeByteArray row (3 * x + 2) (c % 256)
+    if x + 1 == w then putBytes row 0 (3 * w) else return ()
+    emit row w h (i + 1)
+
+probes :: IO ()
+probes = do
+  let z = Vec3 0.0 0.0 1.0
+  let far = Ball (Vec3 0.0 0.0 5.0) 1.0 1
+  let near = Ball (Vec3 0.0 0.0 3.0) 1.0 2
+  let tie = Ball (Vec3 0.0 0.0 4.0) 2.0 3
+  let a = sphere eye z 1.0 far miss
+  let b = sphere eye z 1.0 near miss
+  putStr (showInt (hitId (trace eye up)) ++ " ")
+  putStr (showInt (hitId (sphere eye z 1.0 near a)) ++ " ")
+  putStr (showInt (hitId (sphere eye z 1.0 far b)) ++ " ")
+  putStr (showInt (hitId (sphere eye z 1.0 tie b)) ++ " ")
+  putStr (showInt (hitId (sphere eye z 1.0 near (sphere eye z 1.0 tie miss))) ++ " ")
+  putStr (if blocked (Vec3 0.4 (-1.25) 5.85) up then "1 " else "0 ")
+  putStr (if blocked (Vec3 (-5.0) (-1.25) 2.0) up then "1 " else "0 ")
+  putStr (showInt (hitId (consider miss tMin 1)) ++ " ")
+  putStrLn (showInt (hitId (sphere (Vec3 0.0 0.0 3.0) z 1.0 near miss)))
+
+run :: Int -> Int -> String -> IO ()
+run w h mode =
+  if w == 0 then exitWith 2
+  else if eqString mode "probe" then probes
+  else if eqString mode "check" then putStrLn (showInt (checksum w h 0 0))
+  else if eqString mode "ppm" then do
+    putStrLn ("P6\n" ++ showInt w ++ " " ++ showInt h ++ "\n255")
+    row <- newByteArray (3 * w) 0
+    emit row w h 0
+  else exitWith 2
+
+main = do
+  size <- getArg 0
+  mode <- getArg 1
+  let w = if eqString size "smoke" then 96 else if eqString size "full" then 1920 else 0
+  let h = w * 9 / 16
+  run w h mode
