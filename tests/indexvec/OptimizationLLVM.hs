@@ -10300,6 +10300,95 @@ wave3OptimizeChecks = do
   check "W3 spineCanSpecialize False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecialize spSelf spSelfVal spSelfSpine)
   check "W3 spineCanSpecializeWith False on letrec self-use bare base (P1 regression)" False (O.spineCanSpecializeWith IS.empty spSelf spSelfVal spSelfSpine)
 
+-- All actuals determine the worker proof. No field or erased binder
+-- annotation is sufficient on its own, including on the raw Core path.
+privatePrefixChecks :: IO ()
+privatePrefixChecks = do
+  let ctor = "Reading"
+      tags = M.fromList H.v_compareString [(ctor,(91,2))]
+      facts = CF.fromFrontendMetadata tags [(ctor,[True,True],"Mod:$strict$Reading")] []
+      partial = CF.fromFrontendMetadata tags [(ctor,[True,False],"Mod:$strict$Reading")] []
+      apply f args = IR.mkApp (var f) args
+      op p xs = IR.mkApp (IR.CPrim p) xs
+      diff a b = op T.PSubDouble [a,b]
+      branch c t e = op T.PIfThenElse [c,t,e]
+      boxed x y = IR.mkApp (IR.CCon ctor) [x,y]
+      input = boxed (dblLit 2) (dblLit 5)
+      choose x y = branch (op T.PLtDouble [diff (var 15) (var 16),var 12]) x y
+      select x y = IR.CCase (var 11) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern ctor [T.Just (name 15),T.Just (name 16)]) (choose x y)]
+      worker body = IR.mkLam [(name 11,IR.RepPtr),(name 12,IR.RepDouble),(name 13,IR.RepPtr),(name 14,IR.RepPtr)] body
+      first a b = IR.mkSeqCore IR.RepPtr (var a) (var b)
+      common = select (first 13 14) (var 13)
+      call x d = apply 10 [x,d,intLit 3,intLit 8]
+      good = call input (dblLit 0)
+      mk body use = letE (name 10) (worker body) use
+      prefix e = case e of
+        IR.CCase (IR.CVar p) T.Nothing _ [IR.CoreAlt _ body] -> O.nameId p : prefix body
+        _ -> []
+      runCase proof body use =
+        case A.privateProductPrefixes proof (mk body use) of
+          IR.CLet _ _ rhs _ ->
+            prefix (snd (IR.lambdas rhs))
+          _ -> error "lost private worker"
+      none msg pr body use = check msg [11] (runCase pr body use)
+  check "private scalar and ordered intersection" [11,12,13] (runCase facts common good)
+  check "stop at the first branch disagreement" [11,12] (runCase facts (select (first 13 14) (first 14 13)) good)
+  none "empty declaration" CF.emptyFacts common good
+  none "not all fields strict" partial common good
+  none "conditional scalar has no success proof" facts common (call input (IR.CBool True))
+  none "wrong raw field" facts common (call (boxed (IR.CBool True) (dblLit 1)) (dblLit 1))
+  none "one untrusted actual blocks the meet" facts common (letE (name 32) (call (intLit 3) (dblLit 3)) good)
+  none "partial application" facts common (letE (name 32) (apply 10 [input]) good)
+  none "overapplication" facts common (letE (name 32) (IR.CApp good (intLit 8)) good)
+  none "worker as a value" facts common (letE (name 32) (var 10) good)
+  check "a possible failure blocks both later demands" [] $ runCase facts (IR.mkSeqCore IR.RepPtr (op T.PQuotInt [intLit 1,intLit 0]) common) good
+
+  let gated = select (var 13) (var 13)
+      trap = op T.PQuotInt [intLit 1,intLit 0]
+      failFirst i = letE (name i) trap (first i 13)
+      both = select (failFirst 60) (failFirst 61)
+      letShared = letE (name 17) (diff (var 15) (var 16)) $
+                    branch (op T.PLtDouble [var 17, var 12]) (first 13 14) (var 13)
+      wrap inner = IR.CCase (var 11) T.Nothing IR.RepPtr
+        [IR.CoreAlt (T.XConstructorPattern ctor [T.Just (name 15),T.Just (name 16)]) inner]
+      bypassed = letE (name 18) trap common
+      nested = IR.mkSeqCore IR.RepPtr trap (var 13)
+  none "nested case on a compound subject is ineligible" facts (select nested nested) good
+  check "total shared prefix is reusable" [11,12,13] (runCase facts (wrap letShared) good)
+  check "stop before the first failure in both arms" [11,12] (runCase facts both good)
+  check "unused failure is never made strict" [11,12,13] (runCase facts bypassed good)
+  -- The prefix scan stops at let 18 and would miss a force inside its body.
+  let expected = foldr (IR.mkSeqCore IR.RepPtr . var) bypassed [11,12,13]
+  check "the unused failing let and its body remain intact" True
+    (O.sameStableInput (mk expected good) (A.privateProductPrefixes facts (mk bypassed good)))
+  none "the parameter representation is no proof" facts gated (call input trap)
+  none "a raw application can delay a field" facts common (call (boxed trap (dblLit 2)) (dblLit 2))
+  let opaque = apply 50 [intLit 1]
+      beforeUnknown = wrap (IR.mkSeqCore IR.RepPtr opaque (var 13))
+  none "unknown call blocks later forces" facts beforeUnknown good
+  let rec = IR.CLetRec [(name 10,IR.RepPtr,worker common)] good
+  check "no recursive candidate" True (O.sameStableInput rec (A.privateProductPrefixes facts rec))
+  let flags g u v = apply 10 [input,g,u,v]
+      conditional = wrap (branch (var 12) (first 13 14) (var 14))
+      on = flags (IR.CBool True) trap trap
+      off x = flags (IR.CBool False) x trap
+      sites x = letE (name 35) on (off x)
+  check "a literal on the opposite side is already a value"
+    [11,12,13,14] (runCase facts conditional (sites (intLit 5)))
+  check "two potentially failing choices stay in their arms"
+    [11,12] (runCase facts conditional (sites trap))
+  check "moving a value on the first arm preserves the opposite failure"
+    [11,12,14] (runCase facts conditional (letE (name 37) (flags (IR.CBool True) trap (intLit 8)) (off trap)))
+  let swapped = wrap (branch (var 12) (first 13 14) (first 14 13))
+      unknown = flags (op T.PLtDouble [dblLit 0,dblLit 1]) trap trap
+  check "a nonliteral Boolean use cancels the split"
+    [11,12] (runCase facts swapped (letE (name 36) unknown (sites (intLit 5))))
+  let wide = IR.CCase (var 11) T.Nothing IR.RepPtr
+        [IR.CoreAlt (T.XConstructorPattern ctor (replicate 16384 T.Nothing)) common]
+      wideProgram = mk wide good
+  check "wide pattern slots abort registration before the body"
+    True (O.sameStableInput wideProgram (A.privateProductPrefixes facts wideProgram))
+
 -- Exercise product forwarding on the checked, unique-identity call walk.
 -- Compare with the independently built sequence of demanded fields, not
 -- just an allocation count. Both input and output retain the worker bodies.
@@ -10798,7 +10887,7 @@ localSlotChecks = do
   check "protect only f" [20] (IM.elems keptOrigins)
 
 run :: IO ()
-run = productForwardingChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = privatePrefixChecks >> productForwardingChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

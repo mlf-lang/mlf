@@ -14,6 +14,7 @@ import qualified Bootstrap.Data as D
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.LLVM.Analysis as Analysis
 import qualified Bootstrap.LLVM.Build as Build
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
@@ -374,7 +375,9 @@ prepareCheckedWithFacts strictRows newtypeRows requireIO checked =
                                                       Optimize.optimizeCheckedWithProtectedOrigins (IM.keysSet rawWrappers) erased
                                                     remapped = CF.remapWrapperIds origins rawWrappers
                                                  in seq remapped (opt, remapped)
-                                          lowered = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
+                                          owned = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
+                                          -- Keep the proof private to the shared, checked whole program.
+                                          lowered = Analysis.privateProductPrefixes ctorFacts owned
                                           -- Re-verify surviving wrappers against `lowered` so unary `!` constructors
                                           -- erased by Wrappers.optimizeOwned or dead wrappers are never specialized.
                                           finalWrappers = CF.verifyStrictWrappersSpine remappedWrappers lowered
