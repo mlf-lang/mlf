@@ -126,6 +126,7 @@ data DirectCheckedStep
   = DirectReplayOrdinary
   | DirectRefinedSteps [([V.Index Declaration], Source.CheckedContracts -> Either String Source.PreparedGroup)]
   | DirectCheckedStep DirectState
+  | DirectForward [V.Index Declaration] DirectState
 
 -- This bounded memo belongs to one compilation. A template is an abstract,
 -- already checked implementation, not a saved result for a declaration ID.
@@ -2782,31 +2783,47 @@ updateParameterInventory scope initial seen params ids = case ids of
                   Nothing -> params
              in seq nextSeen (seq nextParams (updateParameterInventory scope initial nextSeen nextParams rest))
 
-resolveRequestsDirect ::
-  Bool ->
-  Open.Environment ->
-  Source.GroupSlots ->
-  Boundary.RequestBatch ->
-  Either String [(Int, Maybe XTerm)]
-resolveRequestsDirect trial env slots (Boundary.RequestBatch candidates requests) =
+-- This is the single adapter for the three indexed evidence paths.
+-- The ordinary query graph has no per-attempt module receipt. Keep its
+-- resolver shared and its observer off. The direct checker returns a
+-- private accumulator only on success. Recursive solver and lowering
+-- events are still unavailable, so root observations remain conservative.
+indexedEvidence make env candidates =
+  make
+    (Open.dataEnvironment env)
+    M.empty
+    (map Boundary.candidateTriple candidates)
+
+-- Keep the state with this attempt. The observer-enabled inference
+-- entry points will also supply the initial state of the finish pass.
+observeIndexed run declarations givens candidates =
+  let resolve = Evidence.indexedResolver declarations givens candidates
+   in \queries goal ->
+        let next = case run of
+              Nothing -> queries
+              Just _ -> Cut.observeGoal goal queries
+         in (next,resolve goal)
+
+resolveRequestsDirect trial env slots batch =
+  mapEither fst (resolveObservedRequests Nothing trial env slots batch)
+
+resolveObservedRequests run trial env slots (Boundary.RequestBatch candidates requests) =
   case requests of
-    [] -> Right []
+    [] -> Right ([],Cut.unknownQueries)
     _ -> case evidenceNames slots candidates of
       Left e -> Left e
       Right _ ->
-        let resolver =
-              Evidence.indexedResolver
-                (Open.dataEnvironment env)
-                M.empty
-                (map Boundary.candidateTriple candidates)
-            walk acc remaining = case remaining of
-              [] -> Right (reverse acc)
-              (ordinal, goal) : rest -> case resolver goal of
-                Left (Evidence.NoEntailment _) -> walk ((ordinal, Nothing) : acc) rest
-                Left (Evidence.InvalidEvidence message) ->
-                  if trial then walk ((ordinal, Nothing) : acc) rest else Left message
-                Right proof -> walk ((ordinal, Just proof) : acc) rest
-         in walk [] requests
+        let resolver = indexedEvidence (observeIndexed run) env candidates
+            walk acc queries remaining = case remaining of
+              [] -> Right (reverse acc,queries)
+              (ordinal, goal) : rest ->
+                let (next,result) = resolver queries goal
+                    proceed answer = seq next (walk ((ordinal,answer) : acc) next rest)
+                 in case result of
+                      Left (Evidence.NoEntailment _) -> proceed Nothing
+                      Left (Evidence.InvalidEvidence message) -> if trial then proceed Nothing else Left message
+                      Right proof -> proceed (Just proof)
+         in walk [] Cut.unknownQueries requests
 
 rejectedDirectStep trial message = if trial then ioReturn (Right DirectReplayOrdinary) else ioReturn (Left message)
 
@@ -2820,15 +2837,13 @@ runDirectGroupsWithDeps deps share memberFile newtypes scriptEntry owned occurre
         Nothing -> Nothing
         Just (setup,_) -> case setup inventory of
           (reachable,select) -> Just (reachable,select,M.map reachable initial)
-      advance Nothing _ = Nothing
-      advance (Just (reachable,select,table)) (DirectState contracts _ objects _ _) = case objects of
-        ((_, _, ids), _) : _ ->
+      advance Nothing _ _ = Nothing
+      advance (Just (reachable,select,table)) (DirectState contracts _ _ _ _) ids =
           let install acc i = case M.lookup Source.compareDecl i (Source.checkedIndexed contracts) of
                 Nothing -> M.delete Source.compareDecl i acc
                 Just contract -> M.insert Source.compareDecl i (reachable contract) acc
               updated = foldlStrict install table ids
            in seq updated (Just (reachable,select,updated))
-        [] -> Nothing
       go cached groups state = case groups of
         [] -> case state of
           DirectState contracts _ objects inferred statistics ->
@@ -2895,14 +2910,25 @@ runDirectGroupsWithDeps deps share memberFile newtypes scriptEntry owned occurre
                     Right (DirectRefinedSteps steps) -> do
                       Cut.mark run "refine"
                       go cached (append steps rest) state
-                    Right (DirectCheckedStep next) ->
-                      case rest of
-                        [] -> go cached rest next
-                        _ : _ -> let updated = advance cached next in seq updated (go updated rest next)
+                    Right (DirectForward ids next) ->
+                      let updated = advance cached next ids in seq updated (go updated rest next)
+                    Right (DirectCheckedStep next@(DirectState _ _ built _ _)) ->
+                      case (rest,built) of
+                        (_ : _,((_,_,ids),_) : _) ->
+                          let updated = advance cached next ids in seq updated (go updated rest next)
+                        _ -> go cached rest next
    in go seed tasks first
 
 runOneCheckedGroupDirect = runOneCheckedGroupDirectWithDeps NoFunDeps
 
+runOneCheckedGroupDirectWithDeps ::
+  forall p.
+  FunDepEnv -> Maybe Cut.Run -> (String -> Maybe String) -> Set String ->
+  Maybe String -> Bool -> (SExpr -> [TermRef]) ->
+  (p -> [(String,Maybe SAnnotation,SExpr)] -> [(String,XType)] -> [DataDecl]) ->
+  ([String] -> String) -> p -> Map (V.Index Declaration) Source.SourceContract ->
+  [V.Index Declaration] -> DirectState -> CheckedRoute ->
+  (Source.GroupSlots,Source.PreparedGroup) -> IO (Either String DirectCheckedStep)
 runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned declarationReads selectData groupName inventory initial owners state route (slots, prepared) =
   let trial = case route of OrdinaryCheck -> False; _ -> True
       grouped = case route of GroupedRootCheck -> True; _ -> False
@@ -2939,10 +2965,11 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                         case environment of
                           Left e -> ioReturn (Left e)
                           Right (env, currentContexts) -> do
-                            let syntax = fst (preparedReading True (Q.referenceTableReading (Dependency.fileLastValueOccurrences True))
-                                                hashPrepared Nothing slots prepared)
-                                publish proof restored final delta ids = do
-                                  approved <- Cut.accept run proof scope delta restored
+                            let syntax = case Cut.syntaxInputs slots prepared of
+                                  (refs,source) -> fst (preparedReading True (Q.referenceTableReading (Dependency.fileLastValueOccurrences True))
+                                                         hashPrepared Nothing refs source)
+                                publish proof restored final delta ids queries keep = do
+                                  approved <- Cut.accept run proof scope delta restored queries keep
                                   case approved of
                                     Left e -> ioReturn (Left e)
                                     Right () -> do
@@ -2958,10 +2985,15 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                   GroupedRootCheck -> "grouped"
                                   GroundDispatchCheck -> "ground"
                                   LocalEvidenceCheck -> "evidence"
-                            choice <- Cut.choose run routeName newtypes slots prepared contracts declarations syntax
+                            choice <- Cut.choose run deps routeName newtypes slots prepared contracts declarations syntax
                             case choice of
                               Left e -> ioReturn (Left e)
-                              Right (Cut.Reuse proof fragment delta ids) -> publish proof True fragment delta ids
+                              Right (Cut.Forward delta) -> do
+                                let nextContracts = Source.publishContracts contracts delta
+                                    nextCaches = DirectCaches declarationFields params2 seen2 currentContexts
+                                    next = DirectState nextContracts nextCaches objects inferred statistics
+                                seq next (ioReturn (Right (DirectForward (map fst delta) next)))
+                              Right (Cut.Reuse proof fragment delta ids queries keep) -> publish proof True fragment delta ids queries keep
                               Right (Cut.Infer proof) -> do
                                 inferStarted <- G.clock statistics
                                 let bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads)
@@ -3007,9 +3039,9 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                     case Source.prepareOpenFinish slots contracts prepared fragment of
                                       Left e -> rejectDiagnostic e
                                       Right finish ->
-                                        case resolveRequestsDirect trial env slots (Source.openFinishRequestBatch finish) of
+                                        case resolveObservedRequests run trial env slots (Source.openFinishRequestBatch finish) of
                                           Left e -> ioReturn (Left (if trial then e else attachDiagnosticLocation memberFile scriptEntry prepared e))
-                                          Right answers ->
+                                          Right (answers,queries) ->
                                             case Source.completeOpenFinish contracts finish answers of
                                               Left e -> rejectDiagnostic e
                                               Right completed@(Source.OpenFinalGroup body delta) ->
@@ -3037,7 +3069,10 @@ runOneCheckedGroupDirectWithDeps deps run memberFile newtypes scriptEntry owned 
                                                       Right ids -> do
                                                         -- Both possible ID sets were installed before inference.
                                                         G.elapsed statistics 3 finishStarted
-                                                        publish proof False final delta ids
+                                                        let keep = case body of
+                                                              Source.KeepRawBody -> True
+                                                              Source.AdaptedBody _ -> False
+                                                        publish proof False final delta ids queries keep
 
 -- One canonical content address for a fragment and its ordered environment,
 -- regardless of how it was produced. KeepRawBody proves the body is exactly
@@ -3520,11 +3555,7 @@ resolveRequestsBatchWith framingLimit memo trial env slots dependencies (Boundar
                 enabled = not trial && length candidates <= 128
                 retained = if enabled then evidenceForBatch mode memo refs candidates aliases else Nothing
                 group = groupIdentity slots
-                resolver =
-                  Evidence.indexedResolver
-                    (Open.dataEnvironment env)
-                    M.empty
-                    (map Boundary.candidateTriple candidates)
+                resolver = indexedEvidence Evidence.indexedResolver env candidates
                 walk proofMemo remaining active = case remaining of
                   [] ->
                     ioReturn
@@ -3710,11 +3741,7 @@ resolveRequestsBatchTable framingLimit table@(EvidenceTable totalCount buckets r
                 forwardAliasMap = M.fromList X.compareName aliases
                 reverseAliasMap = M.fromList X.compareName (reverseEvidenceNames aliases)
                 group = groupIdentity slots
-                resolver =
-                  Evidence.indexedResolver
-                    (Open.dataEnvironment env)
-                    M.empty
-                    (map Boundary.candidateTriple candidates)
+                resolver = indexedEvidence Evidence.indexedResolver env candidates
                 finishTable gMap bCount added =
                   if trial
                     then table

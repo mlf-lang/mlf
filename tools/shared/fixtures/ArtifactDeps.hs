@@ -438,6 +438,24 @@ v2WriteRich budget path = do
           (D.GroupV2 oLocal 0 D.ModuleOnlyV2 True Nothing [] [] [] [] [])
     )
 
+-- Run the same group checks over a file and its immutable snapshot,
+-- including cross-window text, tight budgets and single-error inputs.
+foldBothV2 ::
+  D.Budget ->
+  String ->
+  (D.TablesV2 -> Int -> D.GroupV2 -> Either String Int) ->
+  Int ->
+  IO (Either String (D.StreamHeaderV2, D.TablesV2, Int, D.Budget))
+foldBothV2 budget path step seed = do
+  file <- D.foldStreamV2 budget path step seed
+  bytes <- checked (readByteFileOrError path 268435456)
+  snapshot <- D.foldSnapshotV2 budget bytes step seed
+  case (file, snapshot) of
+    (Left e, Left e2) -> require (eqString e e2) "v2 snapshot diagnostic"
+    (Right (_, _, n, _), Right (_, _, m, _)) -> require (n == m) "v2 snapshot groups"
+    _ -> panic "v2 snapshot result"
+  ioReturn file
+
 v2CheckRich :: D.Budget -> String -> IO D.Budget
 v2CheckRich budget path = do
   d0 <- v2Hex "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -461,7 +479,7 @@ v2CheckRich budget path = do
             Right (n + 1)
           (1, D.GroupV2 0 0 D.ModuleOnlyV2 True Nothing [] [] [] [] []) -> Right (n + 1)
           _ -> Left "v2 unexpected group"
-  (D.StreamHeaderV2 pkg e r m fl, _, gCnt, remBudget) <- D.foldStreamV2 budget path checkGrp 0 >>= need
+  (D.StreamHeaderV2 pkg e r m fl, _, gCnt, remBudget) <- foldBothV2 budget path checkGrp 0 >>= need
   eOk <- byteArrayEqual e d0
   rOk <- byteArrayEqual r d1
   mOk <- byteArrayEqual m d2
@@ -510,9 +528,9 @@ v2Controls path budget = do
   require (w2 == writtenBytes) "v2 exact write size"
   leftR <- v2CheckRich exactB path
   D.withStreamWriterV2 leftW path (D.StreamHeaderV2 "x" d0 d0 d0 0) (\_ -> ioReturn ()) >>= reject "v2 exhausted write budget"
-  D.foldStreamV2 leftR path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 exhausted read budget"
+  foldBothV2 leftR path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 exhausted read budget"
   v2WriteRich shortB path >>= reject "v2 short write byte budget"
-  D.foldStreamV2 shortB path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 short read byte budget"
+  foldBothV2 shortB path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 short read byte budget"
   -- Exact tight item budget for rich stream (70 items total)
   let mkItems n = need (D.start (W.Limits 65536 n 4096 65536 n n 100 65536) 268435456)
   exactI <- mkItems 70
@@ -520,7 +538,22 @@ v2Controls path budget = do
   _ <- v2WriteRich exactI path >>= need
   _ <- v2CheckRich exactI path
   v2WriteRich shortI path >>= reject "v2 short write item budget"
-  D.foldStreamV2 shortI path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 short read item budget"
+  foldBothV2 shortI path (\_ n _ -> Right (n + 1)) 0 >>= reject "v2 short read item budget"
+  -- Optional observations may be omitted only after a failed charge.
+  let header = D.StreamHeaderV2 "p" d0 d0 d0 0
+      emit w = D.writeOwnerV2 w (O.Owner "p" "M") (Just d0)
+  one <- mkItems 1
+  D.tryStreamWriterV2 one path header (\w -> emit w >>= \_ -> emit w) >>= expectLeft "DP v2 item budget"
+  tiny <- need (D.start W.defaultLimits 172)
+  D.tryStreamWriterV2 tiny path header emit >>= expectLeft "DP v2 byte budget"
+  thrown <- catchIOError
+    ( do
+        _ <- D.tryStreamWriterV2 budget path header (\_ -> ioError (userError (textToChars "DP v2 byte budget")))
+        ioReturn False
+    )
+    (\err -> ioReturn (eqString (textFromChars (ioeGetErrorString err)) "DP v2 byte budget"))
+  require thrown "v2 producer error mistaken for exhaustion"
+  _ <- v2CheckRich budget path
   -- Early-exit lazy spine & next-vector item budget assertions (P1-4)
   let ownP = O.Owner "p" "M"
       ownQ = O.Owner "q" "M"
@@ -779,7 +812,7 @@ v2Controls path budget = do
   exact4mB <- need (D.start W.defaultLimits bytes4mExact)
   short4mB <- need (D.start W.defaultLimits (bytes4mExact - 1))
   _ <- writeExact4m exact4mB >>= need
-  (_, D.TablesV2 _ _ _ _ facets4m _ _ _ _ f4mCnt _, _, _) <- D.foldStreamV2 exact4mB path (\_ n _ -> Right (n + 1)) 0 >>= need
+  (_, D.TablesV2 _ _ _ _ facets4m _ _ _ _ f4mCnt _, _, _) <- foldBothV2 exact4mB path (\_ n _ -> Right (n + 1)) 0 >>= need
   require (f4mCnt == 1) "v2 4m facet count"
   case IM.lookup 0 facets4m of
     Just (D.ObservedV2 D.Projection _ True got4m) -> require (eqString got4m text4mExact) "v2 4m facet content"
@@ -824,7 +857,7 @@ v2Controls path budget = do
               Right (seen + 1)
             _ -> Left "v2 big facets missing"
         _ -> Left "v2 big utf8 group mismatch"
-  (_, _, utf8Seen, _) <- D.foldStreamV2 exactUtf8B path checkUtf8Grp 0 >>= need
+  (_, _, utf8Seen, _) <- foldBothV2 exactUtf8B path checkUtf8Grp 0 >>= need
   require (utf8Seen == 1) "v2 big utf8 seen"
   beforeShortUtf8 <- checked (readByteFileOrError path 16777216)
   writeBigUtf8 shortUtf8B >>= expectLeft "DP v2 byte budget"
@@ -851,7 +884,7 @@ v2Controls path budget = do
           L.ensure (checkAllEq 5000 small500 ms && checkAllEq 5000 small500 gs) "v2 many-small content"
           Right (seen + 1)
         _ -> Left "v2 many-small group mismatch"
-  (_, _, manySeen, _) <- D.foldStreamV2 exactManyB path checkManyGrp 0 >>= need
+  (_, _, manySeen, _) <- foldBothV2 exactManyB path checkManyGrp 0 >>= need
   require (manySeen == 1) "v2 many-small seen"
   beforeShortMany <- checked (readByteFileOrError path 16777216)
   writeManySmall shortManyB >>= expectLeft "DP v2 byte budget"
@@ -886,7 +919,7 @@ v2Reject budget n = do
   if eqString file ""
     then printInt n
     else do
-      D.foldStreamV2 budget file (\_ acc _ -> Right (acc + 1)) 0 >>= reject file
+      foldBothV2 budget file (\_ acc _ -> Right (acc + 1)) 0 >>= reject file
       let more = n + 1
       seq more (v2Reject budget more)
 
@@ -897,7 +930,7 @@ v2ExpectError budget n = do
     then printInt n
     else do
       expected <- getLine
-      res <- D.foldStreamV2 budget file (\_ acc _ -> Right (acc + 1)) 0
+      res <- foldBothV2 budget file (\_ acc _ -> Right (acc + 1)) 0
       expectLeft expected res
       let more = n + 1
       seq more (v2ExpectError budget more)
@@ -934,7 +967,7 @@ v2ThrowError budget path = do
 
 v2VersionFallback :: D.Budget -> String -> IO ()
 v2VersionFallback budget path = do
-  res <- D.foldStreamV2 budget path (\_ acc _ -> Right (acc + 1)) 0
+  res <- foldBothV2 budget path (\_ acc _ -> Right (acc + 1)) 0
   expectLeft "DP unsupported version" res
   putStrLn "PASS v2 version fallback"
 
@@ -962,7 +995,7 @@ v2Stress budget path = do
           emit 0
       )
       >>= need
-  (_, _, cnt, _) <- D.foldStreamV2 budget path (\_ acc _ -> Right (acc + 1)) 0 >>= need
+  (_, _, cnt, _) <- foldBothV2 budget path (\_ acc _ -> Right (acc + 1)) 0 >>= need
   printInt cnt
 
 main :: IO ()

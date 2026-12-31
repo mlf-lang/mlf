@@ -13,7 +13,7 @@
 -- Neither a directory nor the body naming a root establishes its owner.
 module Bootstrap.ArtifactManifest
   ( Context (..), Definition (..), Dependency (..), Part (..), Surface (..),
-    Edges (..), header, versioned, word, flag, symbol, choice, unit, providerPaths, objectHeader, interfaceHeader, part, surface, recordingPart, sameSurface, assemble, assembleResolved, checkView, checkIdentity, validDigest,
+    outline, Edges (..), header, versioned, word, flag, symbol, choice, unit, providerPaths, objectHeader, interfaceHeader, part, surface, recordingPart, sameSurface, assemble, assembleResolved, checkView, checkIdentity, validDigest,
   )
 where
 
@@ -401,3 +401,15 @@ assembleResolved context@(Context pkg _ _ _ defs expose) parts = do
   regions <- traverseEither one parts
   groups <- G.plan table pkg (map (\(Definition r _) -> r) defs) (concatMap snd regions)
   Right (map fst regions,groups,table)
+
+-- Read exactly the owner, checked contracts, ordinals and open ports.
+-- Neither the declaration nor the term section is interpreted here.
+outline input = do
+  (who,start) <- get owner input
+  let skip = Codec (\() out -> ioReturn out) T.skipChild
+      root = choice (reference who) owner
+      bindingRow = pair (pair root (portRows who)) (pair skip occurrences)
+      values = triple (list member) skip (list (pair word bindingRow))
+  ((ms,(),rows),end) <- get values start
+  let item (i,((target,ps),_)) = (i,(either G.Bound G.Program target,map snd ps))
+  W.returnRead ((O.Block who ms,map item rows),end)

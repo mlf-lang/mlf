@@ -282,15 +282,41 @@ def exercise_module_checks(run, emlf, manager, clang, work, env):
     path, pin, stamp = (artifact / f for f in ("unit.queries", "unit.pin", "artifact.json"))
     ci, request, old_report = pin.read_bytes().splitlines()
     require(old_report == sha(path).encode("ascii"), old_report)
-    report = json.loads(path.read_bytes())
-    report["reason"] = "partial"
-    path.write_bytes(json.dumps(report).encode("utf-8") + b"\n")
-    pin.write_bytes(b"\n".join([ci, request, sha(path).encode("ascii"), b""]))
-    meta = json.loads(stamp.read_bytes())
-    meta["files"].update({p.name: sha(p) for p in (pin, path)})
-    stamp.write_bytes(json.dumps(meta).encode("utf-8") + b"\n")
-    repaired = check("repair")
+
+    def replay_report(label, report):
+        path.write_bytes(json.dumps(report).encode("utf-8") + b"\n")
+        pin.write_bytes(b"\n".join([ci, request, sha(path).encode("ascii"), b""]))
+        meta = json.loads(stamp.read_bytes())
+        meta["files"].update({p.name: sha(p) for p in (pin, path)})
+        stamp.write_bytes(json.dumps(meta).encode("utf-8") + b"\n")
+        return check(label)
+
+    repaired = replay_report("repair", dict(cold[1]["report"], reason="partial"))
     require(repaired[0]["status"] == "outer-hit" and repaired[1]["report"]["reason"] == "exact", repaired)
+
+    # Test the consumer independently of the compiler's route selection.
+    # Use the checked object's group count and recompute every report pin.
+    total = cold[1]["report"]["work"]["accepted"]
+    require(total > 0, cold)
+    empty = dict(inference_calls=0, accepted=0, reused=0, rejected_trials=0)
+    whole = dict(repaired[1]["report"], reason="resealed", interface_file="written", object_file="written")
+    reused = dict(empty, reused=total)
+    trial = dict(reused, inference_calls=1, rejected_trials=1)
+    replay = dict(whole, repinned=True, work=trial, discarded=empty)
+    for label, report in [("header", whole), ("groups", dict(replay, work=reused)), ("trial", replay)]:
+        rows = replay_report(label, report)
+        require(all(r["status"] == "outer-hit" for r in rows), rows)
+
+    for label, change in [
+        ("unbound", dict(repinned=False)),
+        ("incomplete", dict(work=dict(trial, reused=total - 1))),
+        ("accepted", dict(work=dict(trial, accepted=1, reused=total - 1, rejected_trials=0))),
+        ("missing-call", dict(work=dict(trial, inference_calls=0))),
+        ("discarded", dict(discarded=trial)),
+        ("exact-work", dict(reason="exact", interface_file="retained", object_file="retained")),
+    ]:
+        rows = replay_report(label, dict(replay, **change))
+        require(rows[0]["status"] == "outer-hit" and rows[1]["report"]["reason"] == "exact", rows)
 
     # Invalid UTF-8 with an unchanged stamp is a miss, even on a plain check.
     for damaged in (path, pin):

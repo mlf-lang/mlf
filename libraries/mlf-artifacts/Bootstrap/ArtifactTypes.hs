@@ -19,7 +19,7 @@ module Bootstrap.ArtifactTypes
     decode,
     Output, Input,
     writePayload, writeLinear, readPayload, measurePayload, measureTypes, sizedSection,
-    CostRecord, repeatCost, Child, rememberSection, repeatSection,
+    skipChild, costs, debit, CostRecord, repeatCost, Child, rememberSection, repeatSection,
     Fields (..), putFields,
     Direct, runDirect, directSection, directWord, directFixed, directName, directLocal, directDepth, stopped,
     Stream, writeProgram, streamWord, streamFixed, streamName, streamLocal,
@@ -1045,3 +1045,21 @@ sendFields fields out = case fields of
     next <- directName name out
     sendFields rest next
   InvalidField reason -> ioReturn (Stopped reason)
+
+-- Skip an opaque child in a previously verified image. The outer slice
+-- has already been paid for. The committed meter charges the whole part
+-- to the new pair, independently of this bounded metadata walk.
+skipChild (Input budget names slots ids h) = do
+  n <- W.getNat (W.maxBytes W.defaultLimits)
+  bits <- W.remainingBits
+  W.checkRead (remInt bits 8 == 0 && n > 0 && n <= quotInt bits 8) "artifact child span"
+  next <- W.liftEither (charge budget 0 (TypeNode 1))
+  W.Read (\(W.Cursor bytes pos end) ->
+    ioReturn (Right (((),Input next names slots ids h),W.Cursor bytes (pos + n * 8) end)))
+
+costs (Budget b n s t v e d w p) = [b,n,s,t,v,e,d,w,p]
+
+debit values left = case values of
+  [b,n,s,t,v,e,d,w,p] ->
+    if all (\x -> x >= 0) values then repeatCost (Paid (Budget b n s t v e d w p)) left else Nothing
+  _ -> Nothing

@@ -15,7 +15,7 @@ module Bootstrap.ArtifactGraph
   ( Ref (..), Imports (..), File (..), Inputs (..),
     Installed (..), installed, loadInterfaces, loadObjects, loadLocatedOriginals, ModuleAdmission, admitModulePrelude, loadModuleRoot, loadModuleObjects, loadOriginals,
     Originals, emptyOriginals, freshOriginals, planReader, PlanReader, loadInputInterfaces, loadPlanOriginals, Provider, interface, dependency, edge, checked, readGraph,
-    Summary, Fresh, freshStep, loadFreshModuleRoot, loadFreshPlanOriginals, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, useVisible, methodSymbol, showClassName, authority, selected, widths )
+    restorePending, restoreRebound, relayFormals, relayNames, relayProviders, Summary, Fresh, freshStep, loadFreshModuleRoot, loadFreshPlanOriginals, verifyStep, restoreStep, resealStep, resumeStep, verifyBuiltin, inputIdentity, frontendView, logicalDigest, auxiliary, supportVisible, useVisible, methodSymbol, showClassName, authority, selected, widths )
 where
 
 import qualified Bootstrap.ArtifactAdmission as AA
@@ -325,7 +325,7 @@ verifyStep limit ci co pin name paths rows inputs index = AP.attempt (do
   (selected,providers) <- stepProviders paths rows
   pending <- AP.discover limit ci >>= AP.need
   AP.need (ensure (eqString pin (AP.interfacePin pending)) "artifact interface moved")
-  admit (Right index) name co selected providers (\() -> Right inputs) pending)
+  admitMetered (Right index) name co selected providers (\() -> Right inputs) pending)
 
 -- An old header is evidence for the saved input key only. A changed
 -- location needs this plan's admission of the exact replacement, even
@@ -378,13 +378,31 @@ restoreHeader limit ci co name paths rows = do
   pin <- byteArrayDigest ci
   object <- byteArrayDigest co
   pending <- AP.snapshot limit ci pin name >>= AP.need
-  let metadata = AP.pendingMetadata pending
-      asProvider (pair,row,access) = Provider [] pair row Nothing access
+  (header,direct,all) <- checkedHeader name selected providers pin object (AP.pendingMetadata pending)
+  ioReturn (header,direct,all,pending)
+
+restorePending pending co name paths rows = do
+  (selected,providers) <- stepProviders paths rows
+  object <- byteArrayDigest co
+  (header,_,_) <- checkedHeader name selected providers (AP.interfacePin pending) object (AP.pendingMetadata pending)
+  ioReturn header
+
+restoreRebound bound ci co name paths rows = do
+  (selected,providers) <- stepProviders paths rows
+  let (pin,metadata) = AP.reboundMetadata bound
+  actual <- byteArrayDigest ci
+  object <- byteArrayDigest co
+  AP.need (ensure (eqString pin actual) "wrong generation interface")
+  (header,_,_) <- checkedHeader name selected providers pin object metadata
+  ioReturn header
+
+checkedHeader name selected providers pin object metadata = do
+  let asProvider (pair,row,access) = Provider [] pair row Nothing access
   (dependencies,_) <- checkGraph name selected providers metadata
   view <- AP.need (interfaceOnly (map asProvider selected) (map asProvider providers) metadata)
   AP.need (ensure (eqString object (Artifact.crateObjectFingerprint view)) "wrong generation object")
   summary <- finishInterface pin selected metadata view
-  ioReturn ((view,dependencies,summary),map asProvider selected,map asProvider providers,pending)
+  ioReturn ((view,dependencies,summary),map asProvider selected,map asProvider providers)
 
 checkGraph name direct providers metadata = do
   let AP.Metadata actual saved (AM.Edges fingerprints _ _) _ views = metadata
@@ -415,6 +433,10 @@ admit ::
   (() -> Either String Inputs) -> AP.Pending ->
   IO (Artifact.CrateInterface,Summary,(AA.Package,AT.Budget))
 admit index name co direct providers resolved pending = do
+  (result,_) <- admitMetered index name co direct providers resolved pending
+  ioReturn result
+
+admitMetered index name co direct providers resolved pending = do
   let metadata@(AP.Metadata _ _ _ _ views) = AP.pendingMetadata pending
   (expected,required) <- checkGraph name direct providers metadata
   inputs@(Inputs layouts reach entry projection scopes blocks environments offers selections) <- AP.need (resolved ())
@@ -432,7 +454,7 @@ admit index name co direct providers resolved pending = do
     Left (children,all) -> do
       (verified,_) <- admitObject children all iface metadata object
       ioReturn verified
-  ioReturn (iface,summary,pair)
+  ioReturn ((iface,summary,pair),AP.relayCosts object (snd pair))
 
 symbolOf port = case port of
   AO.Alias _ key -> AO.Exposed key
@@ -1564,3 +1586,51 @@ linkBindings pkg bindings fragments = do
   ensure (length bindings == length owned) "artifact link inventory"
   protection <- traverseEither binding (zip bindings owned)
   Right (protection,fragments)
+
+-- Rebuild the authority table from current, admitted providers only.
+-- Verify the external contracts and every selected port, including the
+-- parameters that never occur in a final expression.
+relayProviders name paths rows reach selections views requests = do
+  (direct,providers) <- stepProviders paths rows
+  let modules = M.fromList compareString
+        (map (\((iface,_),_,access) -> (Artifact.crateId iface,(iface,access))) providers)
+      allow = importPermission name direct reach selections views
+      one () (owner@(AO.Owner pkg who),symbol,ty,protected) = do
+        ensure (eqString pkg name) "unexpected relay owner"
+        let origin@(AO.Owner home _) = AO.origin symbol
+        if AO.compareOwner origin owner == 0 then Right () else allow who symbol
+        if eqString home name then Right () else case M.lookup compareString home modules of
+          Just provider -> checkMember provider origin () (AO.Shared symbol (AO.Scheme ty protected))
+          Nothing -> Left "missing relay provider"
+  AP.need (foldEither one () requests)
+  ioReturn (map (\((iface,stamp),_,_) -> (Artifact.crateId iface,stamp)) direct)
+
+relayNames interfaces remote = do
+  let extras iface = auxiliary (Artifact.crateId iface) (Artifact.crateFrontend iface)
+  names <- mapEither (compose supportIndex concat) (traverseEither extras interfaces)
+  traverseEither (objectName names) remote
+
+-- A changed indexed argument cannot be restored as an opaque body. Choose
+-- ordinary partial checking before a single speculative group is started.
+-- The normal current-provider checks after replay remain mandatory.
+relayFormals prior current remote = do
+  let keyed ((_,_),AM.Dependency pkg _ _ seal,access) = (pkg,(seal,access))
+      old = M.fromList compareString (map keyed prior)
+      new = M.fromList compareString (map keyed current)
+      offered pin symbol (Summary expected table) = do
+        ensure (eqString pin expected) "artifact provider snapshot"
+        case M.lookup AO.compareSymbol symbol table of
+          Nothing -> Left "missing indexed argument"
+          Just contract -> Right contract
+      compare () symbol =
+        let AO.Owner pkg _ = AO.origin symbol
+         in case (M.lookup compareString pkg old,M.lookup compareString pkg new) of
+              (Just (a,aa),Just (b,bb)) ->
+                if eqString a b then Right () else case (aa,bb) of
+                  (Just one,Just two) -> do
+                    x <- offered a symbol one
+                    y <- offered b symbol two
+                    sameContract x y
+                  _ -> Left "uncertified argument"
+              _ -> Left "unknown argument origin"
+  foldEither compare () remote
