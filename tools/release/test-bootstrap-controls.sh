@@ -182,11 +182,11 @@ TOOL
         cp "$root/tools/shared/"{prepare_current_async,prepare_async_ghc,build_native_seed,arm64_audit,test_direct}.py "$project/tools/shared/"
         printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
         printf 'module Fixture where\n' > "$project/fixture.hs"
-        printf '{}\n' > "$project/mlf-package.json"
+        printf '\n' > "$project/mlf.toml"
         mkdir -p "$project/bootstrap/MLF" "$project/libraries/mlf-artifacts" "$project/libraries/mlf-sessions"
-        printf '{}\n' > "$project/libraries/mlf-artifacts/mlf-package.json"
-        printf '{}\n' > "$project/libraries/mlf-sessions/mlf-package.json"
-        printf '{}\n' > "$project/bootstrap/MLF/mlf-package.json"
+        printf '\n' > "$project/libraries/mlf-artifacts/mlf.toml"
+        printf '\n' > "$project/libraries/mlf-sessions/mlf.toml"
+        printf '\n' > "$project/bootstrap/MLF/mlf.toml"
         cp "$root/VERSION" "$project/VERSION"
         git -C "$project" init -q
         git -C "$project" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
@@ -197,9 +197,9 @@ TOOL
         "$run" > "$work/before.out"
         inputs=$(jq -er '.source_inputs.path' "$MLF_ASYNC_BOOTSTRAP_DIR/bootstrap.json")
         test "$(wc -l < "$inputs")" -eq 9
-        grep -Eq '^[0-9a-f]{64}  bootstrap/MLF/mlf-package\.json$' "$inputs"
-        grep -Eq '^[0-9a-f]{64}  libraries/mlf-artifacts/mlf-package\.json$' "$inputs"
-        grep -Eq '^[0-9a-f]{64}  libraries/mlf-sessions/mlf-package\.json$' "$inputs"
+        grep -Eq '^[0-9a-f]{64}  bootstrap/MLF/mlf\.toml$' "$inputs"
+        grep -Eq '^[0-9a-f]{64}  libraries/mlf-artifacts/mlf\.toml$' "$inputs"
+        grep -Eq '^[0-9a-f]{64}  libraries/mlf-sessions/mlf\.toml$' "$inputs"
         original=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")
         if TEST_MUTATE_SOURCE="$project/fixture.hs" "$run" > "$work/change.out" 2>&1; then
           exit 1
@@ -262,7 +262,7 @@ if release_group_selected "release/bootstrap-controls/timed/"; then
     project="$work/project"
     mkdir -p "$project/tools/release" "$project/scripts" "$project/runtime" "$work/bin"
     cp "$root/tools/release/"{timed-bootstrap,summarize-bootstrap}.sh "$project/tools/release/"
-    printf '{"executables":{"emlf":{}}}\n' > "$project/mlf-package.json"
+    printf '[executables.emlf]\n' > "$project/mlf.toml"
     printf 'runtime fixture\n' > "$project/runtime/mlf_runtime.c"
     cat > "$work/bin/uname" <<'SH'
 #!/bin/sh
@@ -463,7 +463,7 @@ if release_selected "release/bootstrap-controls/seed/reject-obsolete-explicit-se
     project="$work/project"
     mkdir -p "$project/tools/release" "$project/scripts" "$work/bin"
     cp "$root/tools/release/timed-bootstrap.sh" "$root/tools/release/bootstrap-manager.sh" "$project/tools/release/"
-    printf '{}\n' > "$project/mlf-package.json"
+    printf '\n' > "$project/mlf.toml"
     printf '{}\n' > "$project/shared-sources.json"
     cat > "$work/bin/uname" <<'STUB'
 #!/bin/sh
@@ -511,7 +511,7 @@ if release_group_selected "release/bootstrap-controls/manager/"; then
     mkdir -p "$project/tools/release" "$project/runtime"
     cp "$root/tools/release/bootstrap-manager.sh" "$project/tools/release/"
     printf '{}\n' > "$project/shared-sources.json"
-    printf '{}\n' > "$project/mlf-package.json"
+    printf '\n' > "$project/mlf.toml"
     cat > "$work/compiler" <<'STUB'
 #!/bin/sh
 test "$1" = --implementation-identity
@@ -613,7 +613,7 @@ if release_group_selected "release/bootstrap-controls/timed/backend/" ||
       "$root/tools/release/summarize-bootstrap.sh" "$root/tools/release/test-events.sh" "$project/tools/release/"
     cp "$root/tools/testing/native-events.sh" "$project/tools/testing/"
     cp "$root/tools/shared/arm64_audit.py" "$project/tools/shared/"
-    printf '{"executables":{"emlf":{}}}\n' > "$project/mlf-package.json"
+    printf '[executables.emlf]\n' > "$project/mlf.toml"
     printf '{}\n' > "$project/shared-sources.json"
     printf 'runtime fixture\n' > "$project/runtime/mlf_runtime.c"
     cat > "$work/bin/uname" <<'SH'

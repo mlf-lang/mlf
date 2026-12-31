@@ -44,7 +44,7 @@ def plan(compare, repeats):
 def split_projection(row):
     """Different package inputs cannot form a matched C/D pair or ratio."""
     expected = row['head']['native_split'].get('split_projection')
-    if (not isinstance(expected, dict) or expected.get('schema') != 'frozen-split-projection-v2'
+    if (not isinstance(expected, dict) or expected.get('schema') != 'frozen-split-projection-v3'
             or any(row[side][lane].get('split_projection') != expected
                    for side in ('head', 'base') if side in row
                    for lane in ('native_split', 'hosted_split'))):
@@ -346,7 +346,7 @@ def validate_codegen(bench, key, lane, host, hosted, native, run, config):
             root = PurePosixPath(run['cold_dir'])
             timeout = (config['native']['wall_limit_seconds'] if lane == 'native_split'
                        else config['gate']['wall_limit_seconds_per_leg'])
-            if argv != [manager, '--manifest', str(root / 'source/mlf-package.json'), '--compiler', compiler,
+            if argv != [manager, '--manifest', str(root / 'source/mlf.toml'), '--compiler', compiler,
                         '--runtime', native['runtime'], '--clang', native['clang'], '--backend=mlf-ncg',
                         '--locked', '--jobs', '1', '--timeout', str(timeout), '--cache-dir', str(root / 'cache'),
                         '--build-dir', str(root / 'products'), 'build', '--target', 'emlf', '--crate-layout',

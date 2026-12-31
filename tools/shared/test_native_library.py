@@ -188,8 +188,8 @@ def main():
                  *runtime_sources, *sorted((ROOT / 'runtime').glob('*.h'))]
         paths.append(ROOT / 'tools/testing/receipt_selection.py')
         paths.extend(ROOT / 'tools/shared' / name for name in (
-            'source_root_cli.py', 'package_dependency_cli.py', 'query_generation.py', 'artifact_binary_reference.py',
-            'artifact_binary_typed.py', 'artifact_structure_contract.json'))
+            'source_root_cli.py', 'package_dependency_cli.py', 'manifest_toml.py', 'query_generation.py',
+            'artifact_binary_reference.py', 'artifact_binary_typed.py', 'artifact_structure_contract.json'))
         if args.frontend_source_root is not None:
             paths.append(FRONTEND_FIXTURE)
         if not installed and wants(PACKAGE_CLI):

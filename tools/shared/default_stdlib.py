@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 def configuration(clang='clang', backend=None):
@@ -45,8 +46,8 @@ def build(root, options):
     output = options.build_dir.resolve()
     if output.exists():
         raise RuntimeError('standard-library installation requires a fresh --build-dir; use --bootstrap-only for explicit low-level development builds')
-    manifest = root / 'libraries/mlf-foundation/mlf-package.json'
-    modules = json.loads(manifest.read_text())['library']['modules']
+    manifest = root / 'libraries/mlf-foundation/mlf.toml'
+    modules = tomllib.loads(manifest.read_text(encoding='utf-8'))['library']['modules']
     if not modules:
         raise RuntimeError('standard library package has no explicit module inventory')
     command = [sys.executable, str(root / 'tools/shared/build_prepared.py'),

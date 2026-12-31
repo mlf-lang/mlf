@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 
+import manifest_toml
 from test_direct import authenticate_build, sha
 
 
@@ -266,34 +267,30 @@ def check(work, tools, selected, run):
     app_dir.mkdir()
     (lib_dir / "QTrans.emlf").write_text(LIB_SOURCE)
     (app_dir / "Main.emlf").write_text(MAIN_SOURCE)
-    (lib_dir / "mlf-package.json").write_text(
-        json.dumps(
-            {
-                "format": 1,
-                "name": "qtrans",
-                "version": "0.1.0",
-                "library": {"modules": {"QTrans": "QTrans.emlf"}},
-            }
-        )
-        + "\n"
+    manifest_toml.write(
+        lib_dir / "mlf.toml",
+        {
+            "format": 1,
+            "name": "qtrans",
+            "version": "0.1.0",
+            "library": {"modules": {"QTrans": "QTrans.emlf"}},
+        },
     )
-    manifest = app_dir / "mlf-package.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "format": 1,
-                "name": "quantified-constraints-parity",
-                "version": "0.1.0",
-                "dependencies": {"qtrans": {"path": "../qtrans"}},
-                "executables": {
-                    "probe": {
-                        "main": "Main.emlf",
-                        "profile": "compact-gc",
-                    }
-                },
-            }
-        )
-        + "\n"
+    manifest = app_dir / "mlf.toml"
+    manifest_toml.write(
+        manifest,
+        {
+            "format": 1,
+            "name": "quantified-constraints-parity",
+            "version": "0.1.0",
+            "dependencies": {"qtrans": {"path": "../qtrans"}},
+            "executables": {
+                "probe": {
+                    "main": "Main.emlf",
+                    "profile": "compact-gc",
+                }
+            },
+        },
     )
 
     source = [tools / "emlf", "-i", lib_dir]

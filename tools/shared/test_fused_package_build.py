@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise default package builds, retained LLVM handoff and staged cache reuse."""
+import tomllib
 import argparse
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 
+import manifest_toml
 from test_direct import authenticate_build, sha
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,16 +34,16 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     app, cache = output / 'app', output / 'cache'
     shutil.copytree(ROOT / 'examples/packages', app, ignore=shutil.ignore_patterns('.mlf-build'))
-    manifest = app / 'mlf-package.json'
-    data = json.loads(manifest.read_text())
+    manifest = app / 'mlf.toml'
+    data = tomllib.loads(manifest.read_text(encoding='utf-8'))
     data['executables']['another'] = dict(data['executables']['hello'])
-    manifest.write_text(json.dumps(data, indent=2) + '\n')
     evidence = {'complete': False, 'producer_receipt_sha256': sha(receipt),
                 'driver_sha256': sha(__file__), 'build_runner_sha256': sha(runner),
                 'fixture_inputs': {str(p.relative_to(ROOT)): sha(p)
-                    for p in (ROOT / 'examples/packages').rglob('*')
+                    for p in (Path(manifest_toml.__file__), *(ROOT / 'examples/packages').rglob('*'))
                     if p.is_file() and '.mlf-build' not in p.parts},
                 'commands': [], 'checks': [], 'build_reports': {}}
+    manifest_toml.write(manifest, data)
 
     def save():
         (output / 'receipt.json').write_text(json.dumps(evidence, indent=2) + '\n')

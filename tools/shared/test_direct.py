@@ -325,10 +325,10 @@ def authenticate_build_products(receipt_path, binaries, root=None):
         if path not in expected_hosts:
             raise ValueError('manifest host input omitted by producer: ' + path)
     configurations = [root / 'cabal.project', root / 'mlf-shared.cabal', root / 'shared-sources.json',
-        *sorted(root.glob('libraries/*/mlf-package.json')), root / 'mlf-package.json',
-        root / 'bootstrap/MLF/mlf-package.json',
-        root / 'tests/mlf-package.json', root / 'tests/shared/mlf-package.json',
-        root / 'testing/mlf-package.json', root / 'testing/tools/mlf-package.json']
+        *sorted(root.glob('libraries/*/mlf.toml')), root / 'mlf.toml',
+        root / 'bootstrap/MLF/mlf.toml',
+        root / 'tests/mlf.toml', root / 'tests/shared/mlf.toml',
+        root / 'testing/mlf.toml', root / 'testing/tools/mlf.toml']
     expected_configuration = {str(path.relative_to(root)): path for path in configurations}
     if set(producer.get('configuration_inputs', {})) != set(expected_configuration):
         raise ValueError('incomplete producer configuration inventory')

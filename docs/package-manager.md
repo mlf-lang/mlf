@@ -2,7 +2,7 @@
 
 `mlfpkg` builds MLF packages and runs their tests without invoking Cabal.
 Its command dispatcher is [`Package.Command`](../libraries/mlf-package-core/Package/Command.hs).
-JSON parsing, local dependency resolution, content-addressed caching,
+TOML parsing, local dependency resolution, content-addressed caching,
 compilation, linking, and test orchestration all run in the native MLF
 executable. The source-tree `mlfpkg` is a thin shell launcher;
 it never invokes a Python package-manager implementation. Parsing, inference,
@@ -29,7 +29,7 @@ groups plus Windows runtime and relocation checks.
 ## Build and test this compiler
 
 Build the temporary native seed from the shared sources with GHC 9.14.1,
-Python 3, Clang, GMP, and pkg-config. A previously authenticated
+Python 3.11 or newer, Clang, GMP, and pkg-config. A previously authenticated
 GHC build can be selected with `MLF_GHC_BUILD_DIR`.
 
 ```sh
@@ -52,7 +52,7 @@ same LLVM fixed point. See the [root build instructions](../README.md#build-and-
 
 `--compiler`, `--runtime`, `--runtime-libs`,
 `--clang`, and `--pkg-config` can select explicit tools. Global options precede
-the command. The [root manifest](../mlf-package.json) maps `emlf` to
+the command. The [root manifest](../mlf.toml) maps `emlf` to
 [`MLF.Entry.Emlf`](../bootstrap/MLF/Entry/Emlf.hs) and `mlfpkg` to
 [`MLF.Entry.Mlfpkg`](../package/MLF/Entry/Mlfpkg.hs).
 The one-time shell bootstrap compiles and links the manager
@@ -114,9 +114,9 @@ a target importing both `Bootstrap.ArtifactPair` and `Bootstrap.CrateSession`
 needs both `mlf-artifacts` and `mlf-sessions`.
 `Package.*` modules live in `mlf-package-core` and `mlf-developer-tools`.
 Each library declares its direct dependencies and contains its own sources.
-Only the root `emlf` target selects [`mlf-compiler-image`](../bootstrap/MLF/mlf-package.json).
+Only the root `emlf` target selects [`mlf-compiler-image`](../bootstrap/MLF/mlf.toml).
 This library owns the generated `MLF.BuiltinPreludeData` module at its existing
-path. The [backend drivers](../bootstrap/mlf-package.json) have a separate
+path. The [backend drivers](../bootstrap/mlf.toml) have a separate
 manifest. The `mlfpkg` target depends directly on `mlf-foundation` and
 `mlf-package-core` and builds without the image. If your installed manager
 predates this layout, rebuild it with the current bootstrap script.
@@ -186,7 +186,7 @@ fixture keeps its original execution limit. See
 Select a strategy for an executable using the ordinary package command:
 
 ```sh
-./mlfpkg --manifest examples/packages/mlf-package.json build --target hello \
+./mlfpkg --manifest examples/packages/mlf.toml build --target hello \
   --crate-layout multi --schedule fused --link-mode ir
 ```
 
@@ -335,7 +335,7 @@ Libraries and targets compile as crates through generated `.mlfci` metadata and
 before the next query and persists normalized closed schemes. The final linker
 independently checks consumed scheme/layout boundaries and the linked xMLF.
 The built-in generational runtime uses the `compact-gc` profile. Omit the field
-or set `"profile": "compact-gc"`; replace the retired `"compiler"` spelling before
+or set `profile = "compact-gc"`; replace the retired `"compiler"` spelling before
 resolving a package. Native executables use a 256 MiB stack on Darwin and Windows.
 Remove the retired `link` field (`source` or `separate`) from every target.
 Use `--link-mode` for build-time strategy selection. See [crate compilation](crate-compilation.md) and
@@ -397,36 +397,43 @@ chain: application → greeting → message. It uses an algebraic datatype and
 `do` notation.
 
 ```sh
-./mlfpkg --manifest examples/packages/mlf-package.json plan
-./mlfpkg --manifest examples/packages/mlf-package.json build
-./mlfpkg --manifest examples/packages/mlf-package.json test
-./mlfpkg --manifest examples/packages/mlf-package.json run hello
+./mlfpkg --manifest examples/packages/mlf.toml plan
+./mlfpkg --manifest examples/packages/mlf.toml build
+./mlfpkg --manifest examples/packages/mlf.toml test
+./mlfpkg --manifest examples/packages/mlf.toml run hello
 ```
 
-Each package has `mlf-package.json`:
+The package manager reads `mlf.toml` by default. Use TOML 1.0 strings,
+integers, booleans, arrays and tables. Quote module names containing dots
+to keep them as one key. Duplicate keys, floats and date/time values are
+rejected with a line and column. For example, an application can declare
+a local dependency and a test in the same file.
 
-```json
-{
-  "format": 1,
-  "name": "application",
-  "version": "0.1.0",
-  "dependencies": {"greeting": {"path": "../greeting"}},
-  "executables": {"hello": {"main": "Main.emlf"}},
-  "tests": {
-    "hello": {"main": "Main.emlf", "stdout": "Hello!\n"}
-  }
-}
+```toml
+format = 1
+name = "application"
+version = "0.1.0"
+
+[dependencies]
+greeting = { path = "../greeting" }
+
+[executables.hello]
+main = "Main.emlf"
+
+[tests.hello]
+main = "Main.emlf"
+stdout = "Hello!\n"
 ```
 
 A library lists its modules explicitly:
 
-```json
-{
-  "format": 1,
-  "name": "greeting",
-  "version": "0.1.0",
-  "library": {"modules": {"Greeting": "src/Greeting.emlf"}}
-}
+```toml
+format = 1
+name = "greeting"
+version = "0.1.0"
+
+[library.modules]
+Greeting = "src/Greeting.emlf"
 ```
 
 Dependency paths resolve relative to the declaring manifest, not the current
@@ -460,7 +467,7 @@ declaring package. Local dependency paths can point outside the root package.
 Executables and native tests can declare private `modules` using the same map,
 `profile` (`compact-gc`, the default), and `no-prelude` (boolean).
 An optional `dependencies` array selects direct package
-dependencies for that target, for example `"dependencies": ["mlf-crates"]`.
+dependencies for that target, for example `dependencies = ["mlf-crates"]`.
 Omitting it preserves the default of all package dependencies; `[]` selects none.
 Names must be unique and declared in the package's `dependencies` object. Target
 imports can see only these selected libraries, the package's own library, and
@@ -473,11 +480,10 @@ output. `run TARGET -- ARG...` passes arguments to the native executable.
 
 Command tests are useful for an existing oracle or test harness:
 
-```json
-{
-  "requires": ["hello", "check"],
-  "command": ["{bin:check}", "{bin:hello}"]
-}
+```toml
+[tests.check]
+requires = ["hello", "check"]
+command = ["{bin:check}", "{bin:hello}"]
 ```
 
 Commands run from the package directory as argument arrays, without shell
@@ -543,18 +549,18 @@ fail-closed. Effective CPP macros are assembled in lowest-to-highest precedence
 order: built-in `MIN_VERSION_base(a,b,c)` (`4.17.0`), direct dependency
 `MIN_VERSION_<dep>(a,b,c)` macros (with `-` mapped to `_`, using the first three
 components of 3- or 4-component dependency versions, each bounded to 9 digits),
-package-level `"cpp-defines"`, and target-level `"cpp-defines"`. The optional
-`"cpp-defines"` object maps valid macro names or function-like macro signatures
+package-level `cpp-defines`, and target-level `cpp-defines`. The optional
+`cpp-defines` table maps valid macro names or function-like macro signatures
 to single-line string values, is forbidden under `"shared-haskell-v1"`, and is
 bound together with the `clang` tool identity and preprocessed source SHA-256
 into crate cache keys.
 
 ## Caching and locks
 
-`mlfpkg --manifest LIBRARY/mlf-package.json release DIRECTORY` exports a
+`mlfpkg --manifest LIBRARY/mlf.toml release DIRECTORY` exports a
 source-free checked library and its complete dependency closure. A dependency
-can select `{"release":"../DIRECTORY","sha256":"<release.json SHA-256>"}`
-instead of `{"path":"../SOURCE"}`. Release directories are relocatable and
+can select `{ release = "../DIRECTORY", sha256 = "<release.json SHA-256>" }`
+instead of `{ path = "../SOURCE" }`. Release directories are relocatable and
 require the producing compiler's exact digest. Their objects are independently
 checked on import and reused through the selected cache. See the
 [design, compatibility policy, and examples](checked-package-releases.md).

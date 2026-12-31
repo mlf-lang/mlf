@@ -71,7 +71,7 @@ manifest with an explicit module inventory and one or more `--module` roots:
 
 ```
 python3 tools/shared/build_prepared.py \
-  --library-manifest PATH/TO/mlf-package.json --module MODULE \
+  --library-manifest PATH/TO/mlf.toml --module MODULE \
   --ghc /path/to/ghc --cc /path/to/cc \
   --output .mlf-build/prepared-install
 ```

@@ -9,6 +9,10 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 HERE = Path(__file__).resolve().parent
 
@@ -190,21 +194,21 @@ class NativeProducerAndArtifacts(unittest.TestCase):
             projection = Path(directory) / 'split'
             source.mkdir()
             (projection / 'lib').mkdir(parents=True)
-            root = projection / 'mlf-package.json'
-            original = source / root.name
+            root = projection / 'mlf.toml'
+            original = source / 'mlf-package.json'
             other = projection / 'lib' / root.name
             workload = projection / 'workload.json'
             original.write_bytes(b'original frozen manifest')
             other.write_bytes(b'library')
             workload.write_bytes(b'workload')
-            old = b'{"executables":{"emlf":{"profile":"compiler","main":"Main.hs"}}}'
+            old = b'[executables.emlf]\nprofile = "compiler"\nmain = "Main.hs"\n'
             root.write_bytes(old)
             new = {'executables': {'emlf': {'profile': 'compact-gc', 'main': 'Main.hs'}}}
-            encoded = (json.dumps(new, indent=2) + '\n').encode()
+            encoded = manifest_toml.encode_checked(new)
             digest = hashlib.sha256(encoded).hexdigest()
-            files = [['lib/mlf-package.json', benchmark.sha256_file(other)], [root.name, digest]]
+            files = [['lib/mlf.toml', benchmark.sha256_file(other)], [root.name, digest]]
             expected = {
-                'schema': 'frozen-split-projection-v2', 'profile': 'compact-gc',
+                'schema': 'frozen-split-projection-v3', 'profile': 'compact-gc',
                 'source_manifest_sha256': benchmark.sha256_file(original),
                 'unmodified_manifest_sha256': benchmark.sha256_file(root), 'manifest_sha256': digest,
                 'manifests_sha256': hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).hexdigest(),
@@ -261,13 +265,13 @@ class NativeProducerAndArtifacts(unittest.TestCase):
                 leaf = source / 'lib/Leaf.hs'
                 entry.write_text('module MLF.Entry.Emlf where\nimport Leaf\n')
                 leaf.write_text('module Leaf where\nvalue = 42\n')
-                root_manifest, lib_manifest = source / 'mlf-package.json', source / 'lib/mlf-package.json'
-                root_manifest.write_text(json.dumps({
+                root_manifest, lib_manifest = source / 'mlf.toml', source / 'lib/mlf.toml'
+                manifest_toml.write(root_manifest, {
                     'name': 'compiler', 'version': '1', 'dependencies': {'support': {'path': 'lib'}},
-                    'executables': {'emlf': {'main': 'src/MLF/Entry/Emlf.hs', 'modules': {}}}}))
-                lib_manifest.write_text(json.dumps({
+                    'executables': {'emlf': {'main': 'src/MLF/Entry/Emlf.hs', 'modules': {}}}})
+                manifest_toml.write(lib_manifest, {
                     'name': 'support', 'version': '1', 'dependencies': {},
-                    'library': {'modules': {'Leaf': 'Leaf.hs'}}}))
+                    'library': {'modules': {'Leaf': 'Leaf.hs'}}})
                 workload = {'baseline_ref': 'frozen', 'module_count': 2, 'entry': 'MLF.Entry.Emlf',
                             'source_bytes': entry.stat().st_size + leaf.stat().st_size,
                             'modules': [{'module': name, 'source': str(path),

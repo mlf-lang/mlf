@@ -10,6 +10,7 @@ import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.OutputTransaction as OutputTransaction
 import qualified Package.OS as O
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Package.Build as B
 import qualified Package.Command as Cmd
 import qualified Package.Manifest as M
@@ -32,15 +33,15 @@ list = J.Array
 expect :: Context -> [String] -> Bool -> String -> IO (String, String)
 expect c args success reason = do
  let stem = work c ++ "/invocation"
- let base = [manager c, "--manifest", work c ++ "/app/mlf-package.json", "--compiler", compiler c, "--build-dir", output c]
+ let base = [manager c, "--manifest", work c ++ "/app/mlf.toml", "--compiler", compiler c, "--build-dir", output c]
  code <- O.exec (work c) (S.append base args) "" (stem ++ ".out") (stem ++ ".err") 1800
  stdout <- readFile (stem ++ ".out")
  stderr <- readFile (stem ++ ".err")
  H.assert (H.eq (code == 0) success) ("package command status " ++ showInt code ++ ": " ++ stderr)
  H.assert (eqString reason "" || H.contains reason stderr) ("package error missing " ++ reason ++ ": " ++ stderr)
  return (stdout, stderr)
-manifest c = J.read (work c ++ "/app/mlf-package.json")
-edit c f = do { before <- manifest c; J.write (work c ++ "/app/mlf-package.json") (f before) }
+manifest c = Toml.read (work c ++ "/app/mlf.toml")
+edit c f = do { before <- manifest c; H.writeManifest (work c ++ "/app/mlf.toml") (f before) }
 report c = J.read (output c ++ "/build-report.json")
 buildRow kind saved = S.fromMaybe (panic ("missing build action " ++ kind)) (S.find (\row -> eqString (J.getText "kind" "" row) kind) (J.values (J.get "builds" saved)))
 crateRow identity saved = S.fromMaybe (panic ("missing crate action " ++ identity)) (S.find (\row -> eqString (J.getText "crate" "" row) identity) (J.values (J.get "crates" saved)))
@@ -109,7 +110,7 @@ dependencyPathShapes = do
 isolatedActionResults directory = do
  let cache = O.normalize directory ++ "/isolated-cache"
  O.mkdir (cache ++ "/.locks")
- let p = M.Package (directory ++ "/mlf-package.json") J.empty []
+ let p = M.Package (directory ++ "/mlf.toml") J.empty []
  let graph = M.buildPackageGraph (M.packageName p) [p] []
  let base = B.Builder graph (B.obj1 "cache-dir" (J.str cache)) directory J.empty J.empty
  coordinator <- B.isolate base (directory ++ "/coordinator")
@@ -531,9 +532,9 @@ buildCases c root = do
  let retiredLink section mode doc = J.set section (J.set "hello" (J.set "link" (text mode) (J.get "hello" (J.get section doc))) (J.get section doc)) doc
  edit c (retiredLink "executables" "source")
  expect c ["build"] False "target hello: unknown field link"
- J.write (work c ++ "/app/mlf-package.json") (retiredLink "tests" "separate" currentTargets)
+ H.writeManifest (work c ++ "/app/mlf.toml") (retiredLink "tests" "separate" currentTargets)
  expect c ["test"] False "target hello: unknown field link"
- J.write (work c ++ "/app/mlf-package.json") currentTargets
+ H.writeManifest (work c ++ "/app/mlf.toml") currentTargets
  expect c ["build"] True ""
  expect c ["test"] True ""
  runBinary c "Hello, local packages!\n"
@@ -610,7 +611,7 @@ nonEntryBodyCase parent = do
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
  let library = obj [field "modules" (obj [field "Main" (text "Library.emlf")])]
  let executable = obj [field "main" (text "App.emlf")]
- J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "library-expression"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable])])
+ H.writeManifest (directory ++ "/app/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "library-expression"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable])])
  writeFile (directory ++ "/app/Library.emlf") "42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt 42\n"
  expect c ["build"] False "an unnamed module must be the crate entry"
@@ -658,7 +659,7 @@ guestHsCppCases parent = do
  -- exercising guest LANGUAGE pragmas (together with Helper.hs's Trustworthy, covering all 16),
  -- TypeSynonymInstances at runtime, skippable pragmas, and default MIN_VERSION_base(4,17,0).
  let writeDepManifest ver =
-      J.write (depDir ++ "/mlf-package.json")
+      H.writeManifest (depDir ++ "/mlf.toml")
         (obj
           [ field "format" (J.num 1)
           , field "name" (text "dep-lib")
@@ -712,7 +713,7 @@ guestHsCppCases parent = do
             , field "executables" (obj [field "hello" helloExec, field "alt" altExec, field "test-x" testXExec])
             , field "tests" (obj [field "hello" helloTest, field "x" xTest])
             ]
- J.write (appDir ++ "/mlf-package.json") (makeAppManifest "10" "100")
+ H.writeManifest (appDir ++ "/mlf.toml") (makeAppManifest "10" "100")
  writeFile (appDir ++ "/Helper.hs")
    ( "{-# OPTIONS_GHC\n  {- nested note -}\n  -Wno-orphans #-}\n"
    ++ "{-# LANGUAGE Trustworthy, CPP #-}\n"
@@ -818,7 +819,7 @@ guestHsCppCases parent = do
  -- verifying both mlfpkg build and PlanBuild split/non-direct LLVM (no codegenIdentity) preserve target profile/macros.
  let soloDir = directory ++ "/solo-test-exe"
  O.mkdir (soloDir ++ "/app")
- J.write (soloDir ++ "/app/mlf-package.json")
+ H.writeManifest (soloDir ++ "/app/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "solo-test-exe")
@@ -865,7 +866,7 @@ guestHsCppCases parent = do
  -- leading-zero MIN_VERSION stripping, and P1-5 zero .guest-sources leakage on both success and failure.
  let fusedDir = directory ++ "/fused-single"
  O.mkdir (fusedDir ++ "/app")
- J.write (fusedDir ++ "/app/mlf-package.json")
+ H.writeManifest (fusedDir ++ "/app/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "fused-single")
@@ -947,7 +948,7 @@ guestHsCppCases parent = do
  warm <- report c
  H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" warm))) "unchanged guest .hs + CPP build missed cache"
  -- 3. Changing cpp-defines without touching .hs triggers cache miss and updates output; dep-lib stays cached.
- J.write (appDir ++ "/mlf-package.json") (makeAppManifest "20" "100")
+ H.writeManifest (appDir ++ "/mlf.toml") (makeAppManifest "20" "100")
  expect c ["build"] True ""
  changedDefine <- report c
  H.assert (J.getBool "cached" False (buildRow "crate dep-lib/1.2.3/library" changedDefine)) "root cpp-defines change unnecessarily rebuilt dep-lib"
@@ -968,7 +969,7 @@ guestHsCppCases parent = do
  runExe "alt" "307\n"
  -- 5. Restoring original manifest + dep version hits warm cache and restores 142 / 342.
  writeDepManifest "1.2.3"
- J.write (appDir ++ "/mlf-package.json") (makeAppManifest "10" "100")
+ H.writeManifest (appDir ++ "/mlf.toml") (makeAppManifest "10" "100")
  expect c ["build"] True ""
  restored <- report c
  H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" restored))) "restored guest .hs + CPP build missed cache"
@@ -1003,7 +1004,7 @@ guestHsCppCases parent = do
  let bigVerDir = directory ++ "/big-ver"
  O.mkdir (bigVerDir ++ "/huge-dep")
  O.mkdir (bigVerDir ++ "/app")
- J.write (bigVerDir ++ "/huge-dep/mlf-package.json")
+ H.writeManifest (bigVerDir ++ "/huge-dep/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "huge-dep")
@@ -1011,7 +1012,7 @@ guestHsCppCases parent = do
      , field "library" (obj [field "modules" (obj [field "Huge" (text "Huge.emlf")])])
      ])
  writeFile (bigVerDir ++ "/huge-dep/Huge.emlf") "module Huge (h) where\nh :: Int\nh = 1\n"
- J.write (bigVerDir ++ "/app/mlf-package.json")
+ H.writeManifest (bigVerDir ++ "/app/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "big-ver-app")
@@ -1033,7 +1034,7 @@ guestHsCppCases parent = do
  writeFile (bigVerDir ++ "/app/Main.hs") "module Main where\nmain = printInt 1\n"
  expect bigVerCtx ["--clang", missingClang, "plan"] True ""
  -- Precedence control: valid defines + forbidden #include + missing clang must report #include before missing clang.
- J.write (bigVerDir ++ "/huge-dep/mlf-package.json")
+ H.writeManifest (bigVerDir ++ "/huge-dep/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "huge-dep")
@@ -1048,7 +1049,7 @@ guestHsCppCases parent = do
  let neg = Context negDir (manager parent) (compiler parent) (negDir ++ "/build") (windows parent)
  let sharedHdr = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
  let writeNegManifest fields =
-      J.write (negDir ++ "/app/mlf-package.json")
+      H.writeManifest (negDir ++ "/app/mlf.toml")
         (obj (S.append [field "format" (J.num 1), field "name" (text "neg-pkg"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" (obj [field "main" (text "Main.hs")])])] fields))
  -- shared-haskell-v1 rejects cpp-defines.
  writeFile (negDir ++ "/app/Main.hs") (sharedHdr ++ "module Main where\nimport MLF.Primitive\nmain = printInt 1\n")
@@ -1081,7 +1082,7 @@ guestHsCppCases parent = do
  -- Malformed cpp-defines rejected fail-closed.
  writeFile (negDir ++ "/app/Main.hs") "module Main where\nmain = printInt 1\n"
  writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (list [text "A"])]
- expect neg ["plan"] False "cpp-defines must be a JSON object"
+ expect neg ["plan"] False "cpp-defines must be a table"
  writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "A" (J.num 1)])]
  expect neg ["plan"] False "cpp-defines value must be a string"
  writeNegManifest [field "source-syntax" (text "haskell2010"), field "cpp-defines" (obj [field "-I/etc" (text "1")])]
@@ -1123,7 +1124,7 @@ guestHsCppCases parent = do
  O.mkdir pvpAppDir
  O.mkdir (pvpConsDir ++ "/app")
  let writePvpDep ver =
-      J.write (pvpDepDir ++ "/mlf-package.json")
+      H.writeManifest (pvpDepDir ++ "/mlf.toml")
         (obj
           [ field "format" (J.num 1)
           , field "name" (text "transformers-pvp")
@@ -1143,7 +1144,7 @@ guestHsCppCases parent = do
    ++ "liftCallCC' w' = 0\n"
    ++ "#endif\n"
    )
- J.write (pvpAppDir ++ "/mlf-package.json")
+ H.writeManifest (pvpAppDir ++ "/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "mtl-pvp")
@@ -1180,13 +1181,13 @@ guestHsCppCases parent = do
  runBinary pvpCtx "63\n"
  -- Checked release export + downstream release consumption preserves 4-component PVP version (readRelease).
  let relStem = pvpDir ++ "/release-cmd"
- relCode <- O.exec pvpDir [manager parent, "--manifest", pvpDepDir ++ "/mlf-package.json", "--compiler", compiler parent, "--build-dir", pvpDir ++ "/rel-build", "release", pvpRelDir] "" (relStem ++ ".out") (relStem ++ ".err") 1800
+ relCode <- O.exec pvpDir [manager parent, "--manifest", pvpDepDir ++ "/mlf.toml", "--compiler", compiler parent, "--build-dir", pvpDir ++ "/rel-build", "release", pvpRelDir] "" (relStem ++ ".out") (relStem ++ ".err") 1800
  relErr <- readFile (relStem ++ ".err")
  H.assert (relCode == 0) ("4-component PVP release export failed: " ++ relErr)
  relJson <- J.read (pvpRelDir ++ "/release.json")
  H.assert (eqString (J.getText "version" "" relJson) "0.6.3.1") ("release.json did not preserve 4-component PVP version: " ++ J.render relJson)
  relDigest <- fileDigest (pvpRelDir ++ "/release.json")
- J.write (pvpConsDir ++ "/app/mlf-package.json")
+ H.writeManifest (pvpConsDir ++ "/app/mlf.toml")
    (obj
      [ field "format" (J.num 1)
      , field "name" (text "pvp-rel-consumer")
@@ -1209,7 +1210,7 @@ guestHsCppCases parent = do
  writeFile (pvpAppDir ++ "/Main.hs") validPvpMain
  -- Negative 4-part PVP manifest validation checks via mlfpkg plan.
  let checkBadVersion badVer = do
-      J.write (negDir ++ "/app/mlf-package.json")
+      H.writeManifest (negDir ++ "/app/mlf.toml")
         (obj
           [ field "format" (J.num 1)
           , field "name" (text "neg-ver")
@@ -1279,7 +1280,7 @@ guestHsCppCases parent = do
      let shaRestored = case cidRestored of { M.ClangIdentity _ h -> h }
      H.assert (eqString toolPathCanon restoredPath && eqString shaA shaRestored) "A->B->A step 3 failed to restore tool A identity"
      savedPrep <- M.loadCachePreparedSources cache
-     let abaPkg = M.Package (abaDir ++ "/mlf-package.json") (obj [field "name" (text "aba"), field "version" (text "0.1.0")]) []
+     let abaPkg = M.Package (abaDir ++ "/mlf.toml") (obj [field "name" (text "aba"), field "version" (text "0.1.0")]) []
      let abaGraph = M.buildPackageGraphWithCache M.ManifestHeaderOnly "aba" [abaPkg] [] Map.empty Map.empty Map.empty savedPrep
      let abaTools = obj [field "clang" (obj [field "path" (text toolPathCanon), field "sha256" (text shaA)])]
      abaBuilder <- B.isolate (B.Builder abaGraph J.empty (abaDir ++ "/build") abaTools J.empty) (abaDir ++ "/build")
@@ -1367,32 +1368,32 @@ manifestAdmissionCases parent = do
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
  let sharedPrologue = "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
  let libMainOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Main" (text "Main.hs")])])]
- J.write (directory ++ "/app/mlf-package.json") libMainOnly
+ H.writeManifest (directory ++ "/app/mlf.toml") libMainOnly
  writeFile (directory ++ "/app/Main.hs") (sharedPrologue ++ "x = 1\n")
  expect c ["plan"] False "shared source requires a named declaration-only module"
  expect c ["lock"] False "shared source requires a named declaration-only module"
  let libOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.hs")])])]
- J.write (directory ++ "/app/mlf-package.json") libOnly
+ H.writeManifest (directory ++ "/app/mlf.toml") libOnly
  writeFile (directory ++ "/app/A.hs") (sharedPrologue ++ "module A where {\n  import Prelude;\n  x = 1\n}\n")
  expect c ["plan"] False "Prelude"
  expect c ["lock"] False "Prelude"
  let emlfLib = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.emlf")])])]
- J.write (directory ++ "/app/mlf-package.json") emlfLib
+ H.writeManifest (directory ++ "/app/mlf.toml") emlfLib
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where { x = ; }\n"
  expect c ["plan"] False ""
  expect c ["lock"] False ""
- J.write (directory ++ "/app/mlf-package.json") (J.set "source-syntax" (text "shared-haskell-v1") emlfLib)
+ H.writeManifest (directory ++ "/app/mlf.toml") (J.set "source-syntax" (text "shared-haskell-v1") emlfLib)
  expect c ["plan"] False "source-syntax does not match source marker"
  writeFile (directory ++ "/app/A.emlf") "module A where { x = ; }\n-- mlf:syntax mlf-haskell-v1\n"
  expect c ["plan"] False "source syntax marker must occur in the prologue"
- J.write (directory ++ "/app/mlf-package.json") emlfLib
+ H.writeManifest (directory ++ "/app/mlf.toml") emlfLib
  writeFile (directory ++ "/app/A.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule A where\nx = 1\n"
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where { main = ; }\n"
  let brokenTest = obj [field "main" (text "Main.emlf")]
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" brokenTest]) emlfLib)
+ H.writeManifest (directory ++ "/app/mlf.toml") (J.set "tests" (obj [field "hello" brokenTest]) emlfLib)
  expect c ["plan"] False "expected stdout is required"
  let withStdout = J.set "stdout" (text "1\n") brokenTest
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
+ H.writeManifest (directory ++ "/app/mlf.toml") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
  expect c ["plan"] False ""
  writeFile (directory ++ "/app/Main.emlf") "-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport A\nmain = printInt x\n"
  expect c ["plan"] True ""
@@ -1400,31 +1401,31 @@ manifestAdmissionCases parent = do
  writeFile probeMain "module Main where\nmain = printInt 1\n"
  let probeExec syntax = obj [field "main" (text "ProbeMain.emlf"), field "source-syntax" (text syntax)]
  let rootLegacyOverridden = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "legacy-emlf-v1"), field "executables" (obj [field "probe" (probeExec "mlf-haskell-v1")])]
- J.write (directory ++ "/app/mlf-package.json") rootLegacyOverridden
+ H.writeManifest (directory ++ "/app/mlf.toml") rootLegacyOverridden
  expect c ["plan"] False "legacy-emlf-v1 is retired"
  let rootLegacyCommandOnly = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "legacy-emlf-v1"), field "tests" (obj [field "cmd" (obj [field "command" (J.Array [text "true"])])])]
- J.write (directory ++ "/app/mlf-package.json") rootLegacyCommandOnly
+ H.writeManifest (directory ++ "/app/mlf.toml") rootLegacyCommandOnly
  expect c ["plan"] False "legacy-emlf-v1 is retired"
  let targetOnlyLegacy = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "executables" (obj [field "probe" (probeExec "legacy-emlf-v1")])]
- J.write (directory ++ "/app/mlf-package.json") targetOnlyLegacy
+ H.writeManifest (directory ++ "/app/mlf.toml") targetOnlyLegacy
  expect c ["plan"] False "legacy-emlf-v1 is retired"
  let validRootOverridden = obj [field "format" (J.num 1), field "name" (text "manifest-admission"), field "version" (text "0.1.0"), field "source-syntax" (text "shared-haskell-v1"), field "executables" (obj [field "probe" (probeExec "mlf-haskell-v1")])]
- J.write (directory ++ "/app/mlf-package.json") validRootOverridden
+ H.writeManifest (directory ++ "/app/mlf.toml") validRootOverridden
  expect c ["plan"] True ""
- J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
+ H.writeManifest (directory ++ "/app/mlf.toml") (J.set "tests" (obj [field "hello" withStdout]) emlfLib)
  expect c ["plan"] True ""
  testRunner <- getExecutablePath
  let checkDrift mode path restoreText = do
-      code <- O.exec directory [testRunner, "--manifest-drift-check", mode, directory ++ "/app/mlf-package.json", path] "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
+      code <- O.exec directory [testRunner, "--manifest-drift-check", mode, directory ++ "/app/mlf.toml", path] "" (directory ++ "/drift.out") (directory ++ "/drift.err") 60
       err <- readFile (directory ++ "/drift.err")
       writeFile path restoreText
       H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest drift check failed for " ++ mode ++ ": " ++ err)
  origA <- readFile (directory ++ "/app/A.emlf")
  origMain <- readFile (directory ++ "/app/Main.emlf")
- origManifest <- readFile (directory ++ "/app/mlf-package.json")
+ origManifest <- readFile (directory ++ "/app/mlf.toml")
  checkDrift "snapshot" (directory ++ "/app/A.emlf") origA
  checkDrift "target" (directory ++ "/app/Main.emlf") origMain
- checkDrift "snapshot" (directory ++ "/app/mlf-package.json") origManifest
+ checkDrift "snapshot" (directory ++ "/app/mlf.toml") origManifest
  if windows parent then ioReturn () else do
   let symDir = directory ++ "/sym"
   O.mkdir symDir
@@ -1437,11 +1438,11 @@ manifestAdmissionCases parent = do
   let repointManifest = obj [field "format" (J.num 1), field "name" (text "sym-repoint"), field "version" (text "0.1.0"), field "executables" (obj [field "first" execOne])]
   let swapManifest = obj [field "format" (J.num 1), field "name" (text "sym-swap"), field "version" (text "0.1.0"), field "executables" (obj [field "first" execOne, field "second" execTwo])]
   let checkSym mode manifestJson targetName = do
-       J.write (symDir ++ "/mlf-package.json") manifestJson
+       H.writeManifest (symDir ++ "/mlf.toml") manifestJson
        r1 <- O.exec symDir ["/bin/ln", "-sfn", "A.emlf", "link1.emlf"] "" (symDir ++ "/r1.out") (symDir ++ "/r1.err") 30
        r2 <- O.exec symDir ["/bin/ln", "-sfn", "B.hs", "link2.hs"] "" (symDir ++ "/r2.out") (symDir ++ "/r2.err") 30
        H.assert (r1 == 0 && r2 == 0) "symlink setup failed"
-       code <- O.exec symDir [testRunner, "--manifest-symlink-drift", mode, symDir ++ "/mlf-package.json", targetName, symDir] "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
+       code <- O.exec symDir [testRunner, "--manifest-symlink-drift", mode, symDir ++ "/mlf.toml", targetName, symDir] "" (symDir ++ "/sym.out") (symDir ++ "/sym.err") 60
        err <- readFile (symDir ++ "/sym.err")
        H.assert (code /= 0 && H.contains "changed during build/test" err) ("manifest symlink drift check failed for " ++ mode ++ ": " ++ err)
   checkSym "repoint-snapshot" repointManifest "first"
@@ -1495,7 +1496,7 @@ crateCases parent = do
  let library = obj [field "modules" (obj [field "A" (text "A.emlf"), field "B" (text "B.emlf")])]
  let executable = obj [field "main" (text "Main.emlf")]
  let target = obj [field "main" (text "Main.emlf"), field "stdout" (text "42\n")]
- J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "crate-composition"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable]), field "tests" (obj [field "hello" target])])
+ H.writeManifest (directory ++ "/app/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "crate-composition"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable]), field "tests" (obj [field "hello" target])])
  let originalA = "module A (value, unchanged) where\nimport qualified B\nvalue = B.g\nunchanged = 7\nprivateIdentity :: Int -> Int\nprivateIdentity x = x\n"
  writeFile (directory ++ "/app/A.emlf") originalA
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 41\n"
@@ -1587,7 +1588,7 @@ extraCases c repository = do
  priorCompiler <- getEnv "MLF_COMPILER"
  unsetEnv "MLF_COMPILER"
  setEnv "PATH" (oldBin ++ (if windows c then ";" else ":") ++ priorPath)
- let command = [manager c, "--manifest", dir ++ "/app/mlf-package.json", "--build-dir", output c, "--runtime", repository ++ "/runtime/mlf_runtime.c"]
+ let command = [manager c, "--manifest", dir ++ "/app/mlf.toml", "--build-dir", output c, "--runtime", repository ++ "/runtime/mlf_runtime.c"]
  code <- O.exec dir (S.append command (O.words "build --target hello")) "" (dir ++ "/local.out") (dir ++ "/local.err") 1800
  marked <- fileExists marker
  selected <- report c
@@ -1739,14 +1740,14 @@ sdkLauncherCases c repository = do
   O.mkdir e2eApp
   writeFile (e2eApp ++ "/Message.emlf") "module Message where\nmessage = \"sdk unwrap ok\"\n"
   writeFile (e2eApp ++ "/Main.emlf") "module Main where\nimport Message\nmain = putStrLn message\n"
-  J.write (e2eApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "sdk-unwrap-smoke"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Message" (text "Message.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])]), field "tests" (obj [field "hello" (obj [field "main" (text "Main.emlf"), field "stdout" (text "sdk unwrap ok\n")])])])
+  H.writeManifest (e2eApp ++ "/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "sdk-unwrap-smoke"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "Message" (text "Message.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])]), field "tests" (obj [field "hello" (obj [field "main" (text "Main.emlf"), field "stdout" (text "sdk unwrap ok\n")])])])
   helpOut <- do
    code <- O.exec sdkDir [compiler c, "--help"] "" (sdkDir ++ "/help.out") (sdkDir ++ "/help.err") 60
    H.assert (code == 0) "compiler --help failed"
    readFile (sdkDir ++ "/help.out")
   let supportsNcg = H.contains "mlf-ncg-" helpOut
   let e2eBuild = sdkDir ++ "/e2e-build"
-  let e2eArgs = S.append [manager c, "--manifest", e2eApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", e2eBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c"] (if supportsNcg then ["--backend=mlf-ncg", "test"] else ["test"])
+  let e2eArgs = S.append [manager c, "--manifest", e2eApp ++ "/mlf.toml", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", e2eBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c"] (if supportsNcg then ["--backend=mlf-ncg", "test"] else ["test"])
   e2eCode <- O.exec sdkDir e2eArgs "" (sdkDir ++ "/e2e.out") (sdkDir ++ "/e2e.err") 1800
   e2eErr <- readFile (sdkDir ++ "/e2e.err")
   H.assert (e2eCode == 0) ("T1 end-to-end 2-hop launcher test failed: " ++ e2eErr)
@@ -1923,7 +1924,7 @@ sdkLauncherCases c repository = do
   H.assert (stringLength clangResolved > 0) "T8 unrelated clang resolution failed"
   -- T9: PlanBuild.protectInputs protects original Format 1 launcher, intermediate Format 2, and final libexec/emlf.
   let planFile = sdkDir ++ "/t9-plan.json"
-  planCode <- O.exec sdkDir [manager c, "--manifest", e2eApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", sdkDir ++ "/t9-plan-build", "--runtime", repository ++ "/runtime/mlf_runtime.c", "plan"] "" planFile (sdkDir ++ "/t9-plan.err") 1800
+  planCode <- O.exec sdkDir [manager c, "--manifest", e2eApp ++ "/mlf.toml", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", sdkDir ++ "/t9-plan-build", "--runtime", repository ++ "/runtime/mlf_runtime.c", "plan"] "" planFile (sdkDir ++ "/t9-plan.err") 1800
   planErr <- readFile (sdkDir ++ "/t9-plan.err")
   H.assert (planCode == 0) ("T9 plan generation failed: " ++ planErr)
   let checkPlanProtect label outPath repPath watchedPath = do
@@ -2016,9 +2017,9 @@ sdkLauncherCases c repository = do
     O.mkdir probePkg
     let runCmdTest label cmdArgs expectOk = do
          let bdir = sdkDir ++ "/t10-cmd-" ++ label
-         J.write (probePkg ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "stack-probe-pkg"), field "version" (text "0.1.0"), field "tests" (obj [field "probe" (obj [field "command" (J.stringArray cmdArgs)])])])
+         H.writeManifest (probePkg ++ "/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "stack-probe-pkg"), field "version" (text "0.1.0"), field "tests" (obj [field "probe" (obj [field "command" (J.stringArray cmdArgs)])])])
          let shCmd = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && exec \"$@\""
-         code <- O.exec sdkDir (S.append ["/bin/sh", "-c", shCmd, "t10-soft", manager c, "--manifest", probePkg ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", bdir, "--runtime", repository ++ "/runtime/mlf_runtime.c", "test"] []) "" (sdkDir ++ "/t10-" ++ label ++ ".out") (sdkDir ++ "/t10-" ++ label ++ ".err") 1800
+         code <- O.exec sdkDir (S.append ["/bin/sh", "-c", shCmd, "t10-soft", manager c, "--manifest", probePkg ++ "/mlf.toml", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", bdir, "--runtime", repository ++ "/runtime/mlf_runtime.c", "test"] []) "" (sdkDir ++ "/t10-" ++ label ++ ".out") (sdkDir ++ "/t10-" ++ label ++ ".err") 1800
          err <- readFile (sdkDir ++ "/t10-" ++ label ++ ".err")
          H.assert (H.eq (code == 0) expectOk) ("T10 command test " ++ label ++ " unexpected status " ++ showInt code ++ ": " ++ err)
          J.read (bdir ++ "/build-report.json")
@@ -2046,13 +2047,13 @@ sdkLauncherCases c repository = do
     writeFile (concApp ++ "/A.emlf") "module A where\na = 20\n"
     writeFile (concApp ++ "/B.emlf") "module B where\nb = 22\n"
     writeFile (concApp ++ "/Main.emlf") "module Main where\nimport A\nimport B\nmain = printInt (a + b)\n"
-    J.write (concApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "conc-stack-app"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.emlf"), field "B" (text "B.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
+    H.writeManifest (concApp ++ "/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "conc-stack-app"), field "version" (text "0.1.0"), field "library" (obj [field "modules" (obj [field "A" (text "A.emlf"), field "B" (text "B.emlf")])]), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
     let concBuild = sdkDir ++ "/t10-conc-build"
     let concTimingLog = sdkDir ++ "/t10-conc-timing.log"
     let concTimingDrv = sdkDir ++ "/t10-conc-driver.sh"
     writeExec concTimingDrv ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" ++ O.replace "'" "'\\''" concTimingLog ++ "'\nshift 2\nexec \"$@\"\n")
     let concSh = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && export MLF_TIMING_DRIVER='" ++ O.replace "'" "'\\''" concTimingDrv ++ "' MLF_TIMING_DIR='" ++ O.replace "'" "'\\''" timingDir ++ "' MLF_TIMING_COMPILER='" ++ O.replace "'" "'\\''" cP1Emlf ++ "' && exec \"$@\""
-    let concArgs = S.append ["/bin/sh", "-c", concSh, "t10-conc", manager c, "--manifest", concApp ++ "/mlf-package.json", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", concBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
+    let concArgs = S.append ["/bin/sh", "-c", concSh, "t10-conc", manager c, "--manifest", concApp ++ "/mlf.toml", "--compiler", prefix1 ++ "/bin/emlf", "--build-dir", concBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
     concCode <- O.exec sdkDir concArgs "" (sdkDir ++ "/t10-conc.out") (sdkDir ++ "/t10-conc.err") 1800
     concErr <- readFile (sdkDir ++ "/t10-conc.err")
     H.assert (concCode == 0) ("T10(2) concurrent scheduler build under ulimit -S -s 8192 failed: " ++ concErr)
@@ -2064,11 +2065,11 @@ sdkLauncherCases c repository = do
     let concProbeApp = sdkDir ++ "/conc-probe-app"
     O.mkdir concProbeApp
     writeFile (concProbeApp ++ "/Main.emlf") "module Main where\nmain = printInt 7\n"
-    J.write (concProbeApp ++ "/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "conc-probe-app"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
+    H.writeManifest (concProbeApp ++ "/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "conc-probe-app"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" (obj [field "main" (text "Main.emlf")])])])
     let concProbeLog = sdkDir ++ "/t10-conc-probe-stack.log"
     let concProbeBuild = sdkDir ++ "/t10-conc-probe-build"
     let concProbeSh = "ulimit -S -s 8192 && test \"$(ulimit -S -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && export MLF_TEST_STACK_LOG='" ++ O.replace "'" "'\\''" concProbeLog ++ "' MLF_TEST_REAL_EMLF='" ++ O.replace "'" "'\\''" cL1Emlf ++ "' && exec \"$@\""
-    cpCode <- O.exec sdkDir ["/bin/sh", "-c", concProbeSh, "t10-conc-probe", manager c, "--manifest", concProbeApp ++ "/mlf-package.json", "--compiler", probeSdk ++ "/bin/emlf", "--build-dir", concProbeBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2", "build"] "" (sdkDir ++ "/t10-cp.out") (sdkDir ++ "/t10-cp.err") 1800
+    cpCode <- O.exec sdkDir ["/bin/sh", "-c", concProbeSh, "t10-conc-probe", manager c, "--manifest", concProbeApp ++ "/mlf.toml", "--compiler", probeSdk ++ "/bin/emlf", "--build-dir", concProbeBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2", "build"] "" (sdkDir ++ "/t10-cp.out") (sdkDir ++ "/t10-cp.err") 1800
     cpErr <- readFile (sdkDir ++ "/t10-cp.err")
     H.assert (cpCode == 0) ("T10(2) concurrent probe build failed: " ++ cpErr)
     cpRep <- J.read (concProbeBuild ++ "/build-report.json")
@@ -2077,7 +2078,7 @@ sdkLauncherCases c repository = do
     -- T10(3): Finite hard-limit regression (lower soft BEFORE hard, verify both = 8192) on direct SDK libexec/emlf.
     let hardBuild = sdkDir ++ "/t10-hard-build"
     let hardSh = "ulimit -S -s 8192 && ulimit -H -s 8192 && test \"$(ulimit -S -s)\" = 8192 && test \"$(ulimit -H -s)\" = 8192 && unset MLF_BUILD_RUNNER MLF_RUNTIME_LIBS_DIR && exec \"$@\""
-    let hardArgs = S.append ["/bin/sh", "-c", hardSh, "t10-hard", manager c, "--manifest", concProbeApp ++ "/mlf-package.json", "--compiler", dest1 ++ "/libexec/emlf", "--build-dir", hardBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
+    let hardArgs = S.append ["/bin/sh", "-c", hardSh, "t10-hard", manager c, "--manifest", concProbeApp ++ "/mlf.toml", "--compiler", dest1 ++ "/libexec/emlf", "--build-dir", hardBuild, "--runtime", repository ++ "/runtime/mlf_runtime.c", "--jobs", "2"] (if supportsNcg then ["--backend=mlf-ncg", "build"] else ["build"])
     hardCode <- O.exec sdkDir hardArgs "" (sdkDir ++ "/t10-hard.out") (sdkDir ++ "/t10-hard.err") 1800
     hardErr <- readFile (sdkDir ++ "/t10-hard.err")
     H.assert (hardCode == 0) ("T10(3) direct SDK libexec/emlf failed under finite 8192 KiB hard stack limit: " ++ hardErr)
@@ -2097,7 +2098,7 @@ pgoCase parent = do
  O.mkdir (directory ++ "/app")
  let c = Context directory (manager parent) (compiler parent) (directory ++ "/build") (windows parent)
  let executable = obj [field "main" (text "Main.emlf")]
- J.write (directory ++ "/app/mlf-package.json") (obj [field "format" (J.num 1), field "name" (text "native-pgo"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" executable, field "other" executable])])
+ H.writeManifest (directory ++ "/app/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "native-pgo"), field "version" (text "0.1.0"), field "executables" (obj [field "hello" executable, field "other" executable])])
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nmain = do\n  line <- getLine\n  printInt (if eqString line \"a\" then 1 else 2)\n"
  expect c ["build"] True ""
  initial <- report c

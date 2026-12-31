@@ -4,6 +4,7 @@ import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Package.Release as R
 import qualified Tests.Basic as H
 import qualified Tests.Coverage as Coverage
@@ -27,13 +28,13 @@ invoke c manifest build args success reason = do
  H.assert (H.eq (code == 0) success && (success || stringLength err > 0) && (eqString reason "" || H.contains reason err)) ("release command failed (" ++ showInt code ++ "): " ++ err)
  ioReturn out
 export :: Context -> String -> String -> String -> IO String
-export c source build destination = invoke c (source ++ "/mlf-package.json") build ["release", destination] True ""
+export c source build destination = invoke c (source ++ "/mlf.toml") build ["release", destination] True ""
 dependency :: String -> String -> J.Json
 dependency path digest = obj [pair "release" (J.str path), pair "sha256" (J.str digest)]
 setDependencies :: String -> [(String, J.Json)] -> IO ()
 setDependencies path entries = do
- value <- J.read path
- J.write path (J.set "dependencies" (obj entries) value)
+ value <- Toml.read path
+ H.writeManifest path (J.set "dependencies" (obj entries) value)
 checked :: String -> IO ()
 checked label = do
  Coverage.passed "packages" ("checked release: " ++ label)
@@ -268,7 +269,7 @@ releaseSetup :: Context -> String -> IO (String, String)
 releaseSetup c root = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let producer = dir ++ "/producer"
  let bundle = dir ++ "/published greeting"
@@ -293,7 +294,7 @@ releaseImmutability c digest = do
  let dir = directory c
  let producer = dir ++ "/producer"
  let bundle = dir ++ "/published greeting"
- invoke c (producer ++ "/greeting/mlf-package.json") (dir ++ "/producer build") ["release", bundle] False ""
+ invoke c (producer ++ "/greeting/mlf.toml") (dir ++ "/producer build") ["release", bundle] False ""
  afterRefusal <- fileDigest (bundle ++ "/release.json")
  H.assert (eqString digest afterRefusal) "existing immutable release was replaced"
  refusedReport <- J.read (dir ++ "/producer build/build-report.json")
@@ -304,7 +305,7 @@ releaseSourceFree :: Context -> IO ()
 releaseSourceFree c = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let producer = dir ++ "/producer"
  O.remove producer
@@ -326,7 +327,7 @@ releaseWarm :: Context -> IO J.Json
 releaseWarm c = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  invoke c app build ["test"] True ""
  reused <- J.read (build ++ "/build-report.json")
@@ -352,13 +353,13 @@ releaseMixedSources :: Context -> String -> J.Json -> IO ()
 releaseMixedSources c root savedGreeting = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  -- This source crate is built before the imported release and generates the
  -- ordinary shared Prelude location first.
  O.mkdir (consumer ++ "/helper")
  writeFile (consumer ++ "/helper/Helper.emlf") "module Helper where\nidentity x = x\n"
- writeFile (consumer ++ "/helper/mlf-package.json") "{\"format\":1,\"name\":\"a-helper\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Helper\":\"Helper.emlf\"}}}\n"
+ writeFile (consumer ++ "/helper/mlf.toml") "format = 1\nname = \"a-helper\"\nversion = \"0.1.0\"\n\n[library.modules]\nHelper = \"Helper.emlf\"\n"
  setDependencies app (pair "a-helper" (obj [pair "path" (J.str "helper")]) : [pair "greeting" savedGreeting])
  invoke c app (dir ++ "/mixed source build") ["test"] True ""
  checked "source and release dependencies share the canonical Prelude"
@@ -406,7 +407,7 @@ releaseVisibility :: Context -> J.Json -> String -> IO ()
 releaseVisibility c savedGreeting messageDigest = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  -- Independent release bundles carry the same Message and Prelude crates.
  setDependencies app [pair "greeting" savedGreeting, pair "message" (dependency "../published message" messageDigest)]
@@ -425,7 +426,7 @@ releaseLock :: Context -> J.Json -> String -> IO ()
 releaseLock c savedGreeting messageDigest = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  invoke c app build ["lock"] True ""
  setDependencies app [pair "greeting" savedGreeting, pair "message" (dependency "../published message" messageDigest)]
@@ -437,7 +438,7 @@ releaseLocalRepair :: Context -> J.Json -> IO ()
 releaseLocalRepair c reused = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  -- Corruption of a local installation must be repaired from the verified bundle.
  let metadata = J.getText "metadata" "" (S.head (J.values (J.get "releases" reused)))
@@ -449,7 +450,7 @@ releasePins :: Context -> J.Json -> IO ()
 releasePins c savedGreeting = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let wrong = S.concatMapString (\_ -> "0") (S.range 0 63)
  setDependencies app [pair "greeting" (dependency "../published greeting" wrong)]
@@ -461,7 +462,7 @@ releaseCompatibility :: Context -> J.Json -> IO (String, J.Json)
 releaseCompatibility c savedGreeting = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let bundle = dir ++ "/published greeting"
  let wrong = S.concatMapString (\_ -> "0") (S.range 0 63)
@@ -474,11 +475,11 @@ releaseCompatibility c savedGreeting = do
  writeFile (bundle ++ "/release.json") originalManifest
  setDependencies app [pair "greeting" savedGreeting]
  checked "incompatible compiler releases are rejected"
- appData <- J.read app
+ appData <- Toml.read app
  let hello = J.get "hello" (J.get "executables" appData)
- J.write app (J.set "executables" (J.set "hello" (J.set "no-prelude" (J.Boolean True) hello) (J.get "executables" appData)) appData)
+ H.writeManifest app (J.set "executables" (J.set "hello" (J.set "no-prelude" (J.Boolean True) hello) (J.get "executables" appData)) appData)
  invoke c app build ["build"] False "Prelude"
- J.write app appData
+ H.writeManifest app appData
  checked "incompatible Prelude modes are rejected"
  ioReturn (originalManifest, release)
 
@@ -486,7 +487,7 @@ releaseObjectIntegrity :: Context -> J.Json -> String -> J.Json -> IO ()
 releaseObjectIntegrity c savedGreeting originalManifest release = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let bundle = dir ++ "/published greeting"
  -- A producer-controlled manifest and new pin cannot turn malformed object
@@ -518,7 +519,7 @@ releaseRelocation :: Context -> String -> IO ()
 releaseRelocation c digest = do
  let dir = directory c
  let consumer = dir ++ "/consumer"
- let app = consumer ++ "/mlf-package.json"
+ let app = consumer ++ "/mlf.toml"
  let build = dir ++ "/consumer build"
  let bundle = dir ++ "/published greeting"
  -- Moving the entire bundle must not retain producer or installation paths.
@@ -546,7 +547,7 @@ runReleases dir = do
  (originalManifest, release) <- releaseCompatibility c savedGreeting
  releaseObjectIntegrity c savedGreeting originalManifest release
  releaseRelocation c digest
- githubTests c (dir ++ "/consumer/mlf-package.json") (dir ++ "/relocated greeting") digest
+ githubTests c (dir ++ "/consumer/mlf.toml") (dir ++ "/relocated greeting") digest
  putStrLn "28 checked package release cases passed"
 
 main :: IO ()

@@ -1,6 +1,25 @@
 """Select package owners and dependency edges for the frozen shared compiler closure."""
 import json
+import tomllib
 from pathlib import Path
+
+
+# The two historical split endpoints in README.md and the frozen-build gate
+# predate TOML. Select their input by exact revision, never by probing files.
+HISTORICAL_REVISIONS = frozenset({
+    '13751c08c807a64a5790381f4c14bb085f1da888',
+    '67261eb15c88d3f88dc1d0906e71467cb5f3a9b3',
+    '12661950e73943b1272188d3e59683650ea42fb6',
+})
+
+
+def manifest_name(workload):
+    return 'mlf-package.json' if workload.get('baseline_ref') in HISTORICAL_REVISIONS else 'mlf.toml'
+
+
+def read_manifest(path, workload):
+    with path.open('rb') as stream:
+        return json.load(stream) if workload.get('baseline_ref') in HISTORICAL_REVISIONS else tomllib.load(stream)
 
 
 def partition(source, workload, *, production_target=False, executable='emlf'):
@@ -8,12 +27,12 @@ def partition(source, workload, *, production_target=False, executable='emlf'):
     source = Path(source).resolve(strict=True)
     manifests = {}
     libraries = {}
-    root_manifest = source / 'mlf-package.json'
+    root_manifest = source / manifest_name(workload)
     owned = {}
     target = {row['module']: Path(row['source']).resolve(strict=True) for row in workload['modules']}
 
     def read(path):
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = read_manifest(path, workload)
         manifests[path] = data
         return data
 
@@ -45,7 +64,7 @@ def partition(source, workload, *, production_target=False, executable='emlf'):
         return row
 
     def dependencies(path, data, selected):
-        return [visit(path.parent / data['dependencies'][name]['path'] / 'mlf-package.json', name)
+        return [visit(path.parent / data['dependencies'][name]['path'] / root_manifest.name, name)
                 for name in sorted(selected)]
 
     data = read(root_manifest)

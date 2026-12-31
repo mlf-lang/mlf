@@ -1,7 +1,12 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
+import tomllib
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
 
 from fused_plan import checked_crate, partition, write_plan
 from qualify import ghc_reported_phase_ms
@@ -39,12 +44,26 @@ class FusedPlanTests(unittest.TestCase):
     def manifest(self, directory, name, dependencies, **fields):
         data = {'name': name, 'version': '1', 'dependencies': {d: {'path': path} for d, path in dependencies.items()},
                 **fields}
-        (directory / 'mlf-package.json').write_text(json.dumps(data))
+        manifest_toml.write(directory / 'mlf.toml', data)
 
     def add_source(self, directory, name):
         path = directory / (name + '.hs')
         path.write_text('module ' + name + ' where\n')
         self.sources.append({'module': name, 'source': str(path)})
+
+    def test_historical_inputs_require_exact_archive_revision(self):
+        current, paths = partition(self.root, self.workload)
+        for path in paths:
+            package = tomllib.loads(path.read_text(encoding='utf-8'))
+            path.with_name('mlf-package.json').write_text(json.dumps(package))
+            path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            partition(self.root, self.workload)
+        for revision in ('13751c08c807a64a5790381f4c14bb085f1da888',
+                         '67261eb15c88d3f88dc1d0906e71467cb5f3a9b3',
+                         '12661950e73943b1272188d3e59683650ea42fb6'):
+            archived, _ = partition(self.root, dict(self.workload, baseline_ref=revision))
+            self.assertEqual(archived, current)
 
     def test_plan_has_exact_module_ownership_and_a_single_diamond_dependency(self):
         rows, manifests = partition(self.root, self.workload)

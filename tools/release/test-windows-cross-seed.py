@@ -1592,7 +1592,7 @@ class WindowsCrossSeedTests(unittest.TestCase):
                 self.assertEqual(argv, [
                     "--compiler", compiler,
                     "--clang", clang_s,
-                    "--manifest", f"{root_s}/mlf-package.json",
+                    "--manifest", f"{root_s}/mlf.toml",
                     "--runtime", f"{root_s}/runtime/mlf_runtime.c",
                     "--timeout", "21600",
                     "--locked",

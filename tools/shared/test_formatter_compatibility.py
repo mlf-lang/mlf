@@ -17,9 +17,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE_MANIFEST = Path('libraries/mlf-base/mlf-package.json')
+BASE_MANIFEST = Path('libraries/mlf-base/mlf.toml')
 BASE_FIXTURES = Path('tests/fixtures/base-library')
 PACKAGE_CHECK = Path('tools/testing/check_manifest_snapshot.py')
 FORMAT_FLAGS = ['--no-cabal', '--no-dot-ormolu', '--check-idempotence', '--color', 'never']
@@ -198,7 +199,7 @@ def package_arguments(root, sources, inputs):
     # Reuse the package audit for version, relative paths, module headers,
     # direct imports and the restricted allow-prelude-module permission.
     audit = runpy.run_path(str(ROOT / PACKAGE_CHECK))
-    spec = json.loads(data, object_pairs_hook=audit['strict_object'])
+    spec = tomllib.loads(data.decode('utf-8'))
     if (spec.get('name') != 'mlf-base' or spec.get('source-syntax') != 'mlf-haskell-v1'
             or spec.get('allow-prelude-module') is not True):
         raise ValueError('expected the mlf-base library with Prelude permission')

@@ -76,9 +76,16 @@ done
 
 run_stage() {
   local stage=$1 expected=$2 status=0 run_backend
-  jq -e --arg expected "$expected" '.tests.hello.stdout == $expected' "$app/mlf-package.json" >/dev/null
+  python3 - "$app/mlf.toml" "$expected" <<'PYTHON'
+import sys
+import tomllib
+
+with open(sys.argv[1], 'rb') as source:
+    if tomllib.load(source)['tests']['hello']['stdout'] != sys.argv[2]:
+        raise SystemExit('Unexpected hello test stdout')
+PYTHON
   printf '%s' "$expected" > "$output/$stage.expected"
-  "$manager" --manifest "$app/mlf-package.json" --compiler "$compiler" \
+  "$manager" --manifest "$app/mlf.toml" --compiler "$compiler" \
     --runtime "$root/runtime/mlf_runtime.c" --build-dir "$build" \
     --jobs 2 --timeout 120 ${backend_args[@]+"${backend_args[@]}"} test --target hello > "$output/$stage.log" 2> "$output/$stage.log.stderr" || status=$?
   if [ -f "$build/build-report.json" ]; then
@@ -127,9 +134,9 @@ test "$(grep -Fxc 'render (Message text) = text' "$source")" -eq 1
 sed 's/^render (Message text) = text$/render (Message text) = text ++ " updated"/' \
   "$source" > "$source.new"
 mv "$source.new" "$source"
-jq '.tests.hello.stdout = "Hello, local packages! updated\n"' \
-  "$app/mlf-package.json" > "$app/mlf-package.json.new"
-mv "$app/mlf-package.json.new" "$app/mlf-package.json"
+sed 's/Hello, local packages!/Hello, local packages! updated/' \
+  "$app/mlf.toml" > "$app/mlf.toml.new"
+mv "$app/mlf.toml.new" "$app/mlf.toml"
 run_stage changed $'Hello, local packages! updated\n'
 jq -e '
   [.builds[] | select(.kind == "executable local-packages-example:test-hello")] as $targets |

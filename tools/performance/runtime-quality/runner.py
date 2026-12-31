@@ -42,6 +42,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared'))
+import manifest_toml
+
 SCHEMA_VERSION = "mlf-114-runtime-quality-v2"
 
 COMPILE_ROUTES = (
@@ -1532,7 +1535,7 @@ def compile_per_crate_native(
         }
         if dep_pkgs:
             manifest["dependencies"] = {dp: {"path": f"../{dp}"} for dp in dep_pkgs}
-        (pdir / "mlf-package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        manifest_toml.write(pdir / "mlf.toml", manifest)
         prev_pkg = pkg
 
     app_dir = ws / "app"
@@ -1553,8 +1556,8 @@ def compile_per_crate_native(
             }
         },
     }
-    app_manifest_path = app_dir / "mlf-package.json"
-    app_manifest_path.write_text(json.dumps(app_manifest, indent=2) + "\n")
+    app_manifest_path = app_dir / "mlf.toml"
+    manifest_toml.write(app_manifest_path, app_manifest)
 
     env["MLF_BUILD_RUNNER"] = str(runner_bin.resolve())
     cmd = [

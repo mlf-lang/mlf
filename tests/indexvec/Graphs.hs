@@ -164,7 +164,7 @@ extendedDeclarationRows = do
   check "changed source spellings reorder the reused edges" [[2,5,4,1],[],[0],[1,0],[]]
     (rows ["Z","T","A","imported"] [2,5,4,1,0] T.Nothing)
 
-package name deps mods = P.Package (H.literal ("/packages/" ++ name ++ "/mlf-package.json"))
+package name deps mods = P.Package (H.literal ("/packages/" ++ name ++ "/mlf.toml"))
   (J.Object [("name",J.str (H.literal name)),("version",J.str "1.0.0"),
              ("dependencies",J.Object [(H.literal n,J.empty) | n <- deps])]) mods
 modl owner name deps = P.Module name owner (H.v_concatString name ".hs") deps

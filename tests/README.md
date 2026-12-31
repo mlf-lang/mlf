@@ -138,7 +138,7 @@ Each executable explicitly lists the private test modules imported by its
 entry point. The original modules and added framework and regex checks remain reachable
 across those entries. Building `port` and its six reference programs includes
 their test dependencies without pulling unrelated suites into those targets.
-`mlfpkg --manifest tests/mlf-package.json plan` checks those import boundaries;
+`mlfpkg --manifest tests/mlf.toml plan` checks those import boundaries;
 adding a test module also requires adding it to each importing target's
 `modules` map, or to the shared library when it is common support.
 
@@ -187,7 +187,7 @@ The `GraphDense` Port executable checks the graph corpus against
 the corresponding checksum. The no-argument run also checks normalization
 and dense/sparse fallback on signed 64-bit graph identities.
 
-`bootstrap/mlf-package.json` declares the `runtime` and `llvm` driver targets.
+`bootstrap/mlf.toml` declares the `runtime` and `llvm` driver targets.
 On a cache miss, driver preparation executes the package build plan through LLVM
 emission, then links the runtime and trace objects required by the matrix.
 The transferable LLVM artifact binds the compiler, builder, target manifest
@@ -290,7 +290,7 @@ executing tests:
 ./mlfpkg run compiler-tests -- catalog --format json
 ./mlfpkg run compiler-tests -- catalog --group runtime-library
 ./mlfpkg run compiler-tests -- catalog --campaign unit --oracle independent-reference
-./mlfpkg --manifest tests/mlf-package.json run core-solver -- --list-families
+./mlfpkg --manifest tests/mlf.toml run core-solver -- --list-families
 ```
 
 Each Core shard (`core-crates`, `core-solver`, `core-language`, `core-modules`),

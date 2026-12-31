@@ -535,6 +535,22 @@ class BaseShaResolutionTest(unittest.TestCase):
         merge_head = git(root, 'rev-parse', 'HEAD')
         return {'c0': c0, 'pr_head': pr_head, 'main_tip': main_tip, 'merge_head': merge_head}
 
+    def test_full_matrix_rejects_pre_toml_base_before_producer_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            base = self._init_repo(root)['c0']
+            output = root / 'result'
+            args = benchmark.build_parser().parse_args([
+                'run', '--full-matrix', '--base-ref', base, '--repo-root', str(root),
+                '--producer', str(root), '--output', str(output), '--clang', sys.executable,
+            ])
+            # The producer has no receipt. The baseline diagnosis must come first.
+            self.assertEqual(benchmark.cmd_run(args), 1)
+            report = json.loads((output / 'report.json').read_text(encoding='utf-8'))
+            self.assertIn('mlf.toml and frozen-split-projection-v3', report['error'])
+            self.assertIn('baseline ' + base, report['error'])
+            self.assertNotIn('head_producer', report)
+
     def test_pull_request_synthetic_merge_selects_first_parent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -1460,7 +1476,7 @@ class NativeTrendIntegrationTest(unittest.TestCase):
         for text in ('Cold Build C', 'production split', 'lower bound', 'excluded', 'wait4', 'different metrics'):
             self.assertIn(text, summary)
 
-        self.assertIn('frozen-split-projection-v2', summary)
+        self.assertIn('frozen-split-projection-v3', summary)
 
     def test_optional_native_requires_the_pinned_manifest(self):
         config, report = self.sample()

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pure source/spec admission controls; never builds a compiler or native fixture."""
+import tomllib
 import argparse
 import copy
 import importlib.util
@@ -7,6 +8,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+
+import manifest_toml
+
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('artifact_modular_actual', HERE / 'test_artifact_binary.py')
@@ -555,22 +559,22 @@ class ModularControls(unittest.TestCase):
             M.native_crate_plan(rows, Path('/fresh'), SOURCE)
 
     def manifest_mutation(self, mutate, expected):
-        # Exercise the actual JSON/path admissions on a tiny owner-manifest tree.
+        # Exercise the actual TOML/path admissions on a tiny owner-manifest tree.
         # Source hashes/headers are covered separately by the closure controls.
         with tempfile.TemporaryDirectory() as d:
             source = Path(d).resolve()
             manifests = {}
             for name in M.NATIVE_LIBRARIES:
-                manifests[name] = json.loads((SOURCE / 'libraries' / name / 'mlf-package.json').read_text())
+                manifests[name] = tomllib.loads((SOURCE / 'libraries' / name / 'mlf.toml').read_text(encoding='utf-8'))
             rows = copy.deepcopy(self.rows)
             for row in rows:
                 if row['module'] != 'Main':
                     row['path'] = str(source / Path(row['path']).relative_to(SOURCE))
             mutate(manifests, rows)
             for name, manifest in manifests.items():
-                path = source / 'libraries' / name / 'mlf-package.json'
+                path = source / 'libraries' / name / 'mlf.toml'
                 path.parent.mkdir(parents=True)
-                path.write_text(json.dumps(manifest))
+                manifest_toml.write(path, manifest)
             with self.assertRaisesRegex(ValueError, expected):
                 M.native_crate_plan(rows, Path('/fresh'), source)
 

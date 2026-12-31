@@ -7,7 +7,7 @@ assertion failures, crashes and timeouts. It uses the existing POSIX measurement
 transport built from `tests/native/host_support.c`; it adds no runtime primitives.
 
 ```sh
-./mlfpkg --manifest testing/tools/mlf-package.json build --target mlf-test
+./mlfpkg --manifest testing/tools/mlf.toml build --target mlf-test
 testing/tools/.mlf-build/bin/mlf-test \
   --host-tool /absolute/path/to/host-support \
   --work-dir .mlf-build/supervised-tests --report .mlf-build/supervised.jsonl \

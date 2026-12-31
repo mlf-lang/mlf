@@ -13,6 +13,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared'))
+import manifest_toml
+
 import driver_cache as cache
 
 
@@ -485,7 +488,7 @@ class DriverCacheKeyTests(unittest.TestCase):
 
         self.write_repo('bootstrap/RuntimeDriver.emlf', 'module RuntimeDriver where\nmain = return ()\n')
         self.write_repo('bootstrap/LLVMDriver.emlf', 'module LLVMDriver where\nmain = return ()\n')
-        self.write_repo('bootstrap/mlf-package.json', json.dumps({
+        self.write_repo('bootstrap/mlf.toml', manifest_toml.dumps({
             'format': 1, 'name': 'mlf-backend-drivers', 'version': '0.3.0',
             'dependencies': {'mlf-foundation': {'path': '../libraries/mlf-foundation'}},
             'executables': {
@@ -493,13 +496,13 @@ class DriverCacheKeyTests(unittest.TestCase):
                 'llvm': {'main': 'LLVMDriver.emlf', 'dependencies': ['mlf-foundation']},
             },
         }) + '\n')
-        self.write_repo('libraries/mlf-foundation/mlf-package.json', json.dumps({
+        self.write_repo('libraries/mlf-foundation/mlf.toml', manifest_toml.dumps({
             'format': 1, 'name': 'mlf-foundation', 'version': '0.3.0',
             'dependencies': {'mlf-leaf': {'path': '../mlf-leaf'}},
             'library': {'modules': {'Bootstrap.Base': 'Bootstrap/Base.hs'}},
         }) + '\n')
         self.write_repo('libraries/mlf-foundation/Bootstrap/Base.hs', 'module Bootstrap.Base where\n')
-        self.write_repo('libraries/mlf-leaf/mlf-package.json', json.dumps({
+        self.write_repo('libraries/mlf-leaf/mlf.toml', manifest_toml.dumps({
             'format': 1, 'name': 'mlf-leaf', 'version': '0.3.0',
             'library': {'modules': {'Leaf': 'Leaf.hs'}},
         }) + '\n')
@@ -574,8 +577,8 @@ class DriverCacheKeyTests(unittest.TestCase):
             ('driver-main', lambda: self.write_repo('bootstrap/LLVMDriver.emlf', 'module LLVMDriver where\n-- edit\n')),
             ('direct-lib', lambda: self.write_repo('libraries/mlf-foundation/Bootstrap/Base.hs', '-- edit\n')),
             ('transitive-lib', lambda: self.write_repo('libraries/mlf-leaf/Leaf.hs', '-- edit\n')),
-            ('manifest', lambda: self.write_repo('bootstrap/mlf-package.json',
-                (self.repo / 'bootstrap/mlf-package.json').read_text() + '\n')),
+            ('manifest', lambda: self.write_repo('bootstrap/mlf.toml',
+                (self.repo / 'bootstrap/mlf.toml').read_text() + '\n')),
             ('runtime-c', lambda: self.write_repo('runtime/mlf_runtime.c', 'int mlf_runtime(void) { return 1; }\n')),
             ('runtime-core-c', lambda: self.write_repo('runtime/mlf_runtime_core.c', 'int mlf_core(void) { return 1; }\n')),
             ('runtime-sys-c', lambda: self.write_repo('runtime/mlf_runtime_sys.c', 'int mlf_sys(void) { return 1; }\n')),
@@ -609,7 +612,7 @@ class DriverCacheKeyTests(unittest.TestCase):
         self.setUp()
         outside = self.root / 'outside.hs'
         outside.write_text('module Outside where\n')
-        self.write_repo('libraries/mlf-leaf/mlf-package.json', json.dumps({
+        self.write_repo('libraries/mlf-leaf/mlf.toml', manifest_toml.dumps({
             'format': 1, 'name': 'mlf-leaf', 'version': '0.3.0',
             'library': {'modules': {'Leaf': '../../../outside.hs'}},
         }) + '\n')
@@ -666,7 +669,7 @@ class DriverCacheKeyTests(unittest.TestCase):
     def test_real_repository_driver_closure_resolves(self):
         repo_root = Path(__file__).resolve().parents[2]
         files = cache.driver_source_files(repo_root)
-        self.assertIn('bootstrap/mlf-package.json', files)
+        self.assertIn('bootstrap/mlf.toml', files)
         self.assertIn('bootstrap/RuntimeDriver.emlf', files)
         self.assertIn('bootstrap/LLVMDriver.emlf', files)
         self.assertIn('runtime/mlf_runtime.c', files)

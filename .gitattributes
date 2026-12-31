@@ -6,7 +6,7 @@ tools/profile/results/** -whitespace
 *.hs.txt text eol=lf
 *.expected text eol=lf
 runtime/khash.h text eol=lf
-mlf-package.json text eol=lf
+*.toml text eol=lf
 mlf.lock text eol=lf
 # Frozen measurements include source copies whose original bytes are evidence.
 tools/profile/results/** -text

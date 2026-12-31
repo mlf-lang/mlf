@@ -47,7 +47,7 @@ With the matching `mlf-build-runner` installed or selected through
 It prints `Hello, local packages!`.
 
 ```sh
-mlfpkg --manifest examples/packages/mlf-package.json \
+mlfpkg --manifest examples/packages/mlf.toml \
   --compiler "$(command -v emlf)" --runtime "$PWD/runtime/mlf_runtime.c" \
   --build-dir "$work/direct" --cache-dir "$work/cache" --jobs 1 \
   --backend=mlf-ncg build --target hello \

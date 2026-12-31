@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Light control tests for direct-source provenance. No GHC/native codegen runs."""
+import tomllib
 import copy
 import contextlib
 import io
@@ -17,6 +18,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+
+import manifest_toml
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -110,11 +114,11 @@ class ManifestParity(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         manifest = json.loads((ROOT / 'shared-sources.json').read_text())
         paths = {x['path'] for x in manifest['modules']} | set(manifest['host_only'])
-        paths |= {'shared-sources.json', 'mlf-shared.cabal', 'mlf-package.json',
-                  'bootstrap/MLF/mlf-package.json',
-                  'tests/mlf-package.json', 'tests/shared/mlf-package.json',
-                  'testing/mlf-package.json', 'testing/tools/mlf-package.json'}
-        paths |= {str(p.relative_to(ROOT)) for p in ROOT.glob('libraries/*/mlf-package.json')}
+        paths |= {'shared-sources.json', 'mlf-shared.cabal', 'mlf.toml',
+                  'bootstrap/MLF/mlf.toml',
+                  'tests/mlf.toml', 'tests/shared/mlf.toml',
+                  'testing/mlf.toml', 'testing/tools/mlf.toml'}
+        paths |= {str(p.relative_to(ROOT)) for p in ROOT.glob('libraries/*/mlf.toml')}
         for path in paths:
             destination = self.root / path
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -124,11 +128,11 @@ class ManifestParity(unittest.TestCase):
         with patch.object(build, 'ROOT', self.root):
             return build.load_manifest()
 
-    def mutate_json(self, path, mutation):
+    def mutate_manifest(self, path, mutation):
         path = self.root / path
-        data = json.loads(path.read_text())
+        data = tomllib.loads(path.read_text(encoding='utf-8'))
         mutation(data)
-        path.write_text(json.dumps(data))
+        manifest_toml.write(path, data)
 
     def test_cabal_wrong_wrapper_rejected(self):
         path = self.root / 'mlf-shared.cabal'
@@ -149,25 +153,25 @@ class ManifestParity(unittest.TestCase):
             self.check()
 
     def test_native_wrong_entry_rejected(self):
-        self.mutate_json('mlf-package.json', lambda x: x['executables']['emlf'].update(main='package/MLF/Entry/Mlfpkg.hs'))
+        self.mutate_manifest('mlf.toml', lambda x: x['executables']['emlf'].update(main='package/MLF/Entry/Mlfpkg.hs'))
         with self.assertRaisesRegex(RuntimeError, 'executable entry disagrees|closed module inventories'):
             self.check()
 
     def test_native_wrong_module_path_rejected(self):
-        self.mutate_json('libraries/mlf-foundation/mlf-package.json',
+        self.mutate_manifest('libraries/mlf-foundation/mlf.toml',
                          lambda x: x['library']['modules'].update({'Bootstrap.Types': 'Bootstrap/Std.hs'}))
         with self.assertRaisesRegex(RuntimeError, 'module path disagrees'):
             self.check()
 
     def test_native_frontend_inference_and_runtime_dependencies_required(self):
-        self.mutate_json('tests/shared/mlf-package.json',
+        self.mutate_manifest('tests/shared/mlf.toml',
                          lambda x: x['executables']['shared-frontend'].update(dependencies=['mlf-foundation', 'mlf-frontend']))
         with self.assertRaisesRegex(RuntimeError, 'direct dependency visibility omits imports'):
             self.check()
 
     def test_target_transitive_only_frontend_import_rejected(self):
         # The image depends on frontend, but the target must select it too.
-        self.mutate_json('mlf-package.json',
+        self.mutate_manifest('mlf.toml',
                          lambda x: x['executables']['emlf']['dependencies'].remove('mlf-frontend'))
         with self.assertRaisesRegex(RuntimeError,
                 r'^native direct dependency visibility omits imports for MLF\.PreparedCompiler: '
@@ -175,7 +179,7 @@ class ManifestParity(unittest.TestCase):
             self.check()
 
     def test_image_requires_own_frontend_dependency(self):
-        self.mutate_json('bootstrap/MLF/mlf-package.json',
+        self.mutate_manifest('bootstrap/MLF/mlf.toml',
                          lambda x: x['dependencies'].pop('mlf-frontend'))
         with self.assertRaisesRegex(RuntimeError,
                 r'^native direct dependency visibility omits imports for MLF\.BuiltinPreludeData: Bootstrap\.Module$'):
@@ -183,24 +187,24 @@ class ManifestParity(unittest.TestCase):
 
     def test_library_transitive_only_frontend_import_rejected(self):
         # Inference -> xmlf -> frontend must not grant inference frontend imports.
-        self.mutate_json('libraries/mlf-inference/mlf-package.json',
+        self.mutate_manifest('libraries/mlf-inference/mlf.toml',
                          lambda x: x['dependencies'].pop('mlf-frontend'))
         with self.assertRaisesRegex(RuntimeError, 'direct dependency visibility omits imports'):
             self.check()
 
     def test_target_omitted_selection_defaults_to_all_direct_dependencies(self):
-        self.mutate_json('mlf-package.json', lambda x: x['executables']['emlf'].pop('dependencies'))
+        self.mutate_manifest('mlf.toml', lambda x: x['executables']['emlf'].pop('dependencies'))
         self.check()
 
     def test_target_empty_selection_does_not_mean_all_dependencies(self):
-        self.mutate_json('mlf-package.json', lambda x: x['executables']['emlf'].update(dependencies=[]))
+        self.mutate_manifest('mlf.toml', lambda x: x['executables']['emlf'].update(dependencies=[]))
         with self.assertRaisesRegex(RuntimeError,
                 r'^native direct dependency visibility omits imports for MLF\.PreparedCompiler: '
                 r'Bootstrap\.ArtifactStorage, .*MLF\.BuiltinPreludeData, .*Package\.OS, Package\.Release$'):
             self.check()
 
     def test_target_duplicate_dependency_rejected(self):
-        self.mutate_json('mlf-package.json',
+        self.mutate_manifest('mlf.toml',
                          lambda x: x['executables']['emlf']['dependencies'].append('mlf-frontend'))
         with self.assertRaisesRegex(RuntimeError, 'duplicate dependency'):
             self.check()
@@ -212,13 +216,13 @@ class ManifestParity(unittest.TestCase):
         prologue, header, _ = source.read_bytes().partition(b'\nmodule MLF.Entry.Emlf where\n')
         self.assertTrue(header)
         source.write_bytes(prologue + header + b'\nimport Bootstrap.Crate\n')
-        self.mutate_json('libraries/mlf-sessions/mlf-package.json',
+        self.mutate_manifest('libraries/mlf-sessions/mlf.toml',
                          lambda x: x.update(executables={'local-library-probe': {
                              'main': '../../bootstrap/MLF/Entry/Emlf.hs', 'dependencies': []}}))
         self.check()
 
     def test_missing_native_module_rejected(self):
-        self.mutate_json('libraries/mlf-foundation/mlf-package.json', lambda x: x['library']['modules'].pop('Bootstrap.Fresh'))
+        self.mutate_manifest('libraries/mlf-foundation/mlf.toml', lambda x: x['library']['modules'].pop('Bootstrap.Fresh'))
         with self.assertRaisesRegex(RuntimeError, 'closed module inventories'):
             self.check()
 
@@ -378,10 +382,10 @@ class DirectProducerReceipt(unittest.TestCase):
                                ('build_driver', 'tools/shared/build.py'), ('cabal_manifest', 'mlf-shared.cabal'),
                                ('ghc_settings', 'installed/settings')]:
             self.receipt[name] = direct.identified(self.file(relative))
-        configs = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf-package.json',
-                   'bootstrap/MLF/mlf-package.json',
-                   'tests/mlf-package.json', 'tests/shared/mlf-package.json', 'testing/mlf-package.json',
-                   'testing/tools/mlf-package.json']
+        configs = ['cabal.project', 'mlf-shared.cabal', 'shared-sources.json', 'mlf.toml',
+                   'bootstrap/MLF/mlf.toml',
+                   'tests/mlf.toml', 'tests/shared/mlf.toml', 'testing/mlf.toml',
+                   'testing/tools/mlf.toml']
         for relative in configs:
             if not (self.root / relative).exists():
                 self.file(relative)
@@ -444,7 +448,7 @@ class DirectProducerReceipt(unittest.TestCase):
             self.check()
 
     def test_native_configuration_mutation_rejected(self):
-        self.file('tests/shared/mlf-package.json', 'changed dependency selection\n')
+        self.file('tests/shared/mlf.toml', 'changed dependency selection\n')
         with self.assertRaisesRegex(ValueError, 'input changed'):
             self.check()
 

@@ -5,6 +5,7 @@ import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
 import qualified Package.Json as J
+import qualified Package.Toml as Toml
 import qualified Tests.Basic as Sys
 import qualified Tests.Basic as H
 import qualified Test.Assert as A
@@ -16,13 +17,13 @@ manager (Resolver _ m) = m
 make r name moduleName deps imports = do
  let directory = root r ++ "/" ++ name
  O.mkdir directory
- let path = directory ++ "/mlf-package.json"
+ let path = directory ++ "/mlf.toml"
  let dependencies = J.Object (S.map (\(name, path) -> (name, J.Object [("path", J.str path)])) deps)
  let library = J.Object [("modules", J.Object [(moduleName, J.str "Source.emlf")])]
- J.write path (J.Object [("format", J.num 1), ("name", J.str name), ("version", J.str "0.1.0"), ("dependencies", dependencies), ("library", library)])
+ H.writeManifest path (J.Object [("format", J.num 1), ("name", J.str name), ("version", J.str "0.1.0"), ("dependencies", dependencies), ("library", library)])
  writeFile (directory ++ "/Source.emlf") ("module " ++ moduleName ++ " where\n" ++ imports ++ "\nvalue = 1\n")
  return path
-modify path f = do { before <- J.read path; J.write path (f before) }
+modify path f = do { before <- Toml.read path; H.writeManifest path (f before) }
 command r path args success reason = do
  let stem = root r ++ "/resolver-command"
  code <- A.liftIO (O.exec (root r) (S.append [manager r, "--manifest", path] args) "" (stem ++ ".stdout") (stem ++ ".stderr") 60)
@@ -139,12 +140,12 @@ cases r =
   app <- A.liftIO (make r "unknown" "Unknown" [] "")
   A.liftIO (modify app (J.set "dependecies" J.empty))
   plan r app False "unknown field"
-  A.liftIO (writeFile app "{\"name\":\"a\",\"name\":\"b\"}")
-  plan r app False "duplicate JSON key")
+  A.liftIO (writeFile app "name = \"a\"\nname = \"b\"\n")
+  plan r app False "invalid TOML at line 2, column 1: duplicate key: name")
  , check "test_invalid_manifest_shapes" (S.mapM_ (\mutation -> do
   app <- A.liftIO (make r "invalid" "Invalid" [] "")
   A.liftIO (modify app mutation)
-  plan r app False "") [J.set "format" (J.Boolean True), J.set "executables" (J.Object [("a", J.Null)]), J.set "tests" (J.Object [("a", J.Object [("command", J.Array [])])]), J.set "tests" (J.Object [("a", J.Object [("main", J.str "Source.emlf")])]), J.set "dependencies" (J.Object [("remote", J.Object [("url", J.str "https://invalid.example")])])])
+  plan r app False "") [J.set "format" (J.Boolean True), J.set "executables" (J.Object [("a", J.Boolean False)]), J.set "tests" (J.Object [("a", J.Object [("command", J.Array [])])]), J.set "tests" (J.Object [("a", J.Object [("main", J.str "Source.emlf")])]), J.set "dependencies" (J.Object [("remote", J.Object [("url", J.str "https://invalid.example")])])])
  , check "test_real_parser_handles_multiline_imports_and_comments" (do
   base <- A.liftIO (make r "real" "Real.Library" [] "")
   app <- A.liftIO (make r "parser" "A" [("real", "../real")] "")
@@ -177,7 +178,7 @@ cases r =
   roundtrip <- A.right (\message -> message) (J.parse (J.render parsed))
   A.assert (J.equal (J.get "long" roundtrip) (J.get "long" parsed) && J.equal (J.get "escaped" roundtrip) (J.get "escaped" parsed)) "long JSON string rendering changed"
   S.mapM_ (\(invalid, expected) -> case J.parse invalid of {Left message -> A.assert (eqString message expected) "JSON error offset changed"; Right _ -> A.fail "invalid JSON was accepted"}) [("{\"x\":\"\\ud800\"}", "invalid JSON at offset 7"), ("[1e+]", "invalid JSON at offset 1"), ("{\"x\":true,\"x\":false}", "duplicate JSON key: x")]
-  S.mapM_ (\text -> do { A.liftIO (writeFile app text); plan r app False "invalid JSON" }) ["{\"format\":1,}", "{\"format\":01}", "{\"name\":\"\\ud800\"}", "[true,]"])
+  S.mapM_ (\text -> do { A.liftIO (writeFile app text); plan r app False "invalid TOML" }) ["{\"format\":1,\"name\":\"unicode\",\"version\":\"0.1.0\"}", "format = 01", "name = \"\\ud800\"", "name = null", "[true,]"])
  , check "test_target_dependencies_default" (do
   app <- A.liftIO (make r "target-default" "Unused" [("base", "../base"), ("left", "../left")] "")
   A.liftIO (writeFile (directory ++ "/target-default/Main.emlf") "module Main where\nimport Base\nimport Left\nmain = value\n")

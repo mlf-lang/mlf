@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'testing'))
 import events
@@ -64,7 +65,7 @@ def main():
     parser.add_argument('--framework-list', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     manifest = args.manifest.resolve(strict=True)
-    tests = json.loads(manifest.read_text(encoding='utf-8')).get('tests', {})
+    tests = tomllib.loads(manifest.read_text(encoding='utf-8')).get('tests', {})
     if not isinstance(tests, dict) or not tests or not all(
         isinstance(name, str) and re.fullmatch(r'[a-z][a-z0-9-]*', name) for name in tests
     ):

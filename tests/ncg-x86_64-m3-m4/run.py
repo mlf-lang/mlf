@@ -758,7 +758,7 @@ def build_emlf(
     expected_compiler_sha = sha256_file(compiler)
     cmd = [
         str(mlfpkg),
-        "--manifest", str(ROOT / "mlf-package.json"),
+        "--manifest", str(ROOT / "mlf.toml"),
         "--compiler", str(compiler),
         "--clang", str(clang),
         "--runtime", str(runtime),

@@ -1,0 +1,31 @@
+format = 1
+name = "mlf-async-package-consumer"
+version = "0.1.0"
+
+[dependencies]
+mlf-foundation = { path = "../../libraries/mlf-foundation" }
+mlf-async = { path = "../../libraries/mlf-async" }
+
+[executables.answer]
+main = "Main.emlf"
+
+[executables.mixed-fiber]
+main = "mixed-fiber.emlf"
+
+[executables.opaque-fiber]
+main = "opaque-fiber.emlf"
+
+[executables.opaque-handle]
+main = "opaque-handle.emlf"
+
+[executables.opaque-internal-fiber]
+main = "opaque-internal-fiber.emlf"
+
+[executables.opaque-internal-task]
+main = "opaque-internal-task.emlf"
+
+[executables.opaque-scope]
+main = "opaque-scope.emlf"
+
+[executables.opaque-task]
+main = "opaque-task.emlf"

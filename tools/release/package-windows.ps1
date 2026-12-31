@@ -25,8 +25,9 @@ Assert-Release ($LASTEXITCODE -eq 0 -and $status.Count -eq 0) 'Commit release so
 $commit = (& git -C $root rev-parse HEAD).Trim()
 $version = (Get-Content "$root/VERSION" -Raw).Trim()
 Assert-Release ($version -match '^\d+\.\d+\.\d+$') 'Invalid release VERSION'
-foreach ($path in (@('mlf-package.json','bootstrap/MLF/mlf-package.json','tests/mlf-package.json') + @(Get-ChildItem "$root/libraries/*/mlf-package.json" | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName) }))) {
-    Assert-Release ((Read-ReleaseJson "$root/$path").version -eq $version) "Version mismatch: $path"
+foreach ($path in (@('mlf.toml','bootstrap/MLF/mlf.toml','tests/mlf.toml') + @(Get-ChildItem "$root/libraries/*/mlf.toml" | ForEach-Object { [IO.Path]::GetRelativePath($root,$_.FullName) }))) {
+    $packageVersion = & python -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["version"])' "$root/$path"
+    Assert-Release ($LASTEXITCODE -eq 0 -and $packageVersion -ceq $version) "Version mismatch: $path"
 }
 Assert-Release ((Get-Content "$root/CHANGELOG.md" -Raw) -match "(?m)^## $([regex]::Escape($version)) ") 'Missing versioned changelog entry'
 $qualification = Read-ReleaseJson "$Evidence/release-validation.json"
@@ -80,7 +81,7 @@ Copy-Item -LiteralPath "$PSScriptRoot/build-program-windows.ps1" -Destination "$
 Copy-Item -LiteralPath "$root/runtime/khash.h" -Destination "$bundle/licenses/khash.h"
 [IO.File]::WriteAllText("$bundle/COMMIT",$commit+"`n")
 # Only source inputs are copied, never generated locks, caches or executables.
-foreach ($relative in @('examples/io-hello.emlf','examples/modules/Main.emlf','examples/modules/Geometry/Point.emlf','examples/packages/Main.emlf','examples/packages/mlf-package.json','examples/packages/greeting/Greeting.emlf','examples/packages/greeting/mlf-package.json','examples/packages/message/Message.emlf','examples/packages/message/mlf-package.json')) {
+foreach ($relative in @('examples/io-hello.emlf','examples/modules/Main.emlf','examples/modules/Geometry/Point.emlf','examples/packages/Main.emlf','examples/packages/mlf.toml','examples/packages/greeting/Greeting.emlf','examples/packages/greeting/mlf.toml','examples/packages/message/Message.emlf','examples/packages/message/mlf.toml')) {
     $destination = Join-Path $bundle $relative
     New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $destination
@@ -101,8 +102,8 @@ Native compilation additionally requires MinGW-targeting Clang. Select it with
 MLF_CLANG. The release includes GMP, pkg-config, import libraries, headers,
 runtime sources and dependency DLLs. Preserve this directory structure.
 
-Try `mlfpkg --manifest examples/packages/mlf-package.json test`, then
-`mlfpkg --manifest examples/packages/mlf-package.json run hello`.
+Try `mlfpkg --manifest examples/packages/mlf.toml test`, then
+`mlfpkg --manifest examples/packages/mlf.toml run hello`.
 Build-Program.ps1 compiles a standalone .emlf source into a native .exe.
 
 release.json identifies the source commit and unchanged qualified executables.

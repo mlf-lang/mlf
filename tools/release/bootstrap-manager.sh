@@ -65,7 +65,7 @@ if [ "$compiler_identity" != "$identity" ] || [ "$manager_identity" != "$identit
 fi
 mkdir -p "$build"
 build=$(cd -- "$build" && pwd)
-"$manager" --manifest "$root/mlf-package.json" --compiler "$compiler" \
+"$manager" --manifest "$root/mlf.toml" --compiler "$compiler" \
   --clang "$clang" --runtime "$root/runtime/mlf_runtime.c" \
   ${backend_args[@]+"${backend_args[@]}"} --timeout 21600 \
   --locked --build-dir "$build" build --target mlfpkg

@@ -54,17 +54,14 @@ openWith root settings directory = do
   O.mkdir directory
   actualDirectory <- canonicalPath directory
   let context = actualDirectory ++ "/context"
-      manifest = context ++ "/mlf-package.json"
-      probe = B.obj1 "command" (J.stringArray [producer, "--help"])
+      manifest = context ++ "/mlf.toml"
   O.mkdir context
-  J.write
+  O.writeAtomic
     manifest
-    ( B.info
-        [ ("format", J.num 1),
-          ("name", J.str "mlf-test-compilation"),
-          ("version", J.str "0.1.0"),
-          ("tests", B.obj1 "producer" probe)
-        ]
+    ( "format = 1\nname = \"mlf-test-compilation\"\nversion = \"0.1.0\"\n"
+        ++ "\n[tests.producer]\ncommand = ["
+        ++ O.replace "\127" "\\u007f" (J.quote producer)
+        ++ ", \"--help\"]\n"
     )
   graph <- M.load manifest
   let options =

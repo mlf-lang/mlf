@@ -81,7 +81,7 @@ These commands are lightweight source/contract audits only:
     python3 tools/testing/check_tuple_list_migration.py
     python3 tools/testing/check_core_leaf_migration.py
     python3 tools/testing/check_manifest_snapshot.py
-    python3 tools/testing/check_manifest_snapshot.py --manifest tests/mlf-package.json --graph-only
+    python3 tools/testing/check_manifest_snapshot.py --manifest tests/mlf.toml --graph-only
     python3 tools/testing/test_manifest_snapshot.py
     git diff --check
 

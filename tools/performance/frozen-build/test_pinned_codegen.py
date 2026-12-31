@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sys
+import tomllib
 import tempfile
 import unittest
 from unittest import mock
@@ -34,7 +35,17 @@ class PinnedCodegenTests(unittest.TestCase):
         cfg = self._pinned_cfg()
         dest = self.root / 'pin-ok'
         pin_root, inv = pc.materialize_pinned_source(bench, bench.ROOT, dest, cfg)
-        self.assertTrue((pin_root / 'mlf-package.json').is_file())
+        overlay = pc.native_package_overlay(bench, pin_root, self.root / 'overlay').parent
+        self.assertEqual(pc.compute_pinned_source_inventory(pin_root, bench), inv)
+        self.assertFalse(list(overlay.rglob('mlf-package.json')))
+        self.assertFalse(list(pin_root.rglob('mlf.toml')))
+        manifests = list(overlay.rglob('mlf.toml'))
+        self.assertEqual(len(manifests), 12)
+        for path in manifests:
+            old = pin_root / path.parent.relative_to(overlay) / 'mlf-package.json'
+            self.assertEqual(tomllib.loads(path.read_text('utf-8')), bench.load_json_unique(old))
+        for path in pin_root.rglob('*.hs'):
+            self.assertEqual((overlay / path.relative_to(pin_root)).read_bytes(), path.read_bytes())
         self.assertEqual(inv['file_count'], cfg['file_count'])
         self.assertEqual(inv['library_count'], cfg['library_count'])
         self.assertEqual(inv['manifest_sha256'], cfg['manifest_sha256'])
@@ -90,6 +101,8 @@ class PinnedCodegenTests(unittest.TestCase):
         # Success verifies build-report provenance + pack_trace for mlf-ncg.
         def fake_ok(_name, _argv, **kwargs):
             setup_dir = Path(kwargs['stdout_path']).parent
+            self.assertEqual(Path(_argv[_argv.index('--manifest') + 1]), setup_dir / 'overlay/mlf.toml')
+            self.assertEqual(kwargs['cwd'], setup_dir / 'overlay')
             (setup_dir / 'bin').mkdir(parents=True, exist_ok=True)
             emlf_out = setup_dir / 'bin/emlf'
             emlf_out.write_text('native-pin-emlf')

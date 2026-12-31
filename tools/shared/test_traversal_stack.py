@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
+import manifest_toml
 from test_direct import authenticate_build
 
 
@@ -53,13 +54,13 @@ def build(work, tools, ghc):
 
     packages = ['mlf-foundation', 'mlf-frontend', 'mlf-xmlf']
     shutil.copyfile(FIXTURE, work / FIXTURE.name)
-    manifest = work / 'mlf-package.json'
-    manifest.write_text(json.dumps({
+    manifest = work / 'mlf.toml'
+    manifest_toml.write(manifest, {
         'format': 1, 'name': 'traversal-stack', 'version': '0.1.0',
         'dependencies': {p: {'path': os.path.relpath(ROOT / 'libraries' / p, work)} for p in packages},
         'executables': {'depth': {'main': FIXTURE.name, 'profile': 'compact-gc',
                                   'source-syntax': 'shared-haskell-v1', 'dependencies': packages}},
-    }))
+    })
     for backend in ('llvm', 'mlf-ncg'):
         run([tools / 'mlfpkg', '--offline', '--locked', '--manifest', manifest,
              '--backend=' + backend, '--compiler', tools / 'emlf', '--runtime', runtime / 'mlf_runtime.c',

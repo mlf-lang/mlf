@@ -450,13 +450,13 @@ utf8Checks = do
             brokenBodyPath = pkgDir ++ "/BrokenBody.hs"
             badWsBodyPath = pkgDir ++ "/BadWsBody.hs"
             mainPath = pkgDir ++ "/Main.hs"
-            manifestPath = pkgDir ++ "/mlf-package.json"
+            manifestPath = pkgDir ++ "/mlf.toml"
         writeFile goodPath (shPrologue ++ "module Good where\nval = 1\n")
         writeFile brokenBodyPath (shPrologue ++ "module BrokenBody where\nimport Good\nx = ;\n")
         writeFile badWsBodyPath (shPrologue ++ "module BadWsBody where\nimport Good\nx = 1\n\ty = 2\n")
         writeFile mainPath (shPrologue ++ "module Main where\nimport Good\nmain = val\n")
         writeFile manifestPath
-          "{\"format\":1,\"name\":\"modepkg\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Good\":\"Good.hs\",\"BrokenBody\":\"BrokenBody.hs\",\"BadWsBody\":\"BadWsBody.hs\"}},\"executables\":{\"app\":{\"main\":\"Main.hs\"}}}"
+          "format = 1\nname = \"modepkg\"\nversion = \"0.1.0\"\n\n[library.modules]\nGood = \"Good.hs\"\nBrokenBody = \"BrokenBody.hs\"\nBadWsBody = \"BadWsBody.hs\"\n\n[executables.app]\nmain = \"Main.hs\"\n"
         -- FullSyntax load rejects BrokenBody; HeaderOnly load succeeds.
         rFullLoad <- tryFatal (Manifest.loadWithMode Manifest.ManifestFullSyntax (H.literal manifestPath) PJson.empty)
         need "FullSyntax load must reject BrokenBody" (case rFullLoad of Left e -> hasSub "unexpected ;" e; Right _ -> False)
@@ -498,20 +498,20 @@ utf8Checks = do
         createDirectory orderDir
         let badCommentMod = orderDir ++ "/BadComment.hs"
             syntaxErrMod = orderDir ++ "/SyntaxErr.hs"
-            libBadCommentMf = orderDir ++ "/lib-bad-comment.json"
-            libSyntaxErrMf = orderDir ++ "/lib-syntax-err.json"
-            testBadCommentMf = orderDir ++ "/test-bad-comment.json"
-            testSyntaxErrMf = orderDir ++ "/test-syntax-err.json"
+            libBadCommentMf = orderDir ++ "/lib-bad-comment.toml"
+            libSyntaxErrMf = orderDir ++ "/lib-syntax-err.toml"
+            testBadCommentMf = orderDir ++ "/test-bad-comment.toml"
+            testSyntaxErrMf = orderDir ++ "/test-syntax-err.toml"
         writeFile badCommentMod (shPrologue ++ "module A where\n--mlf:syntax x\nimport B\n")
         writeFile syntaxErrMod (shPrologue ++ "module A where ; import B\n")
         writeFile libBadCommentMf
-          "{\"format\":1,\"name\":\"orderlib1\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"BadComment.hs\"}}}"
+          "format = 1\nname = \"orderlib1\"\nversion = \"0.1.0\"\nsource-syntax = \"mlf-haskell-v1\"\n\n[library.modules]\nA = \"BadComment.hs\"\n"
         writeFile libSyntaxErrMf
-          "{\"format\":1,\"name\":\"orderlib2\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"SyntaxErr.hs\"}}}"
+          "format = 1\nname = \"orderlib2\"\nversion = \"0.1.0\"\nsource-syntax = \"mlf-haskell-v1\"\n\n[library.modules]\nA = \"SyntaxErr.hs\"\n"
         writeFile testBadCommentMf
-          "{\"format\":1,\"name\":\"ordertest1\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"BadComment.hs\"}}}"
+          "format = 1\nname = \"ordertest1\"\nversion = \"0.1.0\"\n\n[tests.t]\nmain = \"BadComment.hs\"\n"
         writeFile testSyntaxErrMf
-          "{\"format\":1,\"name\":\"ordertest2\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"SyntaxErr.hs\"}}}"
+          "format = 1\nname = \"ordertest2\"\nversion = \"0.1.0\"\n\n[tests.t]\nmain = \"SyntaxErr.hs\"\n"
         let checkLoadParity label mfPath wantNeedle = do
               rFull <- tryFatal (Manifest.loadWithMode Manifest.ManifestFullSyntax (H.literal mfPath) PJson.empty)
               rHdr <- tryFatal (Manifest.loadWithMode Manifest.ManifestHeaderOnly (H.literal mfPath) PJson.empty)
@@ -528,13 +528,13 @@ utf8Checks = do
         let checkDualOrderParity tag body libNeedle testNeedle = do
               let modFile = tag ++ ".hs"
                   modPath = orderDir ++ "/" ++ modFile
-                  libMf = orderDir ++ "/lib-" ++ tag ++ ".json"
-                  testMf = orderDir ++ "/test-" ++ tag ++ ".json"
+                  libMf = orderDir ++ "/lib-" ++ tag ++ ".toml"
+                  testMf = orderDir ++ "/test-" ++ tag ++ ".toml"
               writeFile modPath (shPrologue ++ body)
               writeFile libMf
-                ("{\"format\":1,\"name\":\"orderlib\",\"version\":\"0.1.0\",\"source-syntax\":\"mlf-haskell-v1\",\"library\":{\"modules\":{\"A\":\"" ++ modFile ++ "\"}}}")
+                ("format = 1\nname = \"orderlib\"\nversion = \"0.1.0\"\nsource-syntax = \"mlf-haskell-v1\"\n\n[library.modules]\nA = \"" ++ modFile ++ "\"\n")
               writeFile testMf
-                ("{\"format\":1,\"name\":\"ordertest\",\"version\":\"0.1.0\",\"tests\":{\"t\":{\"main\":\"" ++ modFile ++ "\"}}}")
+                ("format = 1\nname = \"ordertest\"\nversion = \"0.1.0\"\n\n[tests.t]\nmain = \"" ++ modFile ++ "\"\n")
               checkLoadParity ("v4-Lib-" ++ tag) libMf libNeedle
               checkLoadParity ("v4-Test-" ++ tag) testMf testNeedle
         checkDualOrderParity

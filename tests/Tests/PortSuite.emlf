@@ -36,7 +36,7 @@ prepareFixture :: String -> String -> IO ()
 prepareFixture name destination = do
  H.assert (S.elem eqString name names) "unknown port fixture"
  let source = "bootstrap/tests/" ++ name ++ ".emlf"
- graph <- M.load "mlf-package.json"
+ graph <- M.load "mlf.toml"
  result <- C.compileFile (TS.portRoots graph) source
  compilation <- H.right result
  ty <- H.right (Check.checkClosed (C.compiledTerm compilation))

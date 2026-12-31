@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -76,7 +77,7 @@ class Controls(unittest.TestCase):
         self.work = Path(temp.name).resolve()
         (self.work / "mlf-base").symlink_to(gate.ROOT / "libraries/mlf-base", target_is_directory=True)
         self.specs = gate.templates()
-        self.base = json.loads((self.work / "mlf-base/mlf-package.json").read_bytes())
+        self.base = tomllib.loads((self.work / "mlf-base/mlf.toml").read_bytes().decode('utf-8'))
         self.base_id = f"mlf-base/{self.base['version']}/library"
 
     def unpack(self, *, omit=False, bad_member=None):
@@ -198,7 +199,7 @@ class Controls(unittest.TestCase):
         os.link(receipt, other)
         args = SimpleNamespace(build_receipt=receipt, tarball_dir=self.work)
         for path in (receipt, *pins, alias, other, gate.FIXTURES / "mtl-core22-smoke/stdout.txt",
-                     gate.FIXTURES / "mtl-2.3.2.mlf-package.json"):
+                     gate.FIXTURES / "mtl-2.3.2.mlf.toml"):
             args.report = path
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "overwrite"):
                 gate.validate_report(args, {}, self.work / "stage")
@@ -214,7 +215,7 @@ class Controls(unittest.TestCase):
 
     def test_report_rejects_base_and_runtime_trees_and_external_aliases(self):
         args = SimpleNamespace(build_receipt=self.work / "producer/receipt.json", tarball_dir=None)
-        for directory, files in (("libraries/mlf-base", ("mlf-package.json", "Control/Monad.emlf")),
+        for directory, files in (("libraries/mlf-base", ("mlf.toml", "Control/Monad.emlf")),
                                  ("runtime", ("mlf_runtime.c", "mlf_integer64.h"))):
             root = gate.ROOT / directory
             link = self.work / root.name
@@ -429,10 +430,10 @@ class Controls(unittest.TestCase):
             selected = gate.selection(self.specs, mode)
             self.assertEqual(selected, expected)
             manifests = gate.overlay(self.work, self.specs, selected)
-            self.assertEqual(set(gate.module_paths({k: json.loads(p.read_text())
+            self.assertEqual(set(gate.module_paths({k: tomllib.loads(p.read_text(encoding='utf-8'))
                                                   for k, p in manifests.items()})), expected)
             fixture = gate.FIXTURES / (mode + "-smoke")
-            app = json.loads((fixture / "mlf-package.json").read_text())
+            app = tomllib.loads((fixture / "mlf.toml").read_text(encoding='utf-8'))
             self.assertEqual(app["format"], 1)
             self.assertEqual(app["name"], f"hackage-{mode}-smoke")
             self.assertEqual(app["source-syntax"], "mlf-haskell-v1")
@@ -505,7 +506,7 @@ class Controls(unittest.TestCase):
         seen = []
 
         def fake(row, cmd, work, timeout, *, isolate=None, tools=None):
-            doc = json.loads(cmd[cmd.index("--manifest") + 1].read_text())
+            doc = tomllib.loads(cmd[cmd.index("--manifest") + 1].read_text(encoding='utf-8'))
             if cmd[-1] == "plan":
                 path = doc["executables"]["isolate"]["main"]
                 seen.append(path)
@@ -539,8 +540,8 @@ class Controls(unittest.TestCase):
         self.unpack()
         mod = "Control.Monad.Cont.Class"
         roots = gate.overlay(self.work, self.specs, {mod}, single=mod)
-        sibling = json.loads(roots["transformers"].read_text())
-        target = json.loads(roots["mtl"].read_text())
+        sibling = tomllib.loads(roots["transformers"].read_text(encoding='utf-8'))
+        target = tomllib.loads(roots["mtl"].read_text(encoding='utf-8'))
         self.assertEqual(sibling["library"]["modules"],
                          {"Control.Monad.Signatures": "Control/Monad/Signatures.hs"})
         self.assertEqual(target["cpp-defines"], {"__MHS__": "1"})
@@ -615,8 +616,8 @@ class Controls(unittest.TestCase):
         """Produce separate checked libraries, target and executable on disk."""
         work = work or self.work
         app = work / "app"
-        manifest = app / "mlf-package.json"
-        doc = json.loads(manifest.read_bytes())
+        manifest = app / "mlf.toml"
+        doc = tomllib.loads(manifest.read_bytes().decode('utf-8'))
         main = app / "Main.emlf"
         name = doc["name"]
         target = f"{name}/{doc['version']}/target-probe"
@@ -645,8 +646,8 @@ class Controls(unittest.TestCase):
         imports = {}
         for dep, info in doc["dependencies"].items():
             root = (app / info["path"]).resolve()
-            path = root / "mlf-package.json"
-            lib = json.loads(path.read_bytes())
+            path = root / "mlf.toml"
+            lib = tomllib.loads(path.read_bytes().decode('utf-8'))
             sources = {p: gate.sha(root / p) for p in lib["library"]["modules"].values()}
             packages.append({"name": dep, "version": lib["version"], "path": os.path.relpath(root, app),
                              "manifest": gate.sha(path), "sources": sources})
@@ -701,7 +702,7 @@ class Controls(unittest.TestCase):
         manifests = gate.overlay(self.work, self.specs, selected)
         app = self.work / "app"
         shutil.copytree(gate.FIXTURES / "transformers-smoke", app)
-        inputs = gate.build_inputs(app / "mlf-package.json", manifests, selected, gate.module_paths(self.specs), before)
+        inputs = gate.build_inputs(app / "mlf.toml", manifests, selected, gate.module_paths(self.specs), before)
         directory, crate, artifact = self.build_fixture("llvm", TOOLS)
         args = (directory, "llvm", inputs, TOOLS)
         interface, proof = gate.checked_build(*args)
@@ -785,7 +786,7 @@ class Controls(unittest.TestCase):
     def test_switched_entry_or_manifest(self):
         args, crate, _ = self.receipt()
         app = self.work / "app"
-        for path in (app / "Main.emlf", app / "mlf-package.json", self.work / "transformers-0.6.3.0/mlf-package.json"):
+        for path in (app / "Main.emlf", app / "mlf.toml", self.work / "transformers-0.6.3.0/mlf.toml"):
             original = path.read_bytes()
             path.write_bytes(original + b"\n")
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):

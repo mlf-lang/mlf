@@ -24,7 +24,7 @@ The final `verified` marker checks both the inferred type and source erasure.
 From the repository root, with matching compiler and package-manager tools:
 
 ```sh
-"$MLF_PACKAGE_MANAGER" --manifest tools/profile/phase-probe.json \
+"$MLF_PACKAGE_MANAGER" --manifest tools/profile/phase-probe.toml \
   --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" \
   run phase-probe -- --no-prelude --expr '42'
 ```
@@ -102,9 +102,9 @@ compiler has SHA-256
 > Retired notice: The BDWGC-era diagnostic drivers (`Main.emlf`, `Force.emlf`,
 > `Simple.emlf`, `Stages.emlf`, `Instances.emlf`, `Unification.emlf`,
 > `UnifyTrace.emlf`, `ModuleNames.emlf`, `Workers.emlf`) and their helper
-> scripts/manifests (`mlf-package.json`, `build.sh`, `build-stages.sh`,
+> scripts/manifests (`mlf.toml`, `build.sh`, `build-stages.sh`,
 > `build-names.sh`, `name-workers.awk`, `runtime.c`) were retired after
-> BDWGC and `legacy-emlf-v1` deprecation; use `phase-probe.json` /
+> BDWGC and `legacy-emlf-v1` deprecation; use `phase-probe.toml` /
 > `PhaseProbe.emlf` for live compiler phase inspection. The historical notes
 > below are preserved for context.
 

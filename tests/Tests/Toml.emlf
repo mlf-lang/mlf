@@ -64,25 +64,7 @@ renderInlineValue val =
           "{ "
             ++ S.intercalate
               ", "
-              (S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ renderInlineValueSingleLine v) entries)
-            ++ " }"
-
-renderInlineValueSingleLine :: J.Json -> String
-renderInlineValueSingleLine val =
-  case val of
-    J.String s -> J.quote s
-    J.Number n -> n
-    J.Boolean b -> if b then "true" else "false"
-    J.Null -> panic "TOML does not support JSON null"
-    J.Array xs -> "[" ++ S.intercalate ", " (S.map renderInlineValueSingleLine xs) ++ "]"
-    J.Object entries ->
-      case entries of
-        [] -> "{}"
-        _ ->
-          "{ "
-            ++ S.intercalate
-              ", "
-              (S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ renderInlineValueSingleLine v) entries)
+              (S.map (\e -> case e of (k, v) -> renderTomlKey k ++ " = " ++ H.renderInlineToml v) entries)
             ++ " }"
 
 isSmallInlineObject :: J.Json -> Bool
@@ -144,7 +126,7 @@ renderFlatDottedToml val =
                   case sub of
                     [] -> [renderTomlPath (S.snoc prefix k) ++ " = {}"]
                     _ -> emit (S.snoc prefix k) sub
-                (k, v) -> [renderTomlPath (S.snoc prefix k) ++ " = " ++ renderInlineValueSingleLine v]
+                (k, v) -> [renderTomlPath (S.snoc prefix k) ++ " = " ++ H.renderInlineToml v]
           )
           entries
    in case val of
@@ -153,39 +135,40 @@ renderFlatDottedToml val =
 
 realManifestPaths :: [String]
 realManifestPaths =
-  [ "bootstrap/MLF/mlf-package.json",
-    "bootstrap/mlf-package.json",
-    "examples/packages/greeting/mlf-package.json",
-    "examples/packages/message/mlf-package.json",
-    "examples/packages/mlf-package.json",
-    "libraries/mlf-artifacts/mlf-package.json",
-    "libraries/mlf-async/mlf-package.json",
-    "libraries/mlf-base/mlf-package.json",
-    "libraries/mlf-crates/mlf-package.json",
-    "libraries/mlf-developer-tools/mlf-package.json",
-    "libraries/mlf-foundation/mlf-package.json",
-    "libraries/mlf-frontend/mlf-package.json",
-    "libraries/mlf-inference/mlf-package.json",
-    "libraries/mlf-interpreter/mlf-package.json",
-    "libraries/mlf-language-core/mlf-package.json",
-    "libraries/mlf-llvm-core/mlf-package.json",
-    "libraries/mlf-llvm/mlf-package.json",
-    "libraries/mlf-package-core/mlf-package.json",
-    "libraries/mlf-sessions/mlf-package.json",
-    "libraries/mlf-xmlf/mlf-package.json",
-    "mlf-package.json",
-    "testing/mlf-package.json",
-    "testing/tools/mlf-package.json",
-    "tests/async-package/mlf-package.json",
-    "tests/fixtures/hackage-mtl/mtl-2.3.2.mlf-package.json",
-    "tests/fixtures/hackage-mtl/mtl-core22-smoke/mlf-package.json",
-    "tests/fixtures/hackage-mtl/mtl-full24-smoke/mlf-package.json",
-    "tests/fixtures/hackage-mtl/transformers-0.6.3.0.mlf-package.json",
-    "tests/fixtures/hackage-mtl/transformers-smoke/mlf-package.json",
-    "tests/mlf-package.json",
-    "tests/shared/mlf-package.json",
-    "tools/bench/mlf-package.json",
-    "tools/experimental/prepared-libraries/fixtures/mlf-package.json"
+  [ "bootstrap/MLF/mlf.toml",
+    "bootstrap/mlf.toml",
+    "examples/packages/greeting/mlf.toml",
+    "examples/packages/message/mlf.toml",
+    "examples/packages/mlf.toml",
+    "libraries/mlf-artifacts/mlf.toml",
+    "libraries/mlf-async/mlf.toml",
+    "libraries/mlf-base/mlf.toml",
+    "libraries/mlf-crates/mlf.toml",
+    "libraries/mlf-developer-tools/mlf.toml",
+    "libraries/mlf-foundation/mlf.toml",
+    "libraries/mlf-frontend/mlf.toml",
+    "libraries/mlf-inference/mlf.toml",
+    "libraries/mlf-interpreter/mlf.toml",
+    "libraries/mlf-language-core/mlf.toml",
+    "libraries/mlf-llvm-core/mlf.toml",
+    "libraries/mlf-llvm/mlf.toml",
+    "libraries/mlf-package-core/mlf.toml",
+    "libraries/mlf-sessions/mlf.toml",
+    "libraries/mlf-xmlf/mlf.toml",
+    "mlf.toml",
+    "testing/mlf.toml",
+    "testing/tools/mlf.toml",
+    "tests/async-package/mlf.toml",
+    "tests/fixtures/hackage-mtl/mtl-2.3.2.mlf.toml",
+    "tests/fixtures/hackage-mtl/mtl-core22-smoke/mlf.toml",
+    "tests/fixtures/hackage-mtl/mtl-full24-smoke/mlf.toml",
+    "tests/fixtures/hackage-mtl/transformers-0.6.3.0.mlf.toml",
+    "tests/fixtures/hackage-mtl/transformers-smoke/mlf.toml",
+    "tests/mlf.toml",
+    "tests/shared/mlf.toml",
+    "tools/bench/mlf.toml",
+    "tools/profile/phase-probe.toml",
+    "tools/experimental/prepared-libraries/fixtures/mlf.toml"
   ]
 
 positiveCases :: A.Test ()
@@ -193,6 +176,12 @@ positiveCases = do
   -- 1. Empty & comments-only documents (LF and CRLF, tabs in comments).
   expectOk "empty document" "" J.empty
   expectOk "comments and whitespace only" "# header\tcomment\n  \t \r\n# tail" J.empty
+
+  -- Reopening a parent and appending array elements must not move its key.
+  ordered <- A.right (\err -> "ordered table: " ++ err) (T.parse "[z.modules]\nGood='g'\nBrokenBody='b'\nBadWsBody='w'\n[[args]]\nx=1\n[a]\n[z]\n[[args]]\nx=2\n")
+  let keys value = S.intercalate "," (S.map S.fst (J.items value))
+  A.assert (eqString (keys ordered) "z,args,a") "table declaration order"
+  A.assert (eqString (keys (J.get "modules" (J.get "z" ordered))) "Good,BrokenBody,BadWsBody") "module diagnostic order"
 
   -- 2. Bare, quoted, empty, and dotted keys; manifest-realistic layout.
   expectOk
@@ -497,8 +486,9 @@ negativeCases = do
   expectErr "empty table header" "[]\n" "expected bare or quoted key"
   expectErr "empty aot header" "[[]]\n" "expected bare or quoted key"
   expectErr "spaced double bracket header" "[ [a] ]\n" "expected bare or quoted key"
-  expectErr "spaced closing double bracket" "[[a] ]\n" "expected ']]'"
-  expectErr "unclosed double bracket" "[[a]\n" "expected ']]'"
+  expectErr "missing both closing brackets" "[[a" "line 1, column 4: expected ']]'"
+  expectErr "spaced closing double bracket" "[[a] ]\n" "line 1, column 5: expected ']]'"
+  expectErr "unclosed double bracket" "[[a]" "line 1, column 5: expected ']]'"
   expectErr "extra closing bracket" "[a]]\n" "expected newline or comment"
   expectErr "non-ascii bare key" ("caf" ++ stringFromCode 233 ++ " = 1\n") "expected '='"
   expectErr "two statements on one line" "a = 1 b = 2\n" "line 1, column 7: expected newline or comment"
@@ -593,25 +583,52 @@ buildRangeStrAcc i limit render acc =
       let piece = render i
        in seq piece (buildRangeStrAcc (i + 1) limit render (piece : acc))
 
+-- Follow singleton tables and arrays all the way to the leaf. A shallow
+-- successful parse would miss a truncated path or a collapsed array.
+descend :: Int -> String -> J.Json -> J.Json
+descend n key doc =
+  if n == 0
+    then doc
+    else case doc of
+      J.Object [(k, v)] -> if eqString k key then descend (n - 1) key v else J.Null
+      J.Array [v] -> if eqString key "" then descend (n - 1) key v else J.Null
+      _ -> J.Null
+
+nestedTables :: Int -> J.Json -> J.Json
+nestedTables n doc =
+  if n == 0
+    then doc
+    else nestedTables (n - 1) (descend 1 "" (descend 1 "k" doc))
+
 stackAndDepthCases :: A.Test ()
 stackAndDepthCases = do
   -- Exact nesting boundary for arrays (1 key + 63 arrays = depth 64 OK; 64 arrays = depth 65 rejected).
   let maxArr = T.maxNestingDepth - 1
   let okArr = "a = " ++ repeatStr maxArr "[" ++ "1" ++ repeatStr maxArr "]" ++ "\n"
   let badArr = "a = " ++ repeatStr T.maxNestingDepth "[" ++ "1" ++ repeatStr T.maxNestingDepth "]" ++ "\n"
-  _ <- A.right (\err -> "array at max nesting depth failed: " ++ err) (T.parse okArr)
+  arrays <- A.right (\err -> "array at max nesting depth failed: " ++ err) (T.parse okArr)
+  A.assert (J.equal (descend maxArr "" (J.get "a" arrays)) (J.num 1)) "nested array leaf"
   expectErr "array over max nesting depth" badArr "maximum nesting depth exceeded"
 
   -- Exact nesting boundary for inline tables & headers.
   let okHeader = "[" ++ repeatStr (T.maxNestingDepth - 1) "k." ++ "k]\n"
   let badHeader = "[" ++ repeatStr T.maxNestingDepth "k." ++ "k]\n"
-  _ <- A.right (\err -> "header at max nesting depth failed: " ++ err) (T.parse okHeader)
+  header <- A.right (\err -> "header at max nesting depth failed: " ++ err) (T.parse okHeader)
+  A.assert (J.equal (descend T.maxNestingDepth "k" header) J.empty) "nested table leaf"
   expectErr "header over max nesting depth" badHeader "maximum nesting depth exceeded"
 
-  let okInline = "a = " ++ repeatStr 30 "{ k = " ++ "1" ++ repeatStr 30 " }" ++ "\n"
-  let badInline = "a = " ++ repeatStr 33 "{ k = " ++ "1" ++ repeatStr 33 " }" ++ "\n"
-  _ <- A.right (\err -> "inline table within nesting depth failed: " ++ err) (T.parse okInline)
-  expectErr "inline table over max nesting depth" badInline "maximum nesting depth exceeded"
+  -- a contributes one, each { k = ... } two and the final array one.
+  let inline leaf = "a = " ++ repeatStr 31 "{ k = " ++ leaf ++ repeatStr 31 " }" ++ "\n"
+  tables <- A.right (\err -> "inline table at max nesting depth failed: " ++ err) (T.parse (inline "[1]"))
+  A.assert (J.equal (descend 31 "k" (J.get "a" tables)) (J.Array [J.num 1])) "inline table leaf"
+  expectErr "inline table over max nesting depth" (inline "[[1]]") "maximum nesting depth exceeded"
+
+  -- Each successive [[k.k...]] descends into the most recent element.
+  -- Only the key segments contribute to the path depth.
+  let aot = buildRangeStrAcc 1 (T.maxNestingDepth - 1) (\n -> "[[" ++ repeatStr (n - 1) "k." ++ "k]]\n") []
+  nested <- A.right (\err -> "nested array tables failed: " ++ err) (T.parse (aot ++ "leaf = 1\n"))
+  A.assert (J.equal (nestedTables (T.maxNestingDepth - 1) nested) (J.Object [("leaf", J.num 1)])) "array table leaf"
+  expectErr "array tables over max nesting depth" (aot ++ "leaf = [1]\n") "maximum nesting depth exceeded"
 
   -- Large flat document (2000 keys + 2000-element array + multi-chunk escaped string) for 2 MiB stack safety.
   let manyKeys = buildRangeStrAcc 0 1999 (\idx -> "k_" ++ showInt idx ++ " = " ++ showInt idx ++ "\n") []
@@ -647,22 +664,24 @@ fileIoCases =
 
 manifestEquivalenceCases :: String -> A.Test ()
 manifestEquivalenceCases root = do
-  A.assert (S.length realManifestPaths == 33) "expected exactly 33 real manifest paths"
+  A.assert (S.length realManifestPaths == 34) "expected exactly 34 real manifest paths"
   S.mapM_
     ( \rel -> do
         let fullPath = O.join root rel
-        rawJson <- A.liftIO (readFile fullPath)
-        expected <- A.right (\err -> rel ++ ": JSON parse failed: " ++ err) (J.parse rawJson)
+        source <- A.liftIO (readFile fullPath)
+        expected <- A.right (\err -> rel ++ ": TOML parse failed: " ++ err) (T.parse source)
+        asJson <- A.right (\err -> rel ++ ": JSON roundtrip failed: " ++ err) (J.parse (J.render expected))
+        A.assert (J.equal expected asJson) (rel ++ ": JSON roundtrip differed from source")
         let idiomatic = renderIdiomaticToml expected
         parsedIdiomatic <- A.right (\err -> rel ++ ": idiomatic TOML parse failed: " ++ err) (T.parse idiomatic)
         A.assert
           (J.equal parsedIdiomatic expected)
-          (rel ++ ": idiomatic TOML roundtrip differed from JSON")
+          (rel ++ ": idiomatic TOML roundtrip differed from source")
         let dotted = renderFlatDottedToml expected
         parsedDotted <- A.right (\err -> rel ++ ": dotted TOML parse failed: " ++ err) (T.parse dotted)
         A.assert
           (J.equal parsedDotted expected)
-          (rel ++ ": dotted TOML roundtrip differed from JSON")
+          (rel ++ ": dotted TOML roundtrip differed from source")
     )
     realManifestPaths
 

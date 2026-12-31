@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+import manifest_toml
 from test_direct import authenticate_build
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -179,34 +180,30 @@ def check(work, tools, *, selected=None, on_stage=None):
     app_dir.mkdir()
     (lib_dir / "Trans.emlf").write_text(LIB_SOURCE)
     (app_dir / "Main.emlf").write_text(MAIN_SOURCE)
-    (lib_dir / "mlf-package.json").write_text(
-        json.dumps(
-            {
-                "format": 1,
-                "name": "trans",
-                "version": "0.1.0",
-                "library": {"modules": {"Trans": "Trans.emlf"}},
-            }
-        )
-        + "\n"
+    manifest_toml.write(
+        lib_dir / "mlf.toml",
+        {
+            "format": 1,
+            "name": "trans",
+            "version": "0.1.0",
+            "library": {"modules": {"Trans": "Trans.emlf"}},
+        },
     )
-    manifest = app_dir / "mlf-package.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "format": 1,
-                "name": "arrow-syn-parity",
-                "version": "0.1.0",
-                "dependencies": {"trans": {"path": "../trans"}},
-                "executables": {
-                    "probe": {
-                        "main": "Main.emlf",
-                        "profile": "compact-gc",
-                    }
-                },
-            }
-        )
-        + "\n"
+    manifest = app_dir / "mlf.toml"
+    manifest_toml.write(
+        manifest,
+        {
+            "format": 1,
+            "name": "arrow-syn-parity",
+            "version": "0.1.0",
+            "dependencies": {"trans": {"path": "../trans"}},
+            "executables": {
+                "probe": {
+                    "main": "Main.emlf",
+                    "profile": "compact-gc",
+                }
+            },
+        },
     )
 
     def want(stage):

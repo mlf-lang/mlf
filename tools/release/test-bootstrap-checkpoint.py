@@ -763,7 +763,7 @@ class ManagerEvidenceTests(unittest.TestCase):
         self.repo = Path(tmp.name).resolve()
         self.source = self.repo / 'producer'
         self.entry = 'package/MLF/Entry/Mlfpkg.hs'
-        manifest = save(self.repo / 'mlf-package.json', {'executables': {'mlfpkg': {'main': self.entry}}})
+        manifest = write(self.repo / 'mlf.toml', f'[executables.mlfpkg]\nmain = "{self.entry}"\n')
         manager = write(self.repo / self.entry, 'manager')
         root = {'path': '.', 'name': 'mlf-compiler', 'manifest': identify(manifest)['sha256'],
                 'sources': {self.entry: identify(manager)['sha256']}}
@@ -827,7 +827,7 @@ class ManagerEvidenceTests(unittest.TestCase):
             self.check()
 
     def test_wrong_source_even_when_reports_agree(self):
-        for path in (self.repo / 'mlf-package.json', self.repo / self.entry):
+        for path in (self.repo / 'mlf.toml', self.repo / self.entry):
             actual = path.read_bytes()
             path.write_bytes(actual + b' ')
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'wrong manager source'):
@@ -1049,7 +1049,7 @@ class BridgeVerifyTests(unittest.TestCase):
         manager = build / 'manager-bootstrap'
         timing = build / 'timing'
         entry = 'package/MLF/Entry/Mlfpkg.hs'
-        manifest = save(repo / 'mlf-package.json', {'executables': {'mlfpkg': {'main': entry}}})
+        manifest = write(repo / 'mlf.toml', f'[executables.mlfpkg]\nmain = "{entry}"\n')
         entry_file = write(repo / entry, 'module Main where\n')
         shared_file = write(repo / 'src/Shared.hs', 'module Shared where\n')
         save(repo / 'shared-sources.json', {'modules': [{'module': 'Shared', 'path': 'src/Shared.hs'}]})

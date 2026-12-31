@@ -18,7 +18,7 @@ toolchain and target. The release contains only checked files.
 Build and export a package library and its complete checked dependency closure:
 
 ```sh
-mlfpkg --manifest greeting/mlf-package.json --compiler /tools/emlf \
+mlfpkg --manifest greeting/mlf.toml --compiler /tools/emlf \
   release ./greeting-release
 ```
 
@@ -31,15 +31,9 @@ package boundary; there is no install hook or version solver.
 
 Pin the SHA-256 of the exact `release.json` bytes in the consumer:
 
-```json
-{
-  "dependencies": {
-    "greeting": {
-      "release": "../greeting-release",
-      "sha256": "<64 lowercase hexadecimal digits>"
-    }
-  }
-}
+```toml
+[dependencies]
+greeting = { release = "../greeting-release", sha256 = "<64 lowercase hexadecimal digits>" }
 ```
 
 Paths are relative to the declaring manifest. Each dependency selects exactly
@@ -57,7 +51,7 @@ export and import. Start with a fresh destination outside the build and
 cache directories.
 
 ```sh
-mlfpkg --manifest greeting/mlf-package.json --compiler /tools/emlf release ./bundle --link-mode installed
+mlfpkg --manifest greeting/mlf.toml --compiler /tools/emlf release ./bundle --link-mode installed
 mlfpkg pack ./bundle ./greeting.mlfr
 ```
 
@@ -121,20 +115,9 @@ download, not a code rebuild or a forced download.
 
 After uploading that asset to an exact version tag, a consumer can declare:
 
-```json
-{
-  "dependencies": {
-    "greeting": {
-      "github": {
-        "repository": "owner/greeting",
-        "tag": "v1.2.3",
-        "asset": "greeting.mlfr"
-      },
-      "sha256": "<release.json SHA-256>",
-      "asset_sha256": "<.mlfr SHA-256>"
-    }
-  }
-}
+```toml
+[dependencies]
+greeting = { github = { repository = "owner/greeting", tag = "v1.2.3", asset = "greeting.mlfr" }, sha256 = "<release.json SHA-256>", asset_sha256 = "<.mlfr SHA-256>" }
 ```
 
 Both pins are mandatory lowercase 64-digit hex values. Repository, tag, and

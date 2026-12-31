@@ -132,7 +132,7 @@ if release_group_selected "release/source-smoke-controls/direct/"; then
     mkdir -p "$project/tools/release" "$project/tools/shared" "$project/bootstrap" \
       "$project/libraries/example" "$project/tests/shared/Tests" "$project/tests/pr-smoke" "$project/host" "$project/runtime" "$work/bin"
     cp "$root/tools/release/source-smoke.sh" "$root/tools/release/native-ci.sh" "$project/tools/release/"
-    for file in libraries/example/Main.hs libraries/example/mlf-package.json tests/PRQuickMain.emlf \
+    for file in libraries/example/Main.hs libraries/example/mlf.toml tests/PRQuickMain.emlf \
       tests/shared/Tests/IndependentCheck.hs tests/shared/Tests/IndependentType.hs tests/pr-smoke/example \
       host/Adapter.hs tools/shared/build.py; do
       printf 'test source fixture\n' > "$project/$file"
@@ -239,7 +239,7 @@ if release_group_selected "release/source-smoke-controls/diagnostics/"; then
     cp "$scripts/source-smoke.sh" "$checkout/tools/release/"
     cp "$scripts/../testing/compiler-diagnostics.sh" "$checkout/tools/testing/"
     for source in bootstrap/Fake.emlf libraries/mlf-foundation/Bootstrap/Types.emlf libraries/mlf-frontend/Bootstrap/Compiler.emlf \
-      libraries/mlf-foundation/mlf-package.json libraries/mlf-frontend/mlf-package.json \
+      libraries/mlf-foundation/mlf.toml libraries/mlf-frontend/mlf.toml \
       tests/PRQuickMain.emlf tests/Tests/IndependentCheck.emlf tests/Tests/IndependentType.emlf tests/pr-smoke/fixture; do
       printf 'test fixture\n' > "$checkout/$source"
     done

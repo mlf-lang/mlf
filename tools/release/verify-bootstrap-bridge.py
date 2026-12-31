@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tomllib
 
 
 GHC = "MLF/shared-haskell-v1 GHC"
@@ -160,10 +161,10 @@ def check_manager_sources(report, seed_report, repo):
             type(snapshot["format"]) is int and snapshot["format"] == 1,
             "bootstrap package snapshots differ")
     [root] = [item for item in snapshot["packages"] if item["path"] == "."]
-    manifest = repo / "mlf-package.json"
+    manifest = repo / "mlf.toml"
     entry = "package/MLF/Entry/Mlfpkg.hs"
     require(root["name"] == "mlf-compiler" and root["manifest"] == digest(manifest) and
-            read(manifest)["executables"]["mlfpkg"]["main"] == entry and
+            tomllib.loads(manifest.read_text(encoding='utf-8'))["executables"]["mlfpkg"]["main"] == entry and
             root["sources"][entry] == digest(repo / entry), "wrong manager source")
 
 

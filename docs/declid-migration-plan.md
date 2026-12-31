@@ -87,7 +87,7 @@ python3 -B tools/performance/crate-query-graph/verify.py "$AFTER/bin/emlf" "$OUT
 下面两项使用已配置的原生工具链、`MLF_BUILD_RUNNER` 和 GC 路径。Foundation 的输出和安装均在计时之前准备，原始样本随最终的子 PR 提交。
 
 ```sh
-"$AFTER/bin/mlfpkg" --offline --manifest libraries/mlf-crates/mlf-package.json \
+"$AFTER/bin/mlfpkg" --offline --manifest libraries/mlf-crates/mlf.toml \
   --build-dir "$OUT/mlf-crates-build" --cache-dir "$OUT/mlf-crates-cache" \
   --compiler "$AFTER/bin/emlf" --runtime "$PWD/runtime/mlf_runtime.c" --jobs 1 --timeout 21600 build
 mkdir -p "$OUT/fixture"
@@ -100,7 +100,7 @@ python3 -B tools/performance/dense-decode/foundation.py "$BEFORE/bin/emlf" "$AFT
 |---|---|
 | 语义与兼容性 | 原有 SCC 顺序及独立 oracle、源码/已 lowering 入口、相同拼写不同实体、增删声明导致槽漂移、多成员 SCC 拆合和局部 alpha 改名。用两版编译器的所有生产方/消费方组合编译、链接、运行。比较公开接口、对象、xMLF、诊断和独立运行结果。 |
 | 缓存与收尾 | 除正常冷、热、编辑外，运行 `-Zincremental-verify-ich`、语义审计、receipt 重建、错误 owner/slot/goal、陈旧/错序读取、损坏对象、并发写入和发布 failpoint。独立 reader 的 schema/逻辑期望须独立于候选实现。 |
-| 自编译 | 用固定工具链和正式 `mlfpkg` 路径从空缓存构建 `libraries/mlf-crates/mlf-package.json`。确认接口、对象、报告、可解码且已发布的 `CURRENT` 均存在，再运行一次验证复用。随后执行根包 locked build/test，并记录实际 compiler host。沿用既有展开预算，取得 `mlf-crates` 的完整发布结果。 |
+| 自编译 | 用固定工具链和正式 `mlfpkg` 路径从空缓存构建 `libraries/mlf-crates/mlf.toml`。确认接口、对象、报告、可解码且已发布的 `CURRENT` 均存在，再运行一次验证复用。随后执行根包 locked build/test，并记录实际 compiler host。沿用既有展开预算，取得 `mlf-crates` 的完整发布结果。 |
 | 性能 | 用 `c5928b5b` 的相同 14 个 Foundation 模块、相同工具链和独立种子缓存，运行 [配对脚本](../tools/performance/dense-decode/foundation.py)，热缓存/Version 编辑各 12 对，冷缓存 3 对，分项计时另跑。核对预期推断/复用数 `504/0`、`0/504`、`1/503`，同时保存墙钟、CPU、RSS、缓存字节、物理节点/边、展开工作量和编译器 SHA。历史离线估算不作为新版本实测。 |
 | 覆盖闭合 | 逐项复核 query 驱动、Core、片段加载、链接和 ABI 的正常入口。对目标路径剩余的 `symbolName`、`X.nameHint`、`Map String` 和 `lookup eqString` 分类标注其解析、ABI、快照、局部绑定或诊断职责。未完成项或可复现退化留在集成分支解决。 |
 

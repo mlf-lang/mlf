@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,7 +42,7 @@ regex = rows[-1]
 require(regex['pkg_config_versions'] == {'libpcre2-8': '10.49'}, 'PCRE2 version pin changed')
 require(regex['sources']['c'] == 'benchmarks/regex-redux/c/main.c', 'PCRE2 C implementation changed')
 require(regex['mlf_include_dirs'] == ['libraries/mlf-foundation'], 'regex dependency roots changed')
-package = json.loads((ROOT / 'tools/bench/mlf-package.json').read_text())
+package = tomllib.loads((ROOT / 'tools/bench/mlf.toml').read_text(encoding='utf-8'))
 for name in ['bench', 'build-backend', 'build-linker']:
     target = package['executables'][name]
     require('link' not in target, name + ': remove the retired target link field')

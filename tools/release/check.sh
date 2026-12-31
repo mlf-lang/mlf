@@ -11,9 +11,15 @@ if [ "${1:-}" = --metadata-only ]; then
   grep -Eq "^[[:space:]]*version = \"$version\";?[[:space:]]*$" libraries/mlf-foundation/Bootstrap/Version.hs
   release_pass
   release_begin release/metadata/manifest-versions
-  for manifest in mlf-package.json bootstrap/MLF/mlf-package.json libraries/*/mlf-package.json tests/mlf-package.json; do
-    test "$(jq -r .version "$manifest")" = "$version"
-  done
+  python3 - "$version" mlf.toml bootstrap/MLF/mlf.toml libraries/*/mlf.toml tests/mlf.toml <<'PYTHON'
+import sys
+import tomllib
+
+for path in sys.argv[2:]:
+    with open(path, 'rb') as source:
+        if tomllib.load(source)['version'] != sys.argv[1]:
+            raise SystemExit(f'Version mismatch: {path}')
+PYTHON
   release_pass
   release_begin release/metadata/changelog
   grep -q "^## $version " CHANGELOG.md

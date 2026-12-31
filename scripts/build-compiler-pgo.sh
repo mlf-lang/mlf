@@ -44,7 +44,7 @@ async function run(name, executable, args, input, extra = {}) {
   const help = await run('manager-help', manager.path, ['--help']);
   if (!fs.readFileSync(help, 'utf8').includes('--pgo-generate')) throw Error('Native manager lacks PGO build support');
   const build = path.join(out, 'build');
-  const baseArgs = ['--manifest', path.join(source, 'mlf-package.json'), '--compiler', seed.path,
+  const baseArgs = ['--manifest', path.join(source, 'mlf.toml'), '--compiler', seed.path,
     '--runtime', path.join(source, 'runtime/mlf_runtime.c'), '--timeout', '21600', '--build-dir', build];
   let packages;
   async function buildMode(name, options, targets = ['emlf']) {

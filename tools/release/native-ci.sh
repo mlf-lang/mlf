@@ -178,7 +178,7 @@ if [ "$group" = source-smoke ] || [ "$group" = pr-smoke ] || [ "$group" = extend
   fi
 elif [ "$group" = smoke ]; then
   "$MLF_COMPILER" --type --expr '\x -> x'
-  ./mlfpkg --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" --manifest examples/packages/mlf-package.json --timeout 21600 ${backend_args[@]+"${backend_args[@]}"} test
+  ./mlfpkg --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" --manifest examples/packages/mlf.toml --timeout 21600 ${backend_args[@]+"${backend_args[@]}"} test
 else
   case "$group" in unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-*) ;; *) exit 2 ;; esac
   # Native test commands retain their primary logs for the release evidence.

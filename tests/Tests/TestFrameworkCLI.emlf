@@ -81,7 +81,7 @@ main work unions = do
   -- Package-manager run/test commands execute from the tests package root.
   -- Exercise that real directory independently of the campaign runner's cwd.
   current <- canonicalPath "."
-  checkout <- fileExists (current ++ "/tests/mlf-package.json")
+  checkout <- fileExists (current ++ "/tests/mlf.toml")
   parentCoverage <- getEnv "MLF_TEST_COVERAGE_REPORT"
   unsetEnv "MLF_TEST_COVERAGE_REPORT"
   code <- O.exec (if checkout then current ++ "/tests" else current) (self : O.words "--exact framework/catalog-contracts") "" (directory ++ "/package-cwd.stdout") (directory ++ "/package-cwd.stderr") 120

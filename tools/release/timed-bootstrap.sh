@@ -89,7 +89,8 @@ if [ "$mode" != --from-manager ]; then release_begin bootstrap/macos/seed-toolch
 # default separate-module path. Immutable older tags can request source linking.
 # Explicit caller collection policies remain authoritative.
 if [ -z "${GC_FREE_SPACE_DIVISOR:-}" ]; then
-  if jq -e '(.executables.emlf.link // "separate") == "separate"' mlf-package.json >/dev/null; then
+  link=$(python3 -c 'import tomllib; print(tomllib.load(open("mlf.toml", "rb")).get("executables", {}).get("emlf", {}).get("link", "separate"))')
+  if [ "$link" = separate ]; then
     GC_FREE_SPACE_DIVISOR=1
   else
     GC_FREE_SPACE_DIVISOR=4

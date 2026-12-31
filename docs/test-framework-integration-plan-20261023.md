@@ -63,8 +63,8 @@
 
 ### 实现时必须一起修改的注册与包文件
 
-- `testing/mlf-package.json`：注册新增通用 `Test.*` 模块，保持库不依赖 compiler；`testing/README.md` 说明协议和兼容承诺。
-- `tests/mlf-package.json`：每个 adapter 的 private modules/direct dependencies 和对应 suite binary；根 `mlf-package.json` 保留八个现有测试目标并让兼容命令转发同一计划。
+- `testing/mlf.toml`：注册新增通用 `Test.*` 模块，保持库不依赖 compiler；`testing/README.md` 说明协议和兼容承诺。
+- `tests/mlf.toml`：每个 adapter 的 private modules/direct dependencies 和对应 suite binary；根 `mlf.toml` 保留八个现有测试目标并让兼容命令转发同一计划。
 - `tests/Tests/{Catalog,Selection,CompilerTests,Coverage}.emlf`、`tests/test-catalog.json`：统一描述符/选择/派发/集合验证。`Catalog.validate` 当前固定 11 个 unit IDs、六 campaigns 和部分单-family约束，不能只向 JSON 填入 native/async/SDK/perf 名称。
 - `tests/Tests/{TestCatalog,FamilySelectionChecks,CoverageChecks}.emlf`：增加 schema/selector/full-vs-partial/重复与未知 ID 的故障控制，现有 controls 全保留。
 - `tests/Tests/CoreRunner.emlf`、四个 Core partition registration、`tests/Tests/{BackendSuite,PortSuite,Corpus,Packages,PackageResolver,PackageReleases}.emlf`：按阶段把 action/matrix/scenario 的叶子定义接到正式 adapters，oracle 算法不移进通用测试库。

@@ -52,7 +52,7 @@ package `test` and `run`, and checks the independent compiler parity corpus.
 Windows uses the PowerShell bootstrap and `mlfpkg.ps1` or `mlfpkg.cmd` launchers.
 The shell commands and six compiler test groups below describe the POSIX path.
 
-To build the temporary seed from source, use GHC 9.14.1, Python 3,
+To build the temporary seed from source, use GHC 9.14.1, Python 3.11 or newer,
 Clang/LLVM, GMP, and `pkg-config`. Run the commands below from the
 repository root with a fresh seed directory. The Python driver builds the
 stage-0 compiler and manager with GHC, then uses them for the locked build
@@ -265,10 +265,10 @@ and runs the selected target:
 
 ```sh
 ./mlfpkg --compiler "$EMLF_BIN" \
-  --manifest examples/packages/mlf-package.json run hello
+  --manifest examples/packages/mlf.toml run hello
 ```
 
-Declare your own executable in `mlf-package.json`; see the
+Declare your own executable in `mlf.toml`; see the
 [package format and examples](package-manager.md#local-packages).
 Normal builds use Clang `-O2` and content-addressed caches with source/tool
 fingerprints. The [native benchmark runner](../tools/bench/README.md) instead
@@ -587,8 +587,8 @@ The source commands resolve all reachable modules as one crate. Package builds
 also persist generated crate metadata and checked implementation fragments:
 
 ```sh
-./mlfpkg --manifest examples/packages/mlf-package.json build
-./mlfpkg --manifest examples/packages/mlf-package.json plan
+./mlfpkg --manifest examples/packages/mlf.toml build
+./mlfpkg --manifest examples/packages/mlf.toml plan
 ```
 
 `plan` shows the crate DAG and each crate's modules. A library is one crate;
@@ -600,7 +600,7 @@ To build the same target with a particular layout, schedule, and link strategy,
 pass the resolved plan to the compiler:
 
 ```sh
-./mlfpkg --manifest examples/packages/mlf-package.json plan > example-plan.json
+./mlfpkg --manifest examples/packages/mlf.toml plan > example-plan.json
 emlf build --plan example-plan.json --target hello --crate-layout multi --schedule fused --link-mode ir -o hello
 ./hello
 ```

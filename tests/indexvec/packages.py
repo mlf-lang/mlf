@@ -2,6 +2,11 @@
 
 import json
 import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/shared'))
+import manifest_toml
 
 
 def compare_managers(work, manager, reference=None):
@@ -27,11 +32,11 @@ def compare_managers(work, manager, reference=None):
             "dependencies": {k: {"path": "../" + k} for k in deps},
             "library": {"modules": {k: k + ".emlf" for k in modules}},
         }
-        (root / "mlf-package.json").write_text(json.dumps(data))
+        manifest_toml.write(root / "mlf.toml", data)
 
     def plan(binary):
         run = subprocess.run(
-            [binary, "--manifest", work / "root/mlf-package.json", "--offline", "plan"],
+            [binary, "--manifest", work / "root/mlf.toml", "--offline", "plan"],
             capture_output=True,
             timeout=60,
         )

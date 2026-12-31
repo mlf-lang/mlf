@@ -920,7 +920,7 @@ function verifyCampaignCalls(value) {
       const options={cwd:root,env:{MLF_CI_BACKEND:ciBackend},variables};
       const calls=argvCalls(step,{},options);
       assert.equal(calls.length,1);
-      assert.deepEqual(calls,[{argv:['mlfpkg','--backend='+ciBackend,'--manifest','testing/tools/mlf-package.json','--compiler',toolset+'/emlf',
+      assert.deepEqual(calls,[{argv:['mlfpkg','--backend='+ciBackend,'--manifest','testing/tools/mlf.toml','--compiler',toolset+'/emlf',
         '--runtime',root+'/runtime/mlf_runtime.c','--build-dir',root+'/.mlf-build/compiler-tests/lifecycle',
         '--cache-dir',root+'/.mlf-build/cache','--locked','test','--target','lifecycle'],
         MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:toolset+'/mlfpkg'}]);
@@ -1164,7 +1164,7 @@ function verifySharing(value) {
       const buildOpts={...buildOptions,env:{MLF_CI_BACKEND:ciBackend}};
       const calls=argvCalls(buildStep,{},buildOpts);
       assert.deepEqual(calls.map(call=>call.argv),[
-        ['mlfpkg','--backend='+ciBackend,'--manifest',root+'/tests/mlf-package.json','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
+        ['mlfpkg','--backend='+ciBackend,'--manifest',root+'/tests/mlf.toml','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
           '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','2','build','--target','backends'],
       ]);
       assert.equal(calls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');

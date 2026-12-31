@@ -7,6 +7,7 @@ import platform
 import subprocess
 import sys
 import time
+import tomllib
 
 
 def digest(path):
@@ -67,8 +68,8 @@ def generate(source, emlf, out, kib):
     def visit(name):
         if name not in rows:
             base = source / "libraries" / name
-            manifest = base / "mlf-package.json"
-            doc = json.loads(manifest.read_bytes())
+            manifest = base / "mlf.toml"
+            doc = tomllib.loads(manifest.read_bytes().decode('utf-8'))
             inputs[manifest] = digest(manifest)
             deps = [visit(d) for d in sorted(doc.get("dependencies", {}))]
             mods = {m: base / f for m, f in sorted(doc["library"]["modules"].items())}

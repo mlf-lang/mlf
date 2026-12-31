@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+import manifest_toml
 import test_guest_framework as gate
 
 
@@ -63,9 +65,9 @@ class GateControls(unittest.TestCase):
     def test_manifest_fail_closed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve(); (root/'M.hs').write_text('module M where {}')
-            manifest=root/'mlf-package.json'
+            manifest=root/'mlf.toml'
             value={'format':1,'name':'fixture','version':'1','dependencies':{},'library':{'modules':{'M':'M.hs'}}}
-            manifest.write_text(json.dumps(value))
+            manifest_toml.write(manifest, value)
             with patch.object(gate,'ROOT',root):
                 self.assertEqual(gate.manifest_inputs(manifest,'fixture',{})[1], [('M',root/'M.hs')])
                 for name,deps in [('wrong',{}), ('fixture',{'dep':'../dep'})]:
@@ -73,11 +75,11 @@ class GateControls(unittest.TestCase):
     def test_exact_dependency_route_is_retained(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);(root/'M.hs').write_text('module M where {}')
-            manifest=root/'mlf-package.json'
+            manifest=root/'mlf.toml'
             for deps in [{'dep':{'path':'../wrong'}},
                          {'dep':{'path':'../dep'},'extra':{'path':'../extra'}}]:
-                manifest.write_text(json.dumps({'format':1,'name':'fixture',
-                              'dependencies':deps,'library':{'modules':{'M':'M.hs'}}}))
+                manifest_toml.write(manifest, {'format':1,'name':'fixture',
+                              'dependencies':deps,'library':{'modules':{'M':'M.hs'}}})
                 with patch.object(gate,'ROOT',root), self.subTest(deps=deps), self.assertRaises(ValueError):
                     gate.manifest_inputs(manifest,'fixture',{'dep':'../dep'})
     @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux /proc watchdog')

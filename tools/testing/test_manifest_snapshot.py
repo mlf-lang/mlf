@@ -4,9 +4,13 @@ import json
 import tempfile
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from check_manifest_snapshot import snapshot, source_imports, strict_object
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared'))
+import manifest_toml
 
 
 MARKER = '-- mlf:syntax shared-haskell-v1\n'
@@ -20,13 +24,13 @@ class SnapshotControls(unittest.TestCase):
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
         self.root = Path(self.work.name)
-        self.manifest = self.root / 'mlf-package.json'
+        self.manifest = self.root / 'mlf.toml'
         (self.root / 'Main.emlf').write_text('module Main where\nimport MLF.Primitive\nmain = 1\n')
         self.value = {'format': 1, 'name': 'probe', 'version': '0.1.0',
                       'executables': {'probe': {'main': 'Main.emlf'}}}
 
     def save(self, value=None):
-        self.manifest.write_text(json.dumps(value if value is not None else self.value))
+        manifest_toml.write(self.manifest, value if value is not None else self.value)
         return snapshot(self.manifest)
 
     def lock_cli(self, raw):
@@ -34,6 +38,23 @@ class SnapshotControls(unittest.TestCase):
         return subprocess.run(
             [sys.executable, '-B', str(Path(__file__).with_name('check_manifest_snapshot.py')),
              '--manifest', str(self.manifest)], capture_output=True, text=True)
+
+    def test_generated_manifest_uses_utf8_and_literal_module_keys(self):
+        value = {'library': {'modules': {'A.B': 'λ/𐐀.emlf'}},
+                 'tests': {'hello': {'stdout': '"\\\n\t\x7f', 'dependencies': []}},
+                 'allow-prelude-module': False, 'format': 1}
+        manifest_toml.write(self.manifest, value)
+        raw = self.manifest.read_bytes()
+        self.assertEqual(raw, manifest_toml.encode_checked(value))
+        self.assertIn('λ/𐐀.emlf'.encode('utf-8'), raw)
+        self.assertEqual(tomllib.loads(raw.decode('utf-8')), value)
+
+    def test_reject_json_and_duplicate_toml_keys(self):
+        for text in (json.dumps(self.value), 'format = 1\nformat = 1\n'):
+            with self.subTest(text=text):
+                self.manifest.write_text(text, encoding='utf-8')
+                with self.assertRaises(tomllib.TOMLDecodeError):
+                    snapshot(self.manifest)
 
     def test_cli_compact_and_formatted_lock(self):
         self.save()
@@ -255,7 +276,7 @@ class SnapshotControls(unittest.TestCase):
         child = {'format': 1, 'name': 'mlf-base', 'version': '1.2.3',
                  'allow-prelude-module': True,
                  'library': {'modules': {'Prelude': 'Prelude.emlf'}}}
-        (base / 'mlf-package.json').write_text(json.dumps(child))
+        manifest_toml.write(base / 'mlf.toml', child)
         self.value.update(name='main', dependencies={'mlf-base': {'path': 'base'}})
         source = 'module Main where { import qualified Prelude as P; main = 1 }\n'
         (self.root / 'Main.emlf').write_text(source)
@@ -266,7 +287,7 @@ class SnapshotControls(unittest.TestCase):
         (self.root / 'Main.emlf').write_text(source)
         for version in ('', '1', '1.2', '1.2.3/library', '1..3', '1.2.3a'):
             with self.subTest(version=version):
-                (base / 'mlf-package.json').write_text(json.dumps(dict(child, version=version)))
+                manifest_toml.write(base / 'mlf.toml', dict(child, version=version))
                 with self.assertRaisesRegex(ValueError, 'reserved for mlf-base'):
                     self.save()
 

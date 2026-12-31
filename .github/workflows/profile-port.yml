@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
-          ./mlfpkg --manifest tests/mlf-package.json --compiler "$MLF_COMPILER" \
+          ./mlfpkg --manifest tests/mlf.toml --compiler "$MLF_COMPILER" \
             --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 \
             --cache-dir "$PWD/.mlf-build/cache" \
             --build-dir "$PWD/.mlf-build/port-profile" build --target port

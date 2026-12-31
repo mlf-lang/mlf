@@ -87,9 +87,21 @@ fi
 cmp expected compiled
 release_pass
 release_begin sdk/posix/package-test
-cat > mlf-package.json <<'JSON'
-{"format":1,"name":"release-smoke","version":"0.1.0","library":{"modules":{"Message":"Message.emlf"}},"executables":{"hello":{"main":"Main.emlf"}},"tests":{"hello":{"main":"Main.emlf","stdout":"native release\n"}}}
-JSON
+cat > mlf.toml <<'TOML'
+format = 1
+name = "release-smoke"
+version = "0.1.0"
+
+[library.modules]
+Message = "Message.emlf"
+
+[executables.hello]
+main = "Main.emlf"
+
+[tests.hello]
+main = "Main.emlf"
+stdout = "native release\n"
+TOML
 expected_compiler_sha=$(jq -er '.compiler_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$package/release.json")
 version=$(cat "$package/VERSION")
 commit=$(cat "$package/COMMIT")

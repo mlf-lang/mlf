@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 DEFAULT_BACKEND = 'llvm'
@@ -203,7 +204,7 @@ def driver_source_files(root):
         visited.add(checked)
         rel, h = repo_file(root, checked)
         files[rel] = h
-        data = read(checked)
+        data = tomllib.loads(checked.read_text(encoding='utf-8'))
         pkg_dir = checked.parent
         library = data.get('library')
         if isinstance(library, dict):
@@ -231,9 +232,9 @@ def driver_source_files(root):
         for dep in deps.values():
             if isinstance(dep, dict) and 'path' in dep:
                 require(isinstance(dep['path'], str) and dep['path'], f'invalid dependency path in {rel}')
-                walk_manifest(Path(os.path.normpath(pkg_dir / dep['path'] / 'mlf-package.json')))
+                walk_manifest(Path(os.path.normpath(pkg_dir / dep['path'] / 'mlf.toml')))
 
-    walk_manifest(root / 'bootstrap/mlf-package.json')
+    walk_manifest(root / 'bootstrap/mlf.toml')
     for fixed in ('runtime/mlf_runtime.c', 'tests/native/native_trace.c', *DRIVER_SCRIPT_FILES):
         rel, h = repo_file(root, root / fixed)
         files[rel] = h

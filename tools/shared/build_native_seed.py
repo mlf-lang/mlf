@@ -137,7 +137,7 @@ def build(output, product, ghc_build, ncg=None, backend=None):
         receipt['complete'] = True
         save()
         return
-    run([host_bin / 'mlfpkg', '--manifest', ROOT / 'mlf-package.json', '--compiler', host_bin / 'emlf',
+    run([host_bin / 'mlfpkg', '--manifest', ROOT / 'mlf.toml', '--compiler', host_bin / 'emlf',
          '--runtime', ROOT / 'runtime/mlf_runtime.c', '--clang', clang,
          *(['--ncg', ncg] if ncg else []),
          *(['--backend=' + selected] if selected == arm64_audit.DIRECT else []), '--locked', '--jobs', '1',

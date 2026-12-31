@@ -139,7 +139,7 @@ try {
     foreach ($stage in @('stage1','stage2')) {
         $testCase = "bootstrap/windows/$stage"
         Write-Host "Native Windows $stage ($Backend)"
-        $arguments = @('--compiler',$compiler,'--clang',$Clang,'--manifest',"$root/mlf-package.json",'--runtime',"$root/runtime/mlf_runtime.c",'--timeout','21600','--locked','--build-dir',"$Output/$stage",'--cache-dir',"$Output/$stage/cache") + $backendArgs + @('build','--target','emlf','--target','mlfpkg')
+        $arguments = @('--compiler',$compiler,'--clang',$Clang,'--manifest',"$root/mlf.toml",'--runtime',"$root/runtime/mlf_runtime.c",'--timeout','21600','--locked','--build-dir',"$Output/$stage",'--cache-dir',"$Output/$stage/cache") + $backendArgs + @('build','--target','emlf','--target','mlfpkg')
         $null = Invoke-ReleaseCommand $manager $arguments "$Output/$stage.log" $root
         $producer = @{compiler_sha256=(Get-ReleaseHash $compiler);manager_sha256=(Get-ReleaseHash $manager)}
         $compiler = "$Output/$stage/bin/emlf.exe"

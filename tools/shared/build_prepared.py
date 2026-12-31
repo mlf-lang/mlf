@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = 'bootstrap/MLF/PreparedLibraryData.hs'
@@ -86,7 +87,7 @@ def main():
     if a.standard_library:
         if a.module:
             p.error('--standard-library and --module cannot be combined')
-        a.module = sorted(json.loads(a.library_manifest.read_text())['library']['modules'])
+        a.module = sorted(tomllib.loads(a.library_manifest.read_text(encoding='utf-8'))['library']['modules'])
     if not a.module:
         p.error('choose --standard-library or explicit --module roots')
     job = a.output.resolve()

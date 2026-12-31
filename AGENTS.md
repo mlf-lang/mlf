@@ -38,7 +38,7 @@ CI compares parse trees after Ormolu formatting. [Formatter check](docs/shared-s
 
 Cover untested regressions. Assign stable `mlf-test` IDs like
 `int-set/union-sorted-list`. Register private modules in importing targets’
-`modules` maps (`tests/mlf-package.json`). Derive expectations independently
+`modules` maps (`tests/mlf.toml`). Derive expectations independently
 and explain `tests/golden/` inventory changes. [Test coverage](tests/README.md)
 
 ## Compiler Performance

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import zlib
 
+import manifest_toml
 from test_artifact_terms import ROOT, RUNNER, compile_host, require, run_compiler, sha
 from test_direct import authenticate_build
 
@@ -529,8 +530,8 @@ def compile_native(work, receipt):
                                   'dependencies': packages, 'source-syntax': 'shared-haskell-v1'}},
     }
     shutil.copyfile(FIXTURE, work / FIXTURE.name)
-    manifest = work / 'mlf-package.json'
-    manifest.write_text(json.dumps(project))
+    manifest = work / 'mlf.toml'
+    manifest_toml.write(manifest, project)
     tools = receipt.parent / 'bin'
     product = work / 'native'
     run_compiler(work, [tools / 'mlfpkg', '--offline', '--locked', '--manifest', manifest,
@@ -707,6 +708,7 @@ def main():
     require(not out.is_relative_to(receipt.parent), 'output overlaps producer')
     out.mkdir()
     files = [receipt, FIXTURE, Path(__file__), RUNNER, ROOT / 'runtime/mlf_runtime.c',
+             Path(manifest_toml.__file__),
              ROOT / 'libraries/mlf-artifacts/Bootstrap/ArtifactDeps.hs',
              ROOT / 'libraries/mlf-artifacts/Bootstrap/ArtifactTypes.hs']
     inputs = {str(p): sha(p) for p in files}

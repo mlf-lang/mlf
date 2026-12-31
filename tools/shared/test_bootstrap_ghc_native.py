@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Filesystem-only controls for the separate bootstrap driver; no compiler runs."""
+import tomllib
 import importlib.util
 import json
 from pathlib import Path
@@ -10,6 +11,9 @@ import subprocess
 import sys
 import signal
 import time
+
+import manifest_toml
+
 
 spec = importlib.util.spec_from_file_location('bootstrap', Path(__file__).with_name('bootstrap_ghc_native.py'))
 b = importlib.util.module_from_spec(spec)
@@ -30,8 +34,8 @@ class GateControls(unittest.TestCase):
             self.add_crate(name)
 
     def add_crate(self, name):
-        manifest = b.ROOT / 'libraries' / ('mlf-' + name) / 'mlf-package.json'
-        count = len(json.loads(manifest.read_text())['library']['modules'])
+        manifest = b.ROOT / 'libraries' / ('mlf-' + name) / 'mlf.toml'
+        count = len(tomllib.loads(manifest.read_text(encoding='utf-8'))['library']['modules'])
         crate = 'mlf-' + name + '/0.3.0/library'
         self.gate['results'][crate] = {'module_count': count, 'reused_groups': 0}
         self.gate['commands'].append({'crate': crate, 'status': 'passed', 'resource': {'complete': True}})
@@ -114,7 +118,7 @@ class StageControls(unittest.TestCase):
         self.runtime = {str(self.file('runtime.c', b'runtime')): b.sha(self.root / 'runtime.c')}
         self.targets = {t: {'main': t+'.hs'} for t in b.TARGETS}
         self.manifest = {'format': 1, 'name': 'mlf-compiler', 'version': '0.3.0', 'executables': self.targets}
-        manifest = self.file('mlf-package.json', json.dumps(self.manifest).encode())
+        manifest = self.file('mlf.toml', manifest_toml.dumps(self.manifest).encode())
         sources = {}; self.source_values = {}; self.crates = []
         for target in b.TARGETS:
             name = 'Entry.' + target.capitalize()
@@ -195,7 +199,7 @@ class StageControls(unittest.TestCase):
         context = self.file('stage/invocations/context.json', json.dumps({'jobs': self.jobs,
             'tools': self.report['toolchain'], 'initial': self.report['packages'],
             'config': {'cache-dir': str(self.cache), 'build-directory': str(self.stage), 'jobs': '1'},
-            'graph': {'packages': [{'path': str(self.root/'mlf-package.json'), 'data': self.manifest, 'modules': []}]}}).encode())
+            'graph': {'packages': [{'path': str(self.root/'mlf.toml'), 'data': self.manifest, 'modules': []}]}}).encode())
         invocation = b.sha(context)
         outcome = {'protocol_version': 1, 'complete': True, 'invocation_id': invocation,
                    'plan_digest': b.sha(self.plan), 'jobs': 1, 'exit_code': 0,

@@ -48,7 +48,7 @@ const rows = jobs.map(job => {
     const primary = finish ? active.filter(line => line.time <= finish.time) : active;
     let building;
     for (const line of primary) {
-      if (/^\+ .* --manifest .*\/tests\/mlf-package.json .* build --target /.test(line.text) || /^\+ .* --timeout .*next-stage.* build --target emlf$/.test(line.text)) building = line.time;
+      if (/^\+ .* --manifest .*\/tests\/mlf\.toml .* build --target /.test(line.text) || /^\+ .* --timeout .*next-stage.* build --target emlf$/.test(line.text)) building = line.time;
       if (building !== undefined && /^build passed; report: /.test(line.text)) { testBuilds += line.time-building; building = undefined; }
     }
     const fixtures = primary.filter(line => /^Building checked port target /.test(line.text));
