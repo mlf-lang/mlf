@@ -5942,3 +5942,163 @@ checkGroupBodyIn known members (declarations, parameters, implementation) = do
     )
     "inference fragment changed declaration ownership"
   Right checked
+
+-- The scan sees the lowered members before any speculative route can
+-- discard a branch. Declaration slots, local slots and names are distinct.
+data ClassQueryScope = ClassQueryScope !(Map String (Maybe XType)) !(IntMap (Maybe XType)) !IntSet [String]
+
+summarizeGroupClassQueries ::
+  forall b.
+  FunDepEnv ->
+  [(V.Index Declaration, String, XType)] ->
+  [(V.Index b, (String, Maybe SAnnotation, SExpr))] ->
+  Evidence.ClassQuerySummary
+summarizeGroupClassQueries deps parameters members =
+  let active = case deps of NoFunDeps -> False; FunDepEnv _ table rows -> not (M.null table) || not (null rows)
+      declTypes = foldlStrict (\m (i, _, ty) -> IM.insertWith (\_ _ -> XBot) (V.toInt i) ty m) IM.empty parameters
+      written annotation = case annotation of Just (SAnnotation [] ty) -> Just ty; _ -> Nothing
+      annotated rhs = case rhs of
+        SAnn _ ann -> written (Just ann)
+        SSignature _ ann -> written (Just ann)
+        SChecked ty _ -> Just ty
+        _ -> Nothing
+      concrete root =
+        let check pending = case pending of
+              [] -> True
+              SCon _ args : rest -> check (foldlStrict (\xs x -> x : xs) rest args)
+              SArrow a b : rest -> check (a : b : rest)
+              _ -> False
+         in check [root]
+      dictionary ty = case ty of
+        Just t@(SCon name _) -> if concrete t then Just (XCon name []) else Nothing
+        _ -> Nothing
+      bind (ClassQueryScope names slots hidden givens) ref ty = case ref of
+        LexicalRef n ->
+          let value = if M.member compareString n names || elem eqString n givens then Nothing else dictionary ty
+           in ClassQueryScope (M.insert compareString n value names) slots hidden givens
+        LocalRef (Binder i _) ->
+          ClassQueryScope names (IM.insertWith (\_ _ -> Nothing) (V.toInt i) (dictionary ty) slots) hidden givens
+        DeclRef i _ ->
+          let key = V.toInt i
+           in ClassQueryScope names slots (if IM.member key declTypes then IS.insert key hidden else hidden) givens
+      patternScope env pat =
+        let shadow scope binder = case binder of
+              Left n -> bind scope (LexicalRef n) Nothing
+              Right b -> bind scope (LocalRef b) Nothing
+         in foldlStrict shadow env (Surface.patternBindersInOrder pat)
+      row (ClassQueryScope names slots hidden _) (role, ref) =
+        let resolved = case ref of
+              LexicalRef n -> M.findWithDefault compareString Nothing n names
+              LocalRef (Binder i _) -> fromMaybe Nothing (IM.lookup (V.toInt i) slots)
+              DeclRef i _ -> if IS.member (V.toInt i) hidden then Nothing else IM.lookup (V.toInt i) declTypes
+         in maybe (Left ()) (\ty -> Right (role, XName 0 (termRefName ref), ty)) resolved
+      -- Only declaration environments can outlive a lexical frame.
+      indexFor env@(ClassQueryScope _ _ hidden _) cache owner refs =
+        let build save = mapEither (\rows -> let index = Evidence.buildClassReachIndex rows in (index, save index)) (traverseEither (row env) refs)
+            fresh = build (\_ -> cache)
+         in case owner of
+              Nothing -> fresh
+              Just current ->
+                let scope = CandidateEnvironment current refs
+                 in case Dependency.lookupScopeOwner current cache of
+                      Just (prior, index) ->
+                        if not (SourceEquality.eqCandidateEnvironment prior scope)
+                          then Left ()
+                          else if IS.null hidden then Right (index, cache) else fresh
+                      Nothing ->
+                        if IS.null hidden && validModuleEvidence scope
+                          then build (\index -> Dependency.insertScopeOwner current (scope, index) cache)
+                          else fresh
+      prefix env expected ref annotation =
+        let enter domain result =
+              let inner = bind env ref (case annotation of Nothing -> domain; Just _ -> written annotation)
+               in seq inner (inner, result)
+         in case expected of
+              Just (SArrow a b) -> enter (Just a) (Just b)
+              _ -> enter Nothing Nothing
+      walk acc cache pending = case pending of
+        [] -> acc
+        (env@(ClassQueryScope names slots hidden givens), expected, expr) : rest ->
+          let more = walk acc cache
+              push stack x = (env, Nothing, x) : stack
+              one x = more (push rest x)
+              keep x = more ((env, expected, x) : rest)
+              typed ty x = more ((env, ty, x) : rest)
+              lambda ref ann x = case prefix env expected ref ann of
+                (inner, ty) -> more ((inner, ty, x) : rest)
+              binding ref rhs body = more (push ((bind env ref (annotated rhs), expected, body) : rest) rhs)
+              recursive rows body =
+                let ann mode = written (recursiveAnnotation mode)
+                    inner = foldlStrict (\s (ref, mode, _) -> bind s ref (ann mode)) env rows
+                 in more (foldlStrict (\xs (_, mode, x) -> (inner, ann mode, x) : xs) ((inner, expected, body) : rest) rows)
+              wanted cls owner refs =
+                let add next summary = let total = Evidence.mergeClassQueries acc summary in seq total (seq next (walk total next rest))
+                    local n = row env (GivenEvidence, LexicalRef n)
+                 in case indexFor env cache owner refs of
+                      Left _ -> add cache Evidence.wildcardClassQueries
+                      Right (index, next) -> case traverseEither local givens of
+                        Left _ -> add next Evidence.wildcardClassQueries
+                        Right extras -> add next (Evidence.queryClassNameSummary index extras cls)
+           in case expr of
+                SWantedScope cls (CandidateEnvironment owner refs) -> wanted cls (Just owner) refs
+                SWantedRefs cls refs -> wanted cls Nothing refs
+                SWanted cls rows -> wanted cls Nothing (map (\(role, n) -> (role, LexicalRef n)) rows)
+                SGivenScope ns x -> more ((ClassQueryScope names slots hidden ns, expected, x) : rest)
+                SBindDictionaries ns x -> case foldlStrict (\(s, ty) n -> prefix s ty (LexicalRef n) Nothing) (env, expected) ns of
+                  (inner, ty) -> more ((inner, ty, x) : rest)
+                SLam n ann x -> lambda (LexicalRef n) ann x
+                SLocalLambda b ann x -> lambda (LocalRef b) ann x
+                SDeclScope ids x -> more ((foldlStrict (\s i -> bind s (DeclRef i "") Nothing) env ids, expected, x) : rest)
+                SChecked ty x -> typed (Just ty) x
+                SAnn x ann -> typed (written (Just ann)) x
+                SSignature x ann -> typed (written (Just ann)) x
+                SLet n a b -> binding (LexicalRef n) a b
+                SLocalLet n a b -> binding (LocalRef n) a b
+                SLetRec rows x -> recursive (map (\(n, mode, rhs) -> (LexicalRef n, mode, rhs)) rows) x
+                SLocalRec rows x -> recursive (map (\(n, mode, rhs) -> (LocalRef n, mode, rhs)) rows) x
+                SApp a b -> more (push (push rest b) a)
+                SCase x arms -> more (push (foldlStrict (\xs (SAlternative p y) -> (patternScope env p, Nothing, y) : xs) rest arms) x)
+                SEquations rows -> more (foldlStrict (\xs (ps, x) -> (foldlStrict patternScope env ps, Nothing, x) : xs) rest rows)
+                SDo [] x -> one x
+                SDo (stmt : stmts) x ->
+                  let body = SDo stmts x
+                   in case stmt of
+                        SDoThen rhs -> more (push (push rest body) rhs)
+                        SDoBind p rhs -> more (push ((patternScope env p, Nothing, body) : rest) rhs)
+                        SDoLet n ann rhs -> one (SLet n (maybe rhs (SAnn rhs) ann) body)
+                        SDoLetRec rows -> one (SLetRec rows body)
+                SSharedBind p a b c d -> more ((patternScope env p, Nothing, b) : push (push (push rest d) c) a)
+                SGuard a b c -> more (push (push (push rest c) b) a)
+                SInfixChain x xs -> more (push (foldlStrict push rest (map snd xs)) x)
+                SLeftSection x _ -> one x
+                SRightSection _ x -> one x
+                SUnaryNeg x -> one x
+                SRecordConstruct _ xs -> more (foldlStrict push rest (map snd xs))
+                SRecordUpdate x xs -> more (push (foldlStrict push rest (map snd xs)) x)
+                SFixityScope _ x -> keep x
+                SSourceDefinition x -> keep x
+                SCallSite _ _ x -> keep x
+                SApplyDictionaries _ _ -> more rest
+                SLocalUse _ -> more rest
+                SGlobal _ _ -> more rest
+                SVar _ -> more rest
+                SConstructor _ -> more rest
+                SIntLit _ -> more rest
+                SDoubleLit _ -> more rest
+                SBoolLit _ -> more rest
+                SStringLit _ -> more rest
+                SPrimitive _ -> more rest
+                SGuardFail -> more rest
+      initial = ClassQueryScope M.empty IM.empty IS.empty []
+      member (_, (_, ann, rhs)) = (initial, written ann, rhs)
+   in if active then Evidence.wildcardClassQueries else walk Evidence.emptyClassQueries emptyScopeOwnerTable (map member members)
+
+compileFileGroupWithDepsObserving deps newtypes groundOnly env bindMembers name parameters datatypes members =
+  mapEither
+    (\fragment -> (fragment, summarizeGroupClassQueries deps parameters members))
+    (compileFileGroupWithDeps deps newtypes groundOnly env bindMembers name parameters datatypes members)
+
+compileLocalFileTrialWithDepsObserving deps newtypes env bindMembers name parameters datatypes members =
+  mapEither
+    (\fragment -> (fragment, summarizeGroupClassQueries deps parameters members))
+    (compileLocalFileTrialWithDeps deps newtypes env bindMembers name parameters datatypes members)

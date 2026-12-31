@@ -5619,6 +5619,229 @@ lexicalProofChecks = do
     other -> error ("scope reset unexpectedly produced " ++ show other)
 
 
+classQuerySummaryChecks :: IO ()
+classQuerySummaryChecks = do
+  let ty n = T.XCon n []
+      a = ty "A"
+      b = ty "B"
+      c = ty "C"
+      d = ty "D"
+      e = ty "E"
+      z = ty "Z"
+      v = T.XTyVar 17
+      poly = T.XForall v T.XBot
+      rule role i t = (role,T.XName i (H.literal ("dict" ++ show i)),t)
+      inst = rule T.InstanceEvidence
+      given = rule T.GivenEvidence
+      sel i x y = rule T.SuperclassEvidence i (T.XArrow x y)
+      edge = inst 1 (T.XArrow b a)
+      decl n = T.DataDecl n [] [T.ConstructorDecl (Prim.concatString "Mk" n) []]
+      right (T.Left err) = fail (H.unpack err)
+      right (T.Right x) = pure x
+      names = map H.unpack . S.toList
+      view q = (names (Evidence.classQueryNames q), names (Evidence.classQueryGivenSources q), Evidence.classQueryWildcard q)
+      exact label ns gs = check label (sort ns,sort gs,False) . view
+      wide label = check label True . Evidence.classQueryWildcard
+      query rows = Evidence.queryClassSummary (Evidence.buildClassReachIndex rows) []
+      bytes term = W.encode W.defaultLimits 8 [Structure.toXTerm term] >>= right
+      same label failure x y = case (x,y) of
+        (T.Left l,T.Left r) -> check label (failure l) (failure r)
+        (T.Right l,T.Right r) -> do
+          p <- bytes l
+          q <- bytes r
+          Prim.byteArrayEqual p q >>= check label True
+        _ -> fail (label ++ " changed resolution outcome")
+      reason (Evidence.NoEntailment x) = (False,H.unpack x)
+      reason (Evidence.InvalidEvidence x) = (True,H.unpack x)
+  ds <- right (Data.validateDeclarations (map decl ["A","B","C","D","E","Z","EmptyCls"]))
+  let indexed = Evidence.indexedResolverWithClassSummary ds M.empty
+      agree globals locals goal = do
+        let rows = locals ++ globals
+            (s,qs) = Evidence.scopedResolverWithClassSummary ds globals M.empty locals goal
+            (i,qi) = indexed rows goal
+            (r,qr) = Evidence.resolveDictionaryDetailedWithClassSummary ds M.empty rows goal
+            (t,qt) = Evidence.resolveDictionaryWithClassSummary ds M.empty rows goal
+        same "scoped" reason (Evidence.scopedResolver ds globals M.empty locals goal) s
+        same "indexed" reason (Evidence.indexedResolver ds M.empty rows goal) i
+        same "detailed" reason (Evidence.resolveDictionaryDetailed ds M.empty rows goal) r
+        same "plain" H.unpack (Evidence.resolveDictionary ds M.empty rows goal) t
+        forM_ [qs,qr,qt] $ \q -> check "same dependencies" (view qi) (view q)
+  exact "before adding a premise" ["A"] [] (query [inst 0 a,inst 3 z] a)
+  exact "directed premise, unrelated bucket omitted" ["A","B"] [] (query [edge,inst 3 z] a)
+  exact "premises are not reversible" ["B"] [] (query [edge] b)
+  exact "cyclic premises terminate" ["A","B"] [] (query [edge,inst 2 (T.XArrow a b)] a)
+  let applied n = T.XCon n [T.XVar v]
+      scheme = poly (T.XArrow (applied "B") (applied "A"))
+  exact "outer scheme binders leave a concrete class head" ["A","B"] [] (query [inst 8 scheme] a)
+  let root = given 4 d
+      dc = sel 5 d c
+      ce = sel 6 c e
+      project = [dc,ce]
+  exact "pin selector source before first edge" ["A","D"] ["D"] (query [root] a)
+  exact "pin intermediate and leaf selectors" ["A","D","C","E"] ["D","C","E"]
+    (query (root : sel 7 e d : project) a)
+  exact "an instance premise is not a given" ["A","B","D"] ["D"]
+    (query [root,edge,sel 1 b c,inst 2 (T.XArrow z d)] a)
+  exact "canonical owner" ["Mod1.C"] [] (query [inst 1 (T.XArrow z (ty "Mod2.C"))] (ty "Mod1.C"))
+  let empty = ty "EmptyCls"
+  forM_ [0,1,2] $ \count -> do
+    let rows = [inst i empty | i <- [1..count]]
+        (result,q) = indexed rows empty
+    exact "empty, populated or overlapping bucket" ["EmptyCls"] [] q
+    case (count,result) of
+      (0,T.Left (Evidence.NoEntailment msg)) -> check "empty miss" True ("no instance" `isInfixOf` H.unpack msg)
+      (1,T.Right _) -> pure ()
+      (2,T.Left (Evidence.NoEntailment msg)) -> check "overlap" True ("overlapping" `isInfixOf` H.unpack msg)
+      _ -> fail "wrong empty bucket transition"
+    agree rows [] empty
+  let opaque = [T.XVar v,T.XApply (T.XVar v) b,poly a,ty "$MLF.Quantified",ty ""]
+  forM_ opaque $ \x -> do
+    wide "opaque target" (query [] x)
+    wide "opaque given" (query [given 1 x] a)
+    wide "opaque premise" (query [edge,inst 3 (T.XArrow x b)] a)
+    exact "unreachable opaque premise" ["Z"] [] (query [inst 3 (T.XArrow x b)] z)
+    wide "opaque selector" (query [root,sel 1 x c] a)
+    wide "opaque selector result" (query [root,sel 1 d x] a)
+  forM_ [T.XVar v,T.XApply (T.XVar v) a,T.XArrow b (poly a)] $ \x ->
+    wide "unindexable head" (query [inst 2 x] z)
+  wide "malformed selector" (query [root,rule T.SuperclassEvidence 1 c] a)
+  wide "unusable selector without current projection" (query [sel 1 a (poly c)] z)
+  let scoped = Evidence.scopedResolverWithClassSummary ds [dc,inst 2 b] M.empty
+  exact "extend module index with all local roles" ["A","B","C","D","E"] ["C","D","E"]
+    (snd (scoped [edge,root,ce] a))
+  exact "local overlay does not leak" ["A"] [] (snd (scoped [] a))
+  wide "opaque local override" (snd (scoped [given 3 (T.XVar v)] a))
+  let globals = Evidence.buildClassReachIndex [root,ce]
+  exact "query local instance" ["A","B"] []
+    (Evidence.queryClassSummary (Evidence.buildClassReachIndex []) [edge] a)
+  exact "query local selector joins module chain" ["A","D","C","E"] ["D","C","E"]
+    (Evidence.queryClassSummary globals [dc] a)
+  exact "query all local roles" ["A","B","D","C","E"] ["D","C","E"]
+    (Evidence.queryClassNameSummary (Evidence.buildClassReachIndex [ce]) [root,dc,edge] "A")
+  exact "query overlays remain isolated" ["A","D"] ["D"] (Evidence.queryClassSummary globals [] a)
+  forM_ [([], [inst 2 b,edge], a), (project,[root],e), ([edge], [given 0 b],a),
+         ([inst 1 (poly (T.XVar v))],[],a), ([],[],poly a)] $ \(gs,ls,goal) -> agree gs ls goal
+  let level i = ty (H.literal ("L" ++ show i))
+      chain = [inst i (T.XArrow (level (i+1)) (level i)) | i <- [0..70::Prim.Int]]
+      fan = [inst 1 (foldr T.XArrow a (replicate 100 b)),inst 2 (T.XArrow c (T.XArrow c b)),inst 3 c]
+      limited label invalid rows goal = do
+        let (result,q) = indexed rows goal
+        wide label q
+        case result of
+          T.Left failure -> do
+            check label True (Evidence.isLimitFailure failure)
+            check label invalid (fst (reason failure))
+            check label True (isInfixOf label (snd (reason failure)))
+          _ -> fail ("expected limit: " ++ label)
+        agree rows [] goal
+  let long = [inst i (T.XArrow (level (i+1)) (level i)) | i <- [0..9999::Prim.Int]]
+  check "long reachability worklist" 10001 (length (names (Evidence.classQueryNames (query long (level 0)))))
+  exact "non-limit miss still sees the failed premise" ["A","B"] [] (snd (indexed [edge] a))
+  limited "non-decreasing depth limit" True chain (level 0)
+  limited "resolution depth limit" False chain (poly (level 0))
+  limited "search budget" False fan (poly a)
+  limited "closure limit" False [given i (level i) | i <- [1..257::Prim.Int]] (poly a)
+  limited "evidence work limit" True [] (T.XCon "A" (replicate 8192 a))
+  limited "type-size limit" True [] (poly (T.XCon "A" (replicate 512 a)))
+  check "a goal label cannot forge a limit" False
+    (Evidence.isLimitFailure (Evidence.NoEntailment "no instance for dictionary closure limit exceeded"))
+  let slot = V.fromInt
+      ps = [(slot 1,"first",T.XArrow b a),(slot 2,"second",T.XArrow z a),
+            (slot 3,"dc",T.XArrow d c),(slot 4,"ce",T.XArrow c e)]
+      ref role i = (role,T.DeclRef (slot i) "hint")
+      scope n refs = T.SWantedScope n (T.CandidateEnvironment T.GlobalScope refs)
+      supersFree = scope "A" []
+      hole = scope "A" [ref T.InstanceEvidence 1]
+      signed ann x = [(slot 5,("f",ann,x))]
+      group deps = Inference.summarizeGroupClassQueries deps ps
+      scan = group T.NoFunDeps . signed T.Nothing
+      plain = T.SApplyDictionaries (T.LexicalRef "f") ["d"]
+      deps = T.FunDepEnv ds (M.singleton "A" [([0],[1])]) []
+      wrap n x = T.SGivenScope [n] x
+      named = T.SWanted "A" [(T.GivenEvidence,"d")]
+      local = fixtureBinder 1 "d"
+      indexedLocal = T.SWantedRefs "A" [(T.GivenEvidence,T.LocalRef local)]
+      supers = scope "A" [ref T.SuperclassEvidence 3,ref T.SuperclassEvidence 4]
+      con n = T.SCon n []
+      sig t = T.SAnnotation [] t
+      bind = T.SBindDictionaries ["d"] (wrap "d" supers)
+      arrow = T.SArrow (con "D") (con "A")
+      lam n t = T.SLam n (T.Just (sig t))
+      lit = T.SIntLit 0
+  exact "no implicit evidence query" [] [] (scan plain)
+  exact "empty FD table" [] [] (group (T.FunDepEnv ds M.empty []) (signed T.Nothing lit))
+  wide "FD before any wanted" (group deps (signed T.Nothing lit))
+  wide "FD rows without table or wanted"
+    (group (T.FunDepEnv ds M.empty [(T.InstanceEvidence,"i",a)]) (signed T.Nothing lit))
+  exact "typed dictionary member" ["A","C","D","E"] ["C","D","E"]
+    (group T.NoFunDeps (signed (T.Just (sig arrow)) bind))
+  forM_ [T.SChecked arrow bind, T.SAnn bind (sig arrow), T.SSignature bind (sig arrow),
+         lam "d" (con "D") (wrap "d" supers)] $ \x ->
+    exact "concrete local and transitive selectors" ["A","C","D","E"] ["C","D","E"] (scan x)
+  exact "lexical reference" ["A","D"] ["D"] (scan (lam "d" (con "D") named))
+  exact "local slot separate from declaration" ["A","D"] ["D"]
+    (scan (T.SLocalLambda local (T.Just (sig (con "D"))) indexedLocal))
+  exact "signed let and local instance" ["A"] []
+    (scan (T.SLet "i" (T.SSignature lit (sig (con "A"))) (T.SWanted "A" [(T.InstanceEvidence,"i")])))
+  exact "closed annotation arguments" ["A","D"] ["D"]
+    (scan (lam "d" (T.SCon "D" [con "Int"]) named))
+  wide "open annotation arguments" (scan (lam "d" (T.SCon "D" [T.STVar "x"]) named))
+  wide "annotation binders" (scan (T.SLam "d" (T.Just (T.SAnnotation ["x"] (con "D"))) named))
+  exact "replacement of given frame" ["A","C"] ["C"]
+    (scan (lam "d" (con "D") (lam "c" (con "C") (wrap "d" (wrap "c" supersFree)))))
+  exact "ordered binders and outer restoration" ["A","C","D"] ["C","D"]
+    (scan (T.SChecked (T.SArrow (con "D") (T.SArrow (con "C") (con "A")))
+      (T.SBindDictionaries ["d","c"] (wrap "d" (T.SApp (wrap "c" supersFree) supersFree)))))
+  forM_ [T.SWanted "$MLF.Quantified" [],T.SWantedRefs "" [],scope "A" [ref T.InstanceEvidence 999],
+         named,indexedLocal,bind,wrap "missing" hole,T.SLam "d" T.Nothing named,
+         T.SLocalLambda local T.Nothing indexedLocal,
+         lam "d" (T.SForall T.Flexible "x" T.SBottom (con "D")) named,
+         lam "d" (T.SQualified [] (con "D")) named,lam "d" (T.STVar "x") named,
+         lam "d" (T.STypeApp (con "D") (con "C")) named,
+         lam "d" (con "D") (lam "d" (con "C") named),
+         lam "d" (con "D") (T.SLet "d" lit named),
+         lam "d" (con "D") (T.SCase lit [T.SAlternative (T.SDefaultPattern (T.Just "d")) named]),
+         T.SApp hole (T.SDeclScope [slot 1] hole)] $ \x -> wide "opaque or shadowed" (scan x)
+  let moduleHole i j = T.SWantedScope "A" (T.CandidateEnvironment (T.ModuleScope (slot i)) [ref T.InstanceEvidence j])
+      other = moduleHole 11 2
+      branch = T.SGuard (T.SBoolLit True) (moduleHole 10 1) (T.SWantedRefs "C" [])
+      both = T.SCase branch [T.SAlternative (T.SDefaultPattern T.Nothing) other]
+  exact "different owners, all branches" ["A","B","C","Z"] [] (scan both)
+  wide "same owner, conflicting refs" (scan (T.SApp hole (scope "A" [ref T.InstanceEvidence 2])))
+  exact "multiple members and merged trial paths" ["A","B","C","Z"] []
+    (group T.NoFunDeps (signed T.Nothing branch ++ [(slot 6,("g",T.Nothing,other))]))
+  exact "same owner does not cache lexical givens" ["A","C","D"] ["C","D"]
+    (scan (T.SApp (lam "d" (con "D") (wrap "d" supersFree)) (lam "d" (con "C") (wrap "d" supersFree))))
+  let deep wrap seed =
+        let go 0 x = x
+            go n x = let next = wrap x in next `seq` go (n-1) next
+        in go (10000 :: Int) seed
+      nestedList = deep (\x -> T.SCon "List" [x]) (con "Int")
+      leftArrow = deep (\x -> T.SArrow x (con "Int")) (con "Int")
+      nestedPattern = deep (\p -> T.SNestedPattern "Just" [p])
+      match p rhs = T.SCase lit [T.SAlternative (nestedPattern p) rhs]
+      namedPattern = T.SDefaultPattern (T.Just "d")
+      slotPattern = T.SLocalVariablePattern local
+  exact "10000 nested lists" ["A","List"] ["List"] (scan (lam "d" nestedList named))
+  exact "10000 left arrows" ["A","D"] ["D"] (scan (lam "d" (T.SCon "D" [leftArrow]) named))
+  exact "10000 nested patterns without wanted" [] [] (scan (match namedPattern lit))
+  wide "deep lexical pattern shadows given" (scan (lam "d" (con "D") (match namedPattern named)))
+  wide "deep slot pattern shadows binder"
+    (scan (T.SLocalLambda local (T.Just (sig (con "D"))) (match slotPattern indexedLocal)))
+  exact "deep slot leaves lexical name in scope" ["A","D"] ["D"]
+    (scan (lam "d" (con "D") (match slotPattern named)))
+  let stmt = T.SDo [T.SDoThen hole,T.SDoBind (T.SDefaultPattern T.Nothing) hole,
+                    T.SDoLet "y" T.Nothing hole,T.SDoLetRec [("x",T.InferRecursive,hole)]] hole
+      op = T.SInfixItem "+" False T.Nothing
+      span0 = T.SourceSpan "" "" "" 1 1 1 2
+  forM_ [stmt,T.SEquations [([],hole)],T.SSharedBind (T.SDefaultPattern T.Nothing) lit lit lit hole,
+         T.SLocalRec [(local,T.InferRecursive,hole)] lit,T.SInfixChain lit [(op,hole)],
+         T.SLeftSection hole op,T.SRightSection op hole,T.SRecordConstruct "R" [("x",hole)],
+         T.SRecordUpdate lit [("x",hole)],T.SUnaryNeg hole,T.SFixityScope [] hole,
+         T.SSourceDefinition (T.SCallSite "f" span0 hole),
+         foldr (\_ x -> T.SApp lit x) hole [1..10000::Int]] $ \x ->
+    exact "nested wanted survives traversal" ["A","B"] [] (scan x)
+
 evidenceScopeChecks = do
   lexicalProofChecks
   let T.Right ds = Data.validateDeclarations
@@ -7937,6 +8160,25 @@ localTrialChecks = do
             bind = Surface.bindIndexedMembersWith (D.occurrenceGlobalIds D.fileLastDeclarationOccurrences)
         env <- right (Open.environment ds)
         _ <- right (Inference.compileFileGroupWithNewtypes S.empty False env bind name ps ds members)
+        let expected = "Dict_" ++ H.unpack (Artifact.definitionName "trial" (Modules.Entity "Example" "Score" Modules.Class))
+            retained q = check "trial keeps the canonical requested class" ([expected],False)
+              (map H.unpack (S.toList (Evidence.classQueryNames q)), Evidence.classQueryWildcard q)
+            observed = Inference.compileLocalFileTrialWithDepsObserving T.NoFunDeps S.empty env bind name ps ds members
+            ordinary = Inference.compileFileGroupWithDepsObserving T.NoFunDeps S.empty False env bind name ps ds members
+        (fallback,summary) <- right ordinary
+        original <- right (Inference.compileFileGroupWithDeps T.NoFunDeps S.empty False env bind name ps ds members)
+        check "ordinary fragment unchanged" (H.unpack (Open.fingerprint original)) (H.unpack (Open.fingerprint fallback))
+        retained summary
+        case (Inference.compileLocalFileTrialWithDeps T.NoFunDeps S.empty env bind name ps ds members,observed) of
+          (T.Left old,T.Left new) -> do
+            check "rejected trial diagnostic" (H.unpack old) (H.unpack new)
+            let rejected = Inference.summarizeGroupClassQueries T.NoFunDeps ps members
+            retained rejected
+            retained (Evidence.mergeClassQueries rejected summary)
+          (T.Right old,T.Right (new,accepted)) -> do
+            check "accepted trial fragment" (H.unpack (Open.fingerprint old)) (H.unpack (Open.fingerprint new))
+            retained accepted
+          _ -> fail "class observation changed trial selection"
         (_, lowered) <- right (Inference.prepareIndexedGroupInWithNewtypes S.empty (T.Just env) bind ps ds members)
         pure (Inference.unsignedGroundIndexedWith True (T.Just env) ps members lowered,
               Inference.compileLocalFileTrialWithNewtypes S.empty env bind name ps ds members)
@@ -9245,6 +9487,7 @@ main = do
   nestedInstantiationChecks
   importConventionChecks
   typedClassChecks
+  classQuerySummaryChecks
   evidenceScopeChecks
   signedDataChecks
   polymorphicConstructorChecks
