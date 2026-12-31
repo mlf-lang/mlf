@@ -6031,6 +6031,120 @@ generatedDependencyChecks = do
   _ <- checked (C.startImportedGenerationWithCacheUsing True memo ds T.Nothing (\_ _ -> T.Nothing) [] recursive)
   pure ()
 
+-- The last class is beyond the first exhausted improvement step. With a
+-- short prefix the last row instead determines the second argument of D.
+dependencyTailChecks = do
+  let decl = T.DataDecl "D" ["a","b"] [T.ConstructorDecl "MkD" []]
+      wrap fields arg = T.DataDecl "Wrap" fields [T.ConstructorDecl "MkWrap"
+        [T.Applied "D" [T.Applied "Int" [],arg]]]
+      rule x y = T.XCon "D" [T.XCon x [],T.XCon y []]
+      miss = rule "Bool" "Int"
+      hit = rule "Int" "Bool"
+      unused = T.XCon (error "unused class") []
+      int = T.SCon "Int" []
+      slot = V.fromInt
+  ds <- case Data.validateDeclarations [decl] of
+    T.Left msg -> fail (H.unpack msg)
+    T.Right value -> pure value
+  let deps rows = T.FunDepEnv ds (M.singleton "D" [([0],[1])]) rows
+      rows n lastRow = replicate n miss ++ [lastRow]
+      parameter n lastRow =
+        let declaration = if n==500000 then wrap [] (T.Applied "Bool" []) else wrap ["a"] (T.Parameter "a")
+            program = T.SProgram [decl,declaration]
+              (T.SLam "x" T.Nothing (T.SApp (T.SConstructor "MkWrap") (T.SVar "x")))
+            binding ty = (T.InstanceEvidence,"r",ty)
+            env = deps (replicate n (binding miss) ++ [(T.InstanceEvidence,"z",lastRow)])
+        in case C.generateAndSolveFileProgramWithDeps env True program of
+          T.Left msg -> T.Left msg
+          T.Right (T.Constraints _ typed _ _,solved) -> case C.form typed of
+            T.FLambda _ domain _ _ -> T.Right (Solver.solverGraph solved,domain)
+            _ -> error "expected a lambda"
+      imported scoped n lastRow =
+        let a = T.STVar "a"
+            pick = T.SForall T.Flexible "a" T.SBottom (T.SArrow (T.SCon "D" [int,a]) a)
+            def name ty = (name,T.CheckRecursive (T.SAnnotation [] ty),T.CInt 0)
+            defs = [def "pick" pick,def "r" int,def "z" int]
+            evidence _ (key,_,_) = case H.unpack key of
+              "r" -> T.Just (miss,0,[])
+              "z" -> T.Just (lastRow,0,[])
+              _ -> T.Nothing
+            ref i = (T.InstanceEvidence,T.DeclRef (slot i) "rule")
+            refs = replicate n (ref 1) ++ [ref 2]
+            hole = if scoped then T.CWantedScope "D" (T.CandidateEnvironment T.GlobalScope refs)
+                   else T.CWantedRefs "D" refs
+            body = T.CApp (T.CGlobal (slot 0) "pick") hole
+            target t = case C.form t of
+              T.FRecursive [] x _ -> target x
+              T.FApply _ x _ _ -> C.generalization x
+              T.FApplySpine _ [(x,_)] -> C.generalization x
+              _ -> error "expected a dictionary application"
+        in case C.startAndSolveImportedGenerationWithCacheUsing True (deps []) ds
+              (T.Just (map slot [0..2])) evidence defs body of
+          T.Left msg -> T.Left msg
+          T.Right ((typed,_,_),_,solved) ->
+            let g = Solver.solverGraph solved in T.Right (g,Graph.genRoot g (target typed))
+      -- CGivenScope only creates GivenEvidence. Supply a local instance
+      -- explicitly to the public solver, alongside a scoped environment.
+      local n lastRow =
+        let node tag mode = T.Node tag (T.Just 0) mode
+            graph = T.Graph (IntMap.fromList [(0,T.Node (T.GGen 1) T.Nothing T.Flexible),
+              (1,node (T.GCon "D" [2,3]) T.Rigid),(2,node (T.GCon "Int" []) T.Rigid),
+              (3,node T.GBot T.Flexible)]) IntMap.empty 4
+            binding = T.DeclaredEvidenceBinding T.InstanceEvidence (T.XName 1 "r")
+            form = T.FScopedEvidence (T.ResolvedCandidateEnvironment 7 [])
+            typed = T.Typed 0 (T.FWithGivens (map binding (rows n lastRow)) form)
+        in case C.solveFileConstraintsWithDeps (deps []) True C.NoFlushCache (T.Constraints graph typed [] []) of
+          T.Left msg -> T.Left msg
+          T.Right solved -> T.Right (Solver.solverGraph solved,1)
+      exercise (label,solve) = do
+        case solve 500000 unused of
+          T.Left msg -> check label "functional dependency improvement work limit exceeded" (H.unpack msg)
+          T.Right _ -> fail (label ++ " ignored the budget")
+        case solve 3 hit of
+          T.Left msg -> fail (label ++ " " ++ H.unpack msg)
+          T.Right (g,i) -> do
+            let tag k = Graph.tag (Graph.nodeAt g k)
+                result = case tag i of
+                  T.GCon "D" [_,x] -> x
+                  T.GTyApp _ x -> x
+                  _ -> error "expected D"
+            case tag result of
+              T.GCon name [] -> check label "Bool" (H.unpack name)
+              T.GTyCon name _ -> check label "Bool" (H.unpack name)
+              _ -> fail (label ++ " missed the final instance")
+  mapM_ exercise [("parameter",parameter),("explicit",imported False),
+                  ("local",local),("module",imported True)]
+
+flushCacheChecks = do
+  let node = T.Node T.GBot T.Nothing T.Flexible
+      graph = Graph.mkGraph (IntMap.fromList [(i,node) | i <- [0..4]]) IntMap.empty 5
+      state = C.Generation graph [] []
+      initial = C.FlushedSolver (error "unused solver") 4
+      run cache action = C.runWithSolver True C.rawFileSolver C.SeparateEnvironments cache action state
+      edits 0 = C.generatePure ()
+      edits n = do
+        C.setNode 4 node
+        C.setGraphPreservingFrom 4 graph
+        C.setGraphWithExports [] graph
+        C.setGraphWithExports [n `mod` 4,0] graph
+        edits (n-1)
+      exports cache action = case run cache action of
+        T.Right (_,_,_,C.FlushedSolver _ 4 xs) -> xs
+        _ -> error "unexpected cache invalidation"
+      unused = initial (error "unused previous")
+  check "flush export order" (concat [[i `mod` 4,0] | i <- [1..40000]] ++ [3,2])
+    (exports (initial [3,2]) (edits 40000))
+  case run unused (C.setGraphWithExports [] graph) of
+    T.Right (_,_,_,C.FlushedSolver _ 4 _) -> pure ()
+    _ -> fail "empty exports lost cache"
+  check "lazy previous exports" [2] (take 1 (exports unused (C.setGraphWithExports [2] graph)))
+  -- External Generate actions can defer a field that the next step ignores.
+  let custom = C.WithCandidates (\_ _ memo _ s -> T.Right ((),s,memo,error "unused custom cache"))
+  case run C.NoFlushCache (C.generateBind custom (\_ -> C.generatePure ())) of
+    T.Right ((),_,_,_) -> pure ()
+    _ -> fail "custom cache forced"
+
+
 fileImportPrefixChecks = do
   let a = T.XTyVar 83
       identity = T.XForall a T.XBot (T.XArrow (T.XVar a) (T.XVar a))
@@ -8995,6 +9109,8 @@ main = do
   fileImportPrefixChecks
   indexedBoundaryChecks
   dependencyScopeChecks
+  dependencyTailChecks
+  flushCacheChecks
   namedScriptImportChecks
   declarationStampInventory
   liveDeclarationSpineChecks
