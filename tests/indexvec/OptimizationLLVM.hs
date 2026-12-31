@@ -10389,6 +10389,228 @@ privatePrefixChecks = do
   check "wide pattern slots abort registration before the body"
     True (O.sameStableInput wideProgram (A.privateProductPrefixes facts wideProgram))
 
+-- The oracle spells out every binder, use, prefix and call. In particular
+-- losing a thunk or moving a force into a dead arm must fail this test.
+privateFusionChecks :: IO ()
+privateFusionChecks = do
+  let tag = "Sample"
+      tags = M.fromList H.v_compareString [(tag, (91, 2))]
+      factsFor bits = CF.fromFrontendMetadata tags [(tag, bits, "Mod:$strict$Sample")] []
+      facts = factsFor [True, True]
+      groups = [[tag]]
+      runWith proof families seed =
+        A.privateProductSpine proof (A.fuseProducts proof (Codegen.familyExhaustiveness families) seed)
+      runF = runWith facts groups 200
+      exact label want got = check label True (O.sameStableInput want got)
+      reject label input = exact label input (runF input)
+      new i = T.XName i "native"
+      ref = IR.CVar
+      plus x y = prim T.PAddInt [x, y]
+      bad = prim T.PQuotInt [intLit 1, intLit 0]
+      force n = IR.mkSeqCore IR.RepPtr (ref n)
+      fields a b = IR.mkApp (IR.CCon tag) [ref a, ref b]
+      pair n m = [T.Just (name n), T.Just (name m)]
+      inspect i c slots rhs = caseE (var i) [IR.CoreAlt (T.XConstructorPattern c slots) rhs]
+      select i = inspect i tag (pair 22 23)
+      project = lamE (name 21) (select 21 (plus (var 22) (var 23)))
+      produce r p x y end =
+        IR.CLam p r
+          $ letE x (plus (ref p) (ref p))
+          $ force x
+          $ letE y (plus (ref p) (intLit 2))
+          $ force y end
+      make r = produce r (name 11) (name 12) (name 13) (fields (name 12) (name 13))
+      producer = make IR.RepPtr
+      defs p c body = letE (name 10) p (letE (name 20) c body)
+      original = defs producer project
+      input x = appE (var 10) x
+      use x = appE (var 20) (input x)
+      branch x y = prim T.PIfThenElse [boolLit True, x, y]
+      both f = branch (f (intLit 42)) (f bad)
+      composed i r =
+        let x = new (i + 2)
+            y = new (i + 3)
+         in produce r (new (i + 1)) x y (appE (var 20) (fields x y))
+      fused i r = letE (new i) (composed i r)
+      call i = appE (ref (new i))
+      term = original (both use)
+      expected = original (fused 200 IR.RepPtr (both (call 200)))
+  exact "one tail worker, no eager argument or duplicate actual" expected (runF term)
+  exact
+    "no proof from an erased parameter annotation"
+    (defs (make IR.RepInt) project (fused 200 IR.RepInt (both (call 200))))
+    (runF (defs (make IR.RepInt) project (both use)))
+  exact "no inferred strict bit" term (runWith (factsFor [True, False]) groups 200 term)
+  exact "no declaration" term (runWith CF.emptyFacts groups 200 term)
+  exact "no ambiguous family" term (runWith facts [[tag, "Other"]] 200 term)
+  exact "no family evidence" term (runWith facts [] 200 term)
+  let end = 9223372036854775807
+  exact "last available interval" (original (fused (end - 4) IR.RepPtr (both (call (end - 4))))) (runWith facts groups (end - 4) term)
+  exact "reject before exhausting a copy" term (runWith facts groups (end - 3) term)
+  let direct = use bad
+      partial t = original (letE (name 33) t direct)
+      alter c = defs producer (lamE (name 21) c) direct
+      missing =
+        lamE (name 11)
+          $ letE (name 12) (plus (var 11) (intLit 1))
+          $ letE (name 13) bad (force (name 12) (fields (name 12) (name 13)))
+  reject "unforced field" (defs missing project direct)
+  reject
+    "the same scalar is not two independent parameters"
+    (defs (produce IR.RepPtr (name 11) (name 12) (name 13) (fields (name 12) (name 12))) project direct)
+  reject "bare consumer" (partial (var 20))
+  reject "bare producer" (partial (var 10))
+  reject "oversaturated use" (partial (appE direct (intLit 1)))
+  reject "wrong tag" (alter (inspect 21 "Other" (pair 22 23) (var 22)))
+  reject "wrong slots" (alter (inspect 21 tag [T.Nothing] (intLit 7)))
+  reject "whole value escapes" (alter (select 21 (var 21)))
+  reject "latent force" (alter (branch (intLit 3) (select 21 (var 22))))
+  reject "different preceding failure" (alter (IR.mkSeqCore IR.RepPtr bad (select 21 (var 22))))
+  reject "recursive producer" (letRecE [(name 10, producer)] (letE (name 20) project direct))
+  reject "recursive consumer" (letE (name 10) producer (letRecE [(name 20, project)] direct))
+  let row n = inspect 11 "Wide" (replicate n T.Nothing)
+      extra n = case producer of
+        IR.CLam a r b -> IR.CLam a r (row n b)
+        _ -> error "expected lambda"
+      padded n = defs (extra n) project direct
+      wide i = case composed 200 IR.RepPtr of
+        IR.CLam p r b -> IR.CLam p r (caseE (ref p) [IR.CoreAlt (T.XConstructorPattern "Wide" (replicate i T.Nothing)) b])
+        _ -> error "expected composed lambda"
+  exact
+    "all 64 slots admitted"
+    (defs (extra 61) project (letE (new 200) (wide 61) (call 200 bad)))
+    (runF (padded 61))
+  reject "65 slots" (padded 62)
+  reject "wide wildcard pattern" (padded 50000)
+
+  let tap x = appE (var 20) x
+      touch = tap (var 31)
+      repeated = plus touch touch
+      consumer rest = lamE (name 31) $ lamE (name 32) $ force (name 32) $ force (name 31) rest
+      outer rest body = original (letE (name 30) (consumer rest) body)
+      shared rest = outer rest (IR.mkApp (var 30) [input bad, intLit 5])
+      helper =
+        IR.mkLam [(new 201, IR.RepInt), (new 202, IR.RepInt)]
+          $ force (new 201)
+          $ force (new 202)
+          $ plus (ref (new 201)) (ref (new 202))
+      applyFields = IR.mkApp (ref (new 200)) [ref (new 206), ref (new 207)]
+      joined finish =
+        lamE (new 204)
+          $ lamE (new 205)
+          $ force (new 204)
+          $ letE (new 206) (plus (ref (new 205)) (ref (new 205)))
+          $ force (new 206)
+          $ letE (new 207) (plus (ref (new 205)) (intLit 2))
+          $ force (new 207) finish
+      fieldsSum = plus applyFields applyFields
+      sharedResult before after =
+        outer before
+          $ letE (new 200) helper
+          $ letE (new 203) (joined after)
+          $ IR.mkApp (ref (new 203)) [intLit 5, bad]
+      sharedExpected = sharedResult repeated fieldsSum
+      mixed = plus repeated (inspect 31 tag (pair 40 41) (var 41))
+  exact
+    "direct local projection and repeated forwarding"
+    (sharedResult mixed (plus fieldsSum (ref (new 207))))
+    (runF (shared mixed))
+  exact "shared projection after the original first force" sharedExpected (runF (shared repeated))
+  reject "do not split one use" (shared touch)
+  reject "remaining whole-value use" (shared (branch repeated (var 31)))
+  reject "a nested lambda captures the product" (shared (branch repeated (lamE (name 35) touch)))
+  reject
+    "partial receiver blocks a saturated call"
+    (outer repeated (letE (name 33) (appE (var 30) (input bad)) (IR.mkApp (var 30) [input bad, intLit 5])))
+  let rollback = outer repeated (branch (IR.mkApp (var 30) [input bad, intLit 5]) direct)
+      rollbackExpected =
+        outer repeated
+          $ fused (end - 4) IR.RepPtr
+          $ branch (IR.mkApp (var 30) [input bad, intLit 5]) (call (end - 4) bad)
+  exact "failed second copy returns the entire first interval" rollbackExpected (runWith facts groups (end - 4) rollback)
+  let rename k e = fst (O.copyIntAt IM.empty e k)
+      checkAlpha k =
+        exact
+          "alpha-invariant plan"
+          (rename 0 sharedExpected)
+          (rename 0 (runWith facts groups 400 (rename k (shared repeated))))
+  mapM_ checkAlpha [-9000, 0, 9000, end - 99]
+
+  -- The first scalar is bound before the case. Reusing its name as a
+  -- parameter of a copy of the same worker would capture the input field:
+  -- applying the worker at 5 and then 9 must give Sample 10 7, not 10 11.
+  let again =
+        lamE (name 11)
+          $ lamE (name 14)
+          $ letE (name 12) (plus (var 14) (intLit 1))
+          $ force (name 12)
+          $ inspect 11 tag (pair 15 16)
+          $ letE (name 13) (plus (var 15) (intLit 1))
+          $ force (name 13) (fields (name 12) (name 13))
+      applyAgain p k = IR.mkApp (var 10) [p, intLit k]
+      start = applyAgain (IR.mkApp (IR.CCon tag) [intLit 1, intLit 2]) 5
+      choose =
+        lamE (name 31)
+          $ force (name 31)
+          $ branch (applyAgain (var 31) 9) (applyAgain (var 31) 4)
+      self = letE (name 10) again (letE (name 30) choose (appE (var 30) start))
+      unchanged label e = mapM_ (\k -> reject label (rename k e)) [-9000, 0, 9000, end - 99]
+  unchanged "a producer cannot receive its own forwarded fields" self
+
+  -- Each h t is saturated before projection. Removing the case in
+  -- function position exposes another argument, which the returned
+  -- lambda ignores. Moving it before the fields could even force bottom.
+  let ignore = lamE (name 21) (select 21 (lamE (name 24) (var 22)))
+      hidden arg = appE (inspect 31 tag [T.Nothing, T.Nothing] touch) arg
+      value = input (intLit 13)
+      forward rest =
+        defs producer ignore
+          $ letE (name 30) (consumer rest)
+          $ IR.mkApp (var 30) [value, intLit 5]
+      normal = letE (name 33) touch (appE (var 33) (intLit 1))
+  unchanged "two cases in function position" (forward (plus (hidden (intLit 3)) (hidden bad)))
+  unchanged "one longer spine before a saturated call" (forward (plus (hidden (intLit 3)) normal))
+  unchanged "one longer spine after a saturated call and an unused failure" (forward (plus normal (hidden bad)))
+
+  let prepend i n b = iterate (force i) b !! n
+      pad n p = case p of
+        IR.CLam a r b -> IR.CLam a r (prepend a n b)
+        _ -> error "expected producer"
+      atLimit = pad 21 producer
+      beyond = lamE (name 14) atLimit
+      tooLarge = appE (var 20) (IR.mkApp (var 10) [bad, intLit 3])
+  exact
+    "64 nodes in the complete producer"
+    (defs atLimit project (letE (new 200) (pad 21 (composed 200 IR.RepPtr)) (call 200 bad)))
+    (runF (defs atLimit project direct))
+  reject "65 producer nodes" (defs beyond project tooLarge)
+  let prefix i a b e = prepend i 78 (letE a (lamE b (ref b)) e)
+      long = prefix (name 32) (name 34) (name 35) repeated
+  exact
+    "192 nodes in the complete forwarding function"
+    (sharedResult long (prefix (new 204) (new 208) (new 209) fieldsSum))
+    (runF (shared long))
+  reject "193 forwarded nodes" (shared (prepend (name 32) 80 repeated))
+  -- A helper including its let costs 25 nodes. The first one has
+  -- another 12 from the six sequence points. The next pair must keep
+  -- the old call even though it would fit on its own.
+  let many depth =
+        let indices = [0 .. 20]
+            before i = 100 + 4 * i
+            after i = 1000 + 4 * i
+            source i = if i == 0 then pad depth producer else producer
+            binding i = letE (name (before i)) (rename (before i + 1) (source i))
+            worker i = letE (new (after i)) (pad (if i == 0 then depth else 0) (composed (after i) IR.RepPtr))
+            expression i = appE (var 20) (appE (var (before i)) (intLit i))
+            spine rest = foldr binding (letE (name 20) project rest) indices
+            body n = foldr1 plus [if i < n then call (after i) (intLit i) else expression i | i <- indices]
+            expectedCount = if depth == 6 then 20 else 19
+         in exact
+              "unit budget counts both definitions and bodies"
+              (spine (foldr worker (body expectedCount) (takeWhile (< expectedCount) indices)))
+              (runWith facts groups 1000 (spine (body 0)))
+  mapM_ many [6, 7]
+
 -- Exercise product forwarding on the checked, unique-identity call walk.
 -- Compare with the independently built sequence of demanded fields, not
 -- just an allocation count. Both input and output retain the worker bodies.
@@ -10887,7 +11109,7 @@ localSlotChecks = do
   check "protect only f" [20] (IM.elems keptOrigins)
 
 run :: IO ()
-run = privatePrefixChecks >> productForwardingChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = privatePrefixChecks >> privateFusionChecks >> productForwardingChecks >> localSlotChecks >> useBitsChecks >> sparseOptimizeChecks >> wave3OptimizeChecks >> pr460TailWrapperChecks >> prB3b1StrictDemandFusedChecks >> step3b1aNewtypeErasureChecks >> step3a1aCurryCollapseChecks >> p2aChecks >> wave6aChecks >> wave5bChecks >> wave4cChecks >> wave4b1DirectIOAndSTJoinChecks >> wave4aChecks >> m25bV2AstraAuditChecks >> stToIOJoinPureChecks >> m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
