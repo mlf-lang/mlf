@@ -2115,3 +2115,143 @@ matchApplication datatypes gamma flexible substitution pattern actual =
           do
             current <- match datatypes gamma flexible substitution f g
             match datatypes gamma flexible current a b
+
+-- Static upper bound for invalidation. Even a missing bucket and a given
+-- with no outgoing selector are dependencies of the result.
+data ClassQuerySummary = ClassQuerySummary !(Set String) !(Set String) !Bool
+
+emptyClassQueries :: ClassQuerySummary
+emptyClassQueries = ClassQuerySummary Set.empty Set.empty False
+
+wildcardClassQueries :: ClassQuerySummary
+wildcardClassQueries = ClassQuerySummary Set.empty Set.empty True
+
+mergeClassQueries :: ClassQuerySummary -> ClassQuerySummary -> ClassQuerySummary
+mergeClassQueries (ClassQuerySummary a b x) (ClassQuerySummary c d y) =
+  ClassQuerySummary (Set.union compareString a c) (Set.union compareString b d) (x || y)
+
+classQueryNames :: ClassQuerySummary -> Set String
+classQueryNames (ClassQuerySummary names _ _) = names
+
+classQueryGivenSources :: ClassQuerySummary -> Set String
+classQueryGivenSources (ClassQuerySummary _ sources _) = sources
+
+classQueryWildcard :: ClassQuerySummary -> Bool
+classQueryWildcard (ClassQuerySummary _ _ wildcard) = wildcard
+
+-- Instance result -> premises and given -> superclasses are separate
+-- relations. An opaque premise invalidates only queries reaching its head.
+data ClassReachIndex
+  = ClassReachIndex !(Map String [String]) !(Map String [String]) !(Set String) !Bool !Bool [String]
+
+classQueryHead :: XType -> Maybe String
+classQueryHead ty = case ty of
+  XCon cls _ -> if eqString cls "" || eqString cls "$MLF.Quantified" then Nothing else Just cls
+  _ -> Nothing
+
+buildClassReachIndex :: [(EvidenceRole, XName, XType)] -> ClassReachIndex
+buildClassReachIndex rows = extendClassReachIndex rows (ClassReachIndex M.empty M.empty Set.empty False False [])
+
+extendClassReachIndex :: [(EvidenceRole, XName, XType)] -> ClassReachIndex -> ClassReachIndex
+extendClassReachIndex rows base =
+  let edge src dst edges = M.insertWith compareString append src [dst] edges
+      add index@(ClassReachIndex ins supers opaque badHead badSelector roots) (role, _, scheme) =
+        let unknown = ClassReachIndex ins supers opaque True badSelector roots
+            invalid = ClassReachIndex ins supers opaque badHead True roots
+         in case role of
+              GivenEvidence -> case classQueryHead scheme of
+                Nothing -> unknown
+                Just cls -> ClassReachIndex ins supers opaque badHead badSelector (cls : roots)
+              InstanceEvidence -> case arguments (snd (quantifiers scheme)) of
+                (premises, result) -> case classQueryHead result of
+                  Nothing -> unknown
+                  Just cls ->
+                    let premise (ClassReachIndex table s w h b g) ty = case classQueryHead ty of
+                          Nothing -> ClassReachIndex table s (Set.insert compareString cls w) h b g
+                          Just dep -> ClassReachIndex (edge cls dep table) s w h b g
+                     in foldlStrict premise index premises
+              SuperclassEvidence -> case arguments (snd (quantifiers scheme)) of
+                (context, result) -> case superclassArgument context result of
+                  Left _ -> invalid
+                  Right arg -> case (classQueryHead arg, classQueryHead result) of
+                    (Just src, Just dst) -> ClassReachIndex ins (edge src dst supers) opaque badHead badSelector roots
+                    _ -> invalid
+   in foldlStrict add base rows
+
+-- The module index is immutable. Each request can extend it with local
+-- instances and selectors as well as additional given dictionaries.
+queryClassSummary :: ClassReachIndex -> [(EvidenceRole, XName, XType)] -> XType -> ClassQuerySummary
+queryClassSummary index locals wanted = case classQueryHead wanted of
+  Nothing -> wildcardClassQueries
+  Just cls -> queryClassNameSummary index locals cls
+
+queryClassNameSummary :: ClassReachIndex -> [(EvidenceRole, XName, XType)] -> String -> ClassQuerySummary
+queryClassNameSummary index locals cls =
+  let reach edges =
+        let visit seen pending next = case pending of
+              [] -> case next of
+                [] -> seen
+                _ -> visit seen (reverse next) []
+              x : xs ->
+                if Set.member compareString x seen
+                  then visit seen xs next
+                  else
+                    let found = Set.insert compareString x seen
+                        more = foldlStrict (\acc y -> y : acc) next (M.findWithDefault compareString [] x edges)
+                     in seq found (seq more (visit found xs more))
+         in \start -> visit Set.empty start []
+      query (ClassReachIndex ins supers opaque badHead badSelector roots) =
+        let wanted = reach ins [cls]
+            sources = reach supers roots
+            wildcard = badHead || badSelector || not (Set.disjoint compareString wanted opaque)
+         in ClassQuerySummary (Set.union compareString wanted sources) sources wildcard
+   in if eqString cls "" || eqString cls "$MLF.Quantified"
+        then wildcardClassQueries
+        else case locals of
+          [] -> query index
+          _ -> query (extendClassReachIndex locals index)
+
+isLimitFailure :: EvidenceFailure -> Bool
+isLimitFailure failure = case failure of
+  NoEntailment msg ->
+    let limit label =
+          let prefix = label ++ ": "
+           in eqString msg label || (stringLength msg >= stringLength prefix && eqString prefix (stringSlice msg 0 (stringLength prefix)))
+     in limit "dictionary resolution depth limit exceeded" || limit "dictionary resolution search budget exceeded" || limit "dictionary closure limit exceeded"
+  InvalidEvidence msg ->
+    eqString msg (evidenceFailureMessage evidenceLimit)
+      || eqString msg (evidenceFailureMessage typeLimitFailure)
+      || eqString msg "dictionary resolution reduction stack overflow: non-decreasing depth limit exceeded"
+      || eqString msg "evidence identity supply exhausted"
+
+observeClassResolution :: ClassReachIndex -> (XType -> Either EvidenceFailure XTerm) -> XType -> (Either EvidenceFailure XTerm, ClassQuerySummary)
+observeClassResolution index resolve wanted =
+  let result = resolve wanted
+      summary = queryClassSummary index [] wanted
+   in ( result,
+        case result of
+          Left failure -> if isLimitFailure failure then mergeClassQueries summary wildcardClassQueries else summary
+          Right _ -> summary
+      )
+
+indexedResolverWithClassSummary :: DataEnv -> Map XTyVar XType -> [(EvidenceRole, XName, XType)] -> XType -> (Either EvidenceFailure XTerm, ClassQuerySummary)
+indexedResolverWithClassSummary datatypes gamma rows =
+  observeClassResolution (buildClassReachIndex rows) (indexedResolver datatypes gamma rows)
+
+scopedResolverWithClassSummary :: DataEnv -> [(EvidenceRole, XName, XType)] -> Map XTyVar XType -> [(EvidenceRole, XName, XType)] -> XType -> (Either EvidenceFailure XTerm, ClassQuerySummary)
+scopedResolverWithClassSummary datatypes globals =
+  let index = buildClassReachIndex globals
+      resolve = scopedResolver datatypes globals
+   in \gamma ->
+        let scoped = resolve gamma
+         in \locals -> observeClassResolution (extendClassReachIndex locals index) (scoped locals)
+
+resolveDictionaryDetailedWithClassSummary :: DataEnv -> Map XTyVar XType -> [(EvidenceRole, XName, XType)] -> XType -> (Either EvidenceFailure XTerm, ClassQuerySummary)
+resolveDictionaryDetailedWithClassSummary datatypes gamma rows =
+  observeClassResolution (buildClassReachIndex rows) (resolveDictionaryDetailed datatypes gamma rows)
+
+resolveDictionaryWithClassSummary :: DataEnv -> Map XTyVar XType -> [(EvidenceRole, XName, XType)] -> XType -> (Either String XTerm, ClassQuerySummary)
+resolveDictionaryWithClassSummary datatypes gamma rows =
+  let resolve = resolveDictionaryDetailedWithClassSummary datatypes gamma rows
+   in \wanted -> case resolve wanted of
+        (result, summary) -> (mapLeft evidenceFailureMessage result, summary)
