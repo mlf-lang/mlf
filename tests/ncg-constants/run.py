@@ -44,6 +44,11 @@ def build(emlf, runtime, directory, stem):
     cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
     extra_libs = ['-lm'] if is_linux else (['-lm', '-lshell32'] if is_windows else [])
+    if stem == 'Projection':
+        if sys_name == 'Darwin':
+            extra_libs.append('-Wl,-stack_size,0x200000')
+        elif is_windows:
+            extra_libs.append('-Wl,--stack,2097152')
     subprocess.run([clang, *cflags, obj, runtime, *libs, *extra_libs, '-o', program], cwd=directory, check=True)
     return program, symbols, [*driver, '--run', source, '--']
 
@@ -56,7 +61,10 @@ def compare(program, interpreter, n, expected, stress=False):
     env = dict(os.environ, MLF_GC_VERIFY='2', MLF_NURSERY_MB='1')
     if stress:
         env['MLF_GC_STATS'] = '1'
-    result = subprocess.run([program, str(n), *(['50000'] if stress else [])], cwd=program.parent,
+    command = [program, str(n), *(['50000'] if stress else [])]
+    if program.name == 'Projection' and os.name == 'posix':
+        command = ['/bin/sh', '-c', 'ulimit -s 2048 && exec "$@"', 'projection', *command]
+    result = subprocess.run(command, cwd=program.parent,
                             capture_output=True, timeout=60, env=env)
     stats = re.search(rb'\bminor_gcs=[1-9]', result.stderr) if stress else not result.stderr
     if result.returncode or result.stdout != expected or not stats:
@@ -117,11 +125,11 @@ def exercise(emlf, runtime, directory):
     print('Integer delays, boxed values and unused failing expressions passed')
 
     program, symbols, interpreter = build(emlf, runtime, directory, 'Projection')
-    for offset in (0, 16):
-        if symbols.count(f'mlf.project.{offset}\n') != 1:
-            raise ValueError(('missing or duplicated field projection', offset))
-    compare(program, interpreter, 0, b'0\n3\n7\n')
-    compare(program, interpreter, 21, b'21\n24\n21\n')
+    projections = [line.split()[-1].removeprefix('_') for line in symbols.splitlines() if 'mlf.project' in line]
+    if projections != ['mlf.project']:
+        raise ValueError(('expected one shared projection callback', projections))
+    compare(program, interpreter, 0, b'0\n3\n7\n1\n1\n', stress=True)
+    compare(program, interpreter, 21, b'21\n24\n21\n22\n22\n', stress=True)
     print('Lazy record projections and multi-constructor fallback passed')
 
 
