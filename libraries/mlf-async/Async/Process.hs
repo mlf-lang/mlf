@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Async.Process (ProcessScope, ProcessHandle, AsyncError (..), ScopeOptions (..), ProcessSpec (..), Environment (..), ProcessOutcome (..), ProcessEvent (..), Wait (..), defaultOptions, command, withProcessScope, submit, poll, waitNext, awaitProcess, awaitWithin, cancel, requestCancel, cancelScope, errorCode, errorMessage, exitCode, cleanupError) where
+module Async.Process (ProcessScope, ProcessHandle, AsyncError (..), ScopeOptions (..), ProcessSpec (..), Environment (..), ProcessOutcome (..), ProcessEvent (..), Wait (..), defaultOptions, command, withProcessScope, submit, sameHandle, poll, waitNext, awaitProcess, awaitWithin, cancel, requestCancel, cancelScope, errorCode, errorMessage, exitCode, cleanupError) where
 
 import qualified Async.Process.Internal as I
 import qualified Bootstrap.Std as L
@@ -139,6 +139,11 @@ withProcessScope (ScopeOptions jobs pending retained) body =
                     Right _ -> Left cleanup
             )
       _ -> ioReturn invalid
+
+-- Compare the complete identity without exposing or constructing a handle.
+sameHandle :: ProcessHandle -> ProcessHandle -> Bool
+sameHandle (ProcessHandle scope generation slot) (ProcessHandle other epoch index) =
+  (eqString slot index && (eqString generation epoch && eqString scope other))
 
 handleFields :: ProcessHandle -> [String]
 handleFields (ProcessHandle scope generation slot) = [scope, generation, slot]

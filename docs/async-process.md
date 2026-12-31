@@ -22,6 +22,8 @@ Import `Async.Process` and `Bootstrap.Types`. Errors use the existing
 - `submit scope spec` copies the request and returns an opaque handle. It can
   launch immediately if capacity is available, or enqueue without blocking for
   a free process permit. Later requests need not be declared in advance.
+- `sameHandle a b` compares the complete scope, generation and slot without
+  exposing the fields. Equality gives no permission to use a closed handle.
 - `poll scope` returns the next event if one is available.
 - `waitNext scope wait` waits for and consumes one completion event.
 - `awaitProcess scope handle` waits for one outcome. Repeated await returns the
