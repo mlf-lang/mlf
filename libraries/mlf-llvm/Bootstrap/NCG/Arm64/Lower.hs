@@ -519,6 +519,9 @@ scaledAccess env ranges ops = case ranges of
               then case (place env base, place env index, place env v) of
                 (Register b@(X _), Register i@(X _), Register r@(X _)) ->
                   if word32 v == (w /= 64) then Just (make w (view v r) b i) else Nothing
+                (Register b@(X _), Register i@(X _), Register r@(D _)) -> case v of
+                  VFloat _ -> if w == 64 then Just (make w r b i) else Nothing
+                  _ -> Nothing
                 _ -> Nothing
               else Nothing
        in case mem of

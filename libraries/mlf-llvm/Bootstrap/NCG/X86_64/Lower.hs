@@ -1309,6 +1309,9 @@ scaledAccess env live ops = case ops of
             then case (place env base, place env index, place env v) of
               (Register b@(R _), Register i@(R n), Register r@(R _)) ->
                 if n /= 4 && word32 v == (w /= 64) then Just (make w (view v r) b i) else Nothing
+              (Register b@(R _), Register i@(R n), Register r@(XMM _)) -> case v of
+                VFloat _ -> if w == 64 && n /= 4 then Just (make w r b i) else Nothing
+                _ -> Nothing
               _ -> Nothing
             else Nothing
      in case mem of

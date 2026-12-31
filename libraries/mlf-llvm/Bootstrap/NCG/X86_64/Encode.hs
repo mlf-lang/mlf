@@ -504,7 +504,7 @@ extendReg op2 byteSrc d s =
         "invalid sign/zero-extend registers"
         (encRex3 (rexByte (isR d) dn 0 sn force) 0x0f op2 (modRM 3 dn sn))
 
--- Natural-scale GP transfers. REX.X distinguishes R12 from the no-index
+-- Natural-scale GP and MOVSD transfers. REX.X distinguishes R12 from the no-index
 -- sentinel. idxTailPacked supplies the required zero disp8 for RBP/R13.
 encodeIndexed :: Bool -> Int -> X64Reg -> X64Reg -> X64Reg -> Either String Encoded
 encodeIndexed load bits r base idx =
@@ -512,19 +512,24 @@ encodeIndexed load bits r base idx =
       bn = regIndex base
       ix = regIndex idx
       ss = scaleBits (quotInt bits 8)
-      valid = if bits == 64 then isR r else (bits == 8 || bits == 16 || bits == 32) && isE r
+      valid = if bits == 64 then isR r || isFP r else (bits == 8 || bits == 16 || bits == 32) && isE r
       force = if load then False else bits == 8 && rn >= 4 && rn <= 7
-      rex = rexByte (bits == 64) rn ix bn force
+      rex = rexByte (isR r) rn ix bn force
       prefix = if rex == 0 then 0 else 1
       bytes n op = idxTailPacked n op rn bn ix ss 0
       single op = encIdxMemPacked rex op rn bn ix ss 0
-      emit =
+      gp =
         if load
           then if bits >= 32 then single 0x8b else bytes (2 + prefix) (orInt rex (shiftLInt (if bits == 8 then 0xb60f else 0xb70f) (prefix * 8)))
           else
             if bits == 16
               then bytes (2 + prefix) (0x66 + rex * 256 + shiftLInt 0x89 ((prefix + 1) * 8))
               else single (if bits == 8 then 0x88 else 0x89)
+      -- F2 precedes the optional REX.RXB byte. MOVSD never needs REX.W.
+      emit =
+        if isFP r
+          then bytes (3 + prefix) (0xf2 + rex * 256 + shiftLInt (if load then 0x100f else 0x110f) ((prefix + 1) * 8))
+          else gp
    in checked (valid && isR base && isR idx && ix /= 4) "invalid scaled memory operand" emit
 
 encodeLoad :: Int -> X64Reg -> X64Reg -> Int -> Either String Encoded

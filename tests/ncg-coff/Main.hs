@@ -373,12 +373,12 @@ negativeChecks = do
       res <- COFF.objectBytes badSliceObj
       assertLeft "oversized code slice" res
 
--- Keep this object in memory. The only instruction before the call is
--- MOV RAX,[R13+R12*8+0], including the mandatory zero displacement.
-indexedText :: IO ()
-indexedText = case Encode.encodeBytes (X.XLoadIdx 64 X.rax X.r13 X.r12) 0 of
+-- The only instruction before the call uses [R13+R12*8+0]. Both MOV and
+-- MOVSD need the zero displacement; MOVSD also has F2 and a two-byte opcode.
+indexedText :: X.X64Reg -> Int -> Int -> IO ()
+indexedText dst wantFirst wantRel = case Encode.encodeBytes (X.XLoadIdx 64 dst X.r13 X.r12) 0 of
   Left err -> panic err
-  Right code -> case COFF.addFunctionBytes "scaled" Local (L.append code [0xe8, 0, 0, 0, 0, 0xc3]) [(6, "callee", COFF.RelRel32)] COFF.emptyObject of
+  Right code -> case COFF.addFunctionBytes "scaled" Local (L.append code [0xe8, 0, 0, 0, 0, 0xc3]) [(L.length code + 1, "callee", COFF.RelRel32)] COFF.emptyObject of
     Left err -> panic err
     Right obj -> do
       result <- COFF.objectBytes obj
@@ -388,15 +388,16 @@ indexedText = case Encode.encodeBytes (X.XLoadIdx 64 X.rax X.r13 X.r12) 0 of
           text <- readWordLE bytes 40
           rel <- readWordLE bytes 44
           first <- readWordLE bytes text
-          last <- readHalfLE bytes (text + 4)
+          last <- readHalfLE bytes (text + wantRel - 2)
           offset <- readWordLE bytes rel
-          assertEq "indexed load" 0xe5448b4b first
+          assertEq "indexed load" wantFirst first
           assertEq "displacement and call" 0xe800 last
-          assertEq "relocation after SIB" 6 offset
+          assertEq "relocation after SIB" wantRel offset
 
 main :: IO ()
 main = do
-  indexedText
+  indexedText X.rax 0xe5448b4b 6
+  indexedText (X.XMM 8) 0x100f47f2 8
   negativeChecks
   -- 1. Normal object with .text/.rdata/.data, all 4 reloc kinds, exact-8/long and UTF-8 8/9-byte boundary names.
   assertEq "utf8Name8 char length" 5 (stringLength utf8Name8)
