@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_C = ROOT / "runtime/mlf_runtime.c"
 RUNTIME_SPLIT_FILES = (
     "runtime/mlf_runtime_internal.h",
+    "runtime/mlf_reactor.h",
     "runtime/mlf_runtime_core.c",
     "runtime/mlf_runtime_sys.c",
     "runtime/mlf_runtime_sys_stub.c",
