@@ -11,7 +11,7 @@ module MLF.Primitive
   , ioReturn, ioBind, putStr, putStrLn, getLine, printInt, concatString, concatStringList, packStringFields
   , showInt, addInt, subInt, eqInt, ltInt, eqString, ifThenElse
   , mulInt, quotInt, remInt, readInt, addDouble, subDouble, mulDouble
-  , divDouble, sqrtDouble, eqDouble, ltDouble, intToDouble, formatDouble, newIntArray
+  , divDouble, sqrtDouble, sinDouble, cosDouble, atan2Double, expDouble, eqDouble, ltDouble, intToDouble, formatDouble, newIntArray
   , readIntArray, writeIntArray, lengthIntArray, newDoubleArray, readDoubleArray, writeDoubleArray, lengthDoubleArray
   , newByteArray, readByteArray, writeByteArray, lengthByteArray, byteArrayFromString, putBytes, getByteLine
   , newIntTable, readIntTable, writeIntTable, andInt, stringLength, stringUtf8Length, stringCodeAt, stringSlice
@@ -24,6 +24,8 @@ module MLF.Primitive
   , byteBufPutVarInt, byteBufPutUtf8, byteBufPutSlice
   , byteBufLengthOrError, byteBufFinishOrError, byteBufAbort
   , writeByteBufOrError, copyByteArraySliceOrError
+  , gpuQuote, gpuDeviceNewOrError, gpuBufferOrError, gpuTextureOrError
+  , gpuPipelineOrError, gpuSubmitGraphOrError, gpuReleaseOrError, decodeImageRgbaOrError
   , readFile, writeFile, fileExists, canonicalPath, getArgCount, getArg, putErr
   , exitWith, getExecutablePath, getContents, stReturn, stBind, runST, stToIO, newSTArray
   , readSTArray, writeSTArray, lengthSTArray, freezeSTArray, getEnv, setEnv, unsetEnv, runProcess
@@ -144,6 +146,18 @@ divDouble = Base.v_divDouble
 
 sqrtDouble :: Double -> Double
 sqrtDouble = Base.v_sqrtDouble
+
+sinDouble :: Double -> Double
+sinDouble = Base.v_sinDouble
+
+cosDouble :: Double -> Double
+cosDouble = Base.v_cosDouble
+
+atan2Double :: Double -> Double -> Double
+atan2Double = Base.v_atan2Double
+
+expDouble :: Double -> Double
+expDouble = Base.v_expDouble
 
 eqDouble :: Double -> Double -> Bool
 eqDouble = Base.v_eqDouble
@@ -346,6 +360,30 @@ writeByteBufOrError = IO.v_writeByteBufOrError
 -- Never write to an array already published as immutable.
 copyByteArraySliceOrError :: (ByteArray, Int) -> (ByteArray, Int) -> Int -> IO String
 copyByteArraySliceOrError = IO.v_copyByteArraySliceOrError
+
+gpuQuote :: forall a. String -> String -> a -> String
+gpuQuote = Base.v_gpuQuote
+
+gpuDeviceNewOrError :: Int -> IO (String, Int)
+gpuDeviceNewOrError = IO.v_gpuDeviceNewOrError
+
+gpuBufferOrError :: (Int, Int) -> (ByteArray, Int) -> Int -> IO (String, Int)
+gpuBufferOrError = IO.v_gpuBufferOrError
+
+gpuTextureOrError :: (Int, Int) -> ((Int, Int), (Int, Int)) -> (ByteArray, Int) -> IO (String, Int)
+gpuTextureOrError = IO.v_gpuTextureOrError
+
+gpuPipelineOrError :: Int -> String -> String -> IO (String, Int)
+gpuPipelineOrError = IO.v_gpuPipelineOrError
+
+gpuSubmitGraphOrError :: Int -> ByteArray -> Int -> IO (String, Double)
+gpuSubmitGraphOrError = IO.v_gpuSubmitGraphOrError
+
+gpuReleaseOrError :: Int -> Int -> IO String
+gpuReleaseOrError = IO.v_gpuReleaseOrError
+
+decodeImageRgbaOrError :: (ByteArray, (Int, Int)) -> Int -> IO (String, ((Int, Int), ByteArray))
+decodeImageRgbaOrError = IO.v_decodeImageRgbaOrError
 
 readFile :: String -> IO String
 readFile = IO.v_readFile

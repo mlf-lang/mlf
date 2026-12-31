@@ -676,6 +676,7 @@ bigIntegerDivide f a b = do
 isAction primitive =
   let n = P.primitiveCode primitive
    in ( (n >= 137 && n <= 157)
+          || (n >= 163 && n <= 169)
           || (n == 134)
           || (n == 133)
           || ( ((n == 129) || (n == 131))
@@ -797,6 +798,11 @@ primitiveResult ds primitive arguments =
                 PMulDouble -> double2 mulDouble a b
                 PDivDouble -> double2 divDouble a b
                 PSqrtDouble -> mapEither (\n -> RDouble (sqrtDouble n)) (floating a)
+                PSinDouble -> mapEither (\n -> RDouble (sinDouble n)) (floating a)
+                PCosDouble -> mapEither (\n -> RDouble (cosDouble n)) (floating a)
+                PAtan2Double -> double2 atan2Double a b
+                PExpDouble -> mapEither (\n -> RDouble (expDouble n)) (floating a)
+                PGpuQuote -> Left "gpuQuote requires emlf compile-time kernel splice; use ShaderM for dual-host kernels"
                 PEqDouble -> doubleCompare eqDouble a b
                 PLtDouble -> doubleCompare ltDouble a b
                 PIntToDouble -> mapEither (\n -> RDouble (intToDouble n)) (integer a)
@@ -1443,6 +1449,20 @@ perform args ds primitive arguments =
                       checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (writeByteBufOrError x y) RString)
                     PCopyByteArraySliceOrError ->
                       checkedIO (do x <- bytePair byteArray integer a; y <- bytePair byteArray integer b; z <- integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (copyByteArraySliceOrError x y z) RString)
+                    PGpuDeviceNewOrError ->
+                      checkedIO (integer a) (\x -> wrapIO (gpuDeviceNewOrError x) (byteResult RString RInteger))
+                    PGpuBufferOrError ->
+                      checkedIO (do x <- bytePair integer integer a; y <- bytePair byteArray integer b; z <- integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (gpuBufferOrError x y z) (byteResult RString RInteger))
+                    PGpuTextureOrError ->
+                      checkedIO (do x <- bytePair integer integer a; y <- bytePair (bytePair integer integer) (bytePair integer integer) b; z <- bytePair byteArray integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (gpuTextureOrError x y z) (byteResult RString RInteger))
+                    PGpuPipelineOrError ->
+                      checkedIO (do x <- integer a; y <- string b; z <- string c; Right (x, y, z)) (\(x, y, z) -> wrapIO (gpuPipelineOrError x y z) (byteResult RString RInteger))
+                    PGpuSubmitGraphOrError ->
+                      checkedIO (do x <- integer a; y <- byteArray b; z <- integer c; Right (x, y, z)) (\(x, y, z) -> wrapIO (gpuSubmitGraphOrError x y z) (byteResult RString RDouble))
+                    PGpuReleaseOrError ->
+                      checkedIO (do x <- integer a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (gpuReleaseOrError x y) RString)
+                    PDecodeImageRgbaOrError ->
+                      checkedIO (do x <- bytePair byteArray (bytePair integer integer) a; y <- integer b; Right (x, y)) (\(x, y) -> wrapIO (decodeImageRgbaOrError x y) (byteResult RString (byteResult (byteResult RInteger RInteger) RByteArray)))
                     PByteArrayCRC32 ->
                       checkedIO
                         (byteArray a)

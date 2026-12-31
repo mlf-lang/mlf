@@ -2,7 +2,7 @@
   "format": 1,
   "source_syntax": "shared-haskell-v1",
   "frontend_semantics": "mlf-frontend/shared-haskell-v1/22",
-  "primitive_abi": "mlf-primitive-158-v14",
+  "primitive_abi": "mlf-primitive-170-v15",
   "source_roots": [
     "libraries/mlf-artifacts",
     "libraries/mlf-async",
@@ -439,6 +439,21 @@
     {
       "module": "Bootstrap.Native.Scalar",
       "path": "libraries/mlf-llvm/Bootstrap/Native/Scalar.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.KernelIR",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/KernelIR.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NCG.Metal",
+      "path": "libraries/mlf-llvm/Bootstrap/NCG/Metal.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.Native.ShaderDSL",
+      "path": "libraries/mlf-llvm/Bootstrap/Native/ShaderDSL.hs",
       "role": "implementation"
     },
     {
@@ -937,6 +952,11 @@
       "role": "implementation"
     },
     {
+      "module": "MLF.GPU.RenderGraph",
+      "path": "libraries/mlf-llvm/MLF/GPU/RenderGraph.hs",
+      "role": "implementation"
+    },
+    {
       "module": "MLF.CrateNativeCommand",
       "path": "bootstrap/MLF/CrateNativeCommand.hs",
       "role": "implementation"
@@ -1313,5 +1333,5 @@
     "host/ghc/app/source-smoke/Main.hs",
     "host/ghc/app/builtin-prelude/Main.hs"
   ],
-  "builtin_interface": "mlf-primitive/shared-haskell-v1/21"
+  "builtin_interface": "mlf-primitive/shared-haskell-v1/22"
 }

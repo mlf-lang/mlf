@@ -532,6 +532,92 @@ v_copyByteArraySliceOrError dst src count = do
   withByteStorage ds $ \d -> withByteStorage ss $ \s ->
     byteMessage (c_copySlice d (fromIntegral dn) i s (fromIntegral sn) j n)
 
+foreign import ccall safe "mlf_gpu_device_new" c_gpuDeviceNew :: Int64 -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_gpu_buffer" c_gpuBuffer :: Int64 -> Int64 -> Ptr Word8 -> CSize -> Int64 -> Int64 -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_gpu_texture" c_gpuTexture :: Int64 -> Int64 -> Int64 -> Int64 -> Int64 -> Int64 -> Ptr Word8 -> CSize -> Int64 -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_gpu_pipeline" c_gpuPipeline :: Int64 -> CString -> CSize -> CString -> CSize -> Ptr Int64 -> IO CString
+foreign import ccall safe "mlf_gpu_submit_graph" c_gpuSubmitGraph :: Int64 -> Ptr Word8 -> CSize -> Int64 -> Ptr CDouble -> IO CString
+foreign import ccall safe "mlf_gpu_release" c_gpuRelease :: Int64 -> Int64 -> IO CString
+foreign import ccall safe "mlf_gpu_decode_image_rgba" c_gpuDecodeImage :: Ptr Word8 -> CSize -> Int64 -> Int64 -> Int64 -> Ptr Int64 -> Ptr Int64 -> Ptr (Ptr Word8) -> Ptr CSize -> IO CString
+
+v_gpuDeviceNewOrError :: Int -> IO (String,Int)
+v_gpuDeviceNewOrError flags = do
+  f <- evaluate flags
+  mask_ $ byteNumber (c_gpuDeviceNew f)
+
+v_gpuBufferOrError :: (Int,Int) -> (ByteArray,Int) -> Int -> IO (String,Int)
+v_gpuBufferOrError devSlot arrOff byteLen = do
+  (dev0,slot0) <- evaluate devSlot
+  dev <- evaluate dev0
+  slot <- evaluate slot0
+  (arr0,off0) <- evaluate arrOff
+  ByteArray sz storage <- evaluate arr0
+  off <- evaluate off0
+  blen <- evaluate byteLen
+  withByteStorage storage $ \ptr ->
+    mask_ $ byteNumber (c_gpuBuffer dev slot ptr (fromIntegral sz) off blen)
+
+v_gpuTextureOrError :: (Int,Int) -> ((Int,Int),(Int,Int)) -> (ByteArray,Int) -> IO (String,Int)
+v_gpuTextureOrError devSlot dimsFmt arrOff = do
+  (dev0,slot0) <- evaluate devSlot
+  dev <- evaluate dev0
+  slot <- evaluate slot0
+  (wh0,df0) <- evaluate dimsFmt
+  (w0,h0) <- evaluate wh0
+  w <- evaluate w0
+  h <- evaluate h0
+  (d0,fmt0) <- evaluate df0
+  d <- evaluate d0
+  fmt <- evaluate fmt0
+  (arr0,off0) <- evaluate arrOff
+  ByteArray sz storage <- evaluate arr0
+  off <- evaluate off0
+  withByteStorage storage $ \ptr ->
+    mask_ $ byteNumber (c_gpuTexture dev slot w h d fmt ptr (fromIntegral sz) off)
+
+v_gpuPipelineOrError :: Int -> String -> String -> IO (String,Int)
+v_gpuPipelineOrError devHandle mslSrc entryName = do
+  dev <- evaluate devHandle
+  B.useAsCStringLen (utf8 mslSrc) $ \(pMsl,nMsl) ->
+    B.useAsCStringLen (utf8 entryName) $ \(pEnt,nEnt) ->
+      mask_ $ byteNumber (c_gpuPipeline dev pMsl (fromIntegral nMsl) pEnt (fromIntegral nEnt))
+
+v_gpuSubmitGraphOrError :: Int -> ByteArray -> Int -> IO (String,Double)
+v_gpuSubmitGraphOrError devHandle cmdArr cmdLen = do
+  dev <- evaluate devHandle
+  ByteArray sz storage <- evaluate cmdArr
+  clen <- evaluate cmdLen
+  withByteStorage storage $ \ptr ->
+    alloca $ \outMs -> mask_ $ do
+      msg <- byteMessage (c_gpuSubmitGraph dev ptr (fromIntegral sz) clen outMs)
+      ms <- peek outMs
+      pure (msg, realToFrac ms)
+
+v_gpuReleaseOrError :: Int -> Int -> IO String
+v_gpuReleaseOrError devHandle target = do
+  dev <- evaluate devHandle
+  tgt <- evaluate target
+  byteMessage (c_gpuRelease dev tgt)
+
+v_decodeImageRgbaOrError :: (ByteArray,(Int,Int)) -> Int -> IO (String,((Int,Int),ByteArray))
+v_decodeImageRgbaOrError slice fmtArg = do
+  (arr0,range0) <- evaluate slice
+  ByteArray sz storage <- evaluate arr0
+  (off0,len0) <- evaluate range0
+  off <- evaluate off0
+  blen <- evaluate len0
+  fmt <- evaluate fmtArg
+  withByteStorage storage $ \ptr ->
+    alloca $ \outW -> alloca $ \outH -> alloca $ \outPix -> alloca $ \outBytes -> mask_ $ do
+      err <- c_gpuDecodeImage ptr (fromIntegral sz) off blen fmt outW outH outPix outBytes
+      bracket (peek outPix) free $ \pix -> do
+        msg <- byteMessage (pure err)
+        w <- peek outW
+        h <- peek outH
+        nbytes <- peek outBytes
+        decoded <- if pix == nullPtr then bytesArray B.empty else copyByteArray pix (fromIntegral nbytes)
+        pure (msg, ((w, h), decoded))
+
 foreign import ccall safe "mlf_ghc_byte_array_digest" c_byteArrayDigest :: Ptr Word8 -> CSize -> CString -> IO ()
 foreign import ccall safe "mlf_ghc_byte_array_equal" c_byteArrayEqual :: Ptr Word8 -> Ptr Word8 -> CSize -> IO CInt
 -- Borrow both pinned owners without copying. The IO boundary preserves

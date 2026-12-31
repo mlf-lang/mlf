@@ -448,6 +448,10 @@ isDoubleOperandPrim p =
     PEqDouble -> True
     PLtDouble -> True
     PSqrtDouble -> True
+    PSinDouble -> True
+    PCosDouble -> True
+    PAtan2Double -> True
+    PExpDouble -> True
     PDoubleToBits -> True
     _ -> False
 

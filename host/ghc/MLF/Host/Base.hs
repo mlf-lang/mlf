@@ -13,6 +13,7 @@ module MLF.Host.Base
   , v_intToInteger, v_integerToInt, v_addInteger, v_subInteger, v_mulInteger
   , v_quotInteger, v_remInteger, v_eqInteger, v_ltInteger, v_showInteger, v_readInteger, v_integerToDouble
   , v_addDouble, v_subDouble, v_mulDouble, v_divDouble, v_sqrtDouble
+  , v_sinDouble, v_cosDouble, v_atan2Double, v_expDouble, v_gpuQuote
   , v_eqDouble, v_ltDouble, v_intToDouble, v_doubleToBits, v_doubleFromBits
   , v_concatString, v_concatStringList, v_packStringFields, v_eqString, v_compareString, v_stringLength, v_stringCodeAt
   , v_stringUtf8Length, v_stringSlice, v_stringFromCode, v_showInt, v_readInt, v_readDouble, v_formatDouble
@@ -260,6 +261,14 @@ v_mulDouble = strict2 (*)
 v_divDouble = strict2 (/)
 v_sqrtDouble :: Double -> Double
 v_sqrtDouble = sqrt
+v_sinDouble, v_cosDouble, v_expDouble :: Double -> Double
+v_sinDouble = sin
+v_cosDouble = cos
+v_expDouble = exp
+v_atan2Double :: Double -> Double -> Double
+v_atan2Double = strict2 atan2
+v_gpuQuote :: String -> String -> a -> String
+v_gpuQuote _ _ _ = failure "gpuQuote requires emlf compile-time kernel splice; use ShaderM for dual-host kernels"
 v_eqDouble, v_ltDouble :: Double -> Double -> Bool
 v_eqDouble = strict2 (==)
 v_ltDouble = strict2 (<)

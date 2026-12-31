@@ -78,7 +78,7 @@ primitiveCall dest p values =
   let code = P.primitiveCode p
       arity = P.primitiveArity p
       args = L.map (\v -> (LGc, v)) values
-   in if (code < 0) || (code > 157) || (arity > 3) || (arity < 0)
+   in if (code < 0) || (code > 169) || (arity > 3) || (arity < 0)
         then Left ("unsupported native primitive " ++ P.primitiveName p)
         else
           if L.length values == arity

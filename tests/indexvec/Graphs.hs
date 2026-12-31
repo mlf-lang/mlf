@@ -90,6 +90,7 @@ import qualified OptimizationFrontend
 import qualified OptimizationInference
 import qualified NativeEntry
 import qualified NativeDominance
+import qualified NativeMetalKernel
 import qualified NativePrepare
 import qualified OptimizationLLVM
 import qualified OptimizationMetadata
@@ -8766,6 +8767,7 @@ main = do
   OptimizationInference.run
   NativeEntry.run
   NativeDominance.run
+  NativeMetalKernel.run
   NativePrepare.run
   OptimizationLLVM.run
   encoderListChecks

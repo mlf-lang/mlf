@@ -2831,10 +2831,20 @@ evaluateDouble scope expr =
               PSubDouble -> do x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y
               PMulDouble -> do x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y
               PDivDouble -> do x <- evaluateDouble scope a; y <- evaluateDouble scope b; doubleArithUnboxed p x y
+              PAtan2Double -> do x <- evaluateDouble scope a; y <- evaluateDouble scope b; result ("call double @mlf_atan2(double " ++ (x ++ (", double " ++ (y ++ ")"))))
               _ -> do val <- evaluate scope expr; unboxDoublePtr val
           (IR.CPrim PSqrtDouble, [a]) -> do
             x <- evaluateDouble scope a
             result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")"))
+          (IR.CPrim PSinDouble, [a]) -> do
+            x <- evaluateDouble scope a
+            result ("call double @mlf_sin(double " ++ (x ++ ")"))
+          (IR.CPrim PCosDouble, [a]) -> do
+            x <- evaluateDouble scope a
+            result ("call double @mlf_cos(double " ++ (x ++ ")"))
+          (IR.CPrim PExpDouble, [a]) -> do
+            x <- evaluateDouble scope a
+            result ("call double @mlf_exp(double " ++ (x ++ ")"))
           (IR.CPrim PIntToDouble, [a]) -> do
             x <- evaluate scope a
             intToDoubleUnboxed x
@@ -8348,12 +8358,16 @@ primitiveApplication scope p args =
           PSubDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r
           PMulDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r
           PDivDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- doubleArithUnboxed p x y; boxDoubleVal r
+          PAtan2Double -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; r <- result ("call double @mlf_atan2(double " ++ (x ++ (", double " ++ (y ++ ")")))); boxDoubleVal r
           PEqDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y
           PLtDouble -> do x <- evaluateDouble scope argA; y <- evaluateDouble scope argB; doubleCompareUnboxed p x y
           _ -> wordChain scope p argA argB (primitiveApplicationBoxed inline scope p args)
       (True, [argA]) ->
         case p of
           PSqrtDouble -> do x <- evaluateDouble scope argA; r <- result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")")); boxDoubleVal r
+          PSinDouble -> do x <- evaluateDouble scope argA; r <- result ("call double @mlf_sin(double " ++ (x ++ ")")); boxDoubleVal r
+          PCosDouble -> do x <- evaluateDouble scope argA; r <- result ("call double @mlf_cos(double " ++ (x ++ ")")); boxDoubleVal r
+          PExpDouble -> do x <- evaluateDouble scope argA; r <- result ("call double @mlf_exp(double " ++ (x ++ ")")); boxDoubleVal r
           PIntToDouble -> do x <- evaluate scope argA; r <- intToDoubleUnboxed x; boxDoubleVal r
           _ -> primitiveApplicationBoxed inline scope p args
       _ -> primitiveApplicationBoxed inline scope p args
@@ -8385,6 +8399,11 @@ primitiveApplicationBoxed inline scope p args =
             PSubDouble -> doubleOperation p a b
             PMulDouble -> doubleOperation p a b
             PDivDouble -> doubleOperation p a b
+            PAtan2Double -> do
+              x <- loadWhnfAt "double" a 8
+              y <- loadWhnfAt "double" b 8
+              n <- result ("call double @mlf_atan2(double " ++ (x ++ (", double " ++ (y ++ ")"))))
+              call "@mlf_double" (args1 ("double " ++ n))
             PEqDouble -> doubleOperation p a b
             PLtDouble -> doubleOperation p a b
             PEqString -> callPrivateHelper "@mlf.eq.string" (args2 (pointer a) (pointer b))
@@ -8414,6 +8433,21 @@ primitiveApplicationBoxed inline scope p args =
               do
                 x <- loadWhnfAt "double" a 8
                 n <- result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")"))
+                call "@mlf_double" (args1 ("double " ++ n))
+            PSinDouble ->
+              do
+                x <- loadWhnfAt "double" a 8
+                n <- result ("call double @mlf_sin(double " ++ (x ++ ")"))
+                call "@mlf_double" (args1 ("double " ++ n))
+            PCosDouble ->
+              do
+                x <- loadWhnfAt "double" a 8
+                n <- result ("call double @mlf_cos(double " ++ (x ++ ")"))
+                call "@mlf_double" (args1 ("double " ++ n))
+            PExpDouble ->
+              do
+                x <- loadWhnfAt "double" a 8
+                n <- result ("call double @mlf_exp(double " ++ (x ++ ")"))
                 call "@mlf_double" (args1 ("double " ++ n))
             _ -> primitiveCall p values
         _ -> primitiveCall p values
@@ -8903,6 +8937,10 @@ runtimeBaseDeclarations =
     "declare dso_local ptr @mlf_double(double)",
     "declare double @llvm.sqrt.f64(double)",
     "declare dso_local double @mlf_int_to_double(ptr)",
+    "declare dso_local double @mlf_sin(double)",
+    "declare dso_local double @mlf_cos(double)",
+    "declare dso_local double @mlf_atan2(double, double)",
+    "declare dso_local double @mlf_exp(double)",
     "declare dso_local ptr @mlf_read_int_table(ptr, ptr)",
     "declare dso_local ptr @mlf_write_int_table(ptr, ptr, ptr)",
     "declare dso_local ptr @mlf_add_int_table(ptr, ptr, ptr)",

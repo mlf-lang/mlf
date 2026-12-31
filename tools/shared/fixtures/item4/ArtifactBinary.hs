@@ -506,7 +506,19 @@ constructorTests = sequence [
   checkCase "PByteBufFinishOrError" A.toPrimitive A.fromPrimitive T.PByteBufFinishOrError (W.VNode 32 [W.VInt 154]),
   checkCase "PByteBufAbort" A.toPrimitive A.fromPrimitive T.PByteBufAbort (W.VNode 32 [W.VInt 155]),
   checkCase "PWriteByteBufOrError" A.toPrimitive A.fromPrimitive T.PWriteByteBufOrError (W.VNode 32 [W.VInt 156]),
-  checkCase "PCopyByteArraySliceOrError" A.toPrimitive A.fromPrimitive T.PCopyByteArraySliceOrError (W.VNode 32 [W.VInt 157])
+  checkCase "PCopyByteArraySliceOrError" A.toPrimitive A.fromPrimitive T.PCopyByteArraySliceOrError (W.VNode 32 [W.VInt 157]),
+  checkCase "PSinDouble" A.toPrimitive A.fromPrimitive T.PSinDouble (W.VNode 32 [W.VInt 158]),
+  checkCase "PCosDouble" A.toPrimitive A.fromPrimitive T.PCosDouble (W.VNode 32 [W.VInt 159]),
+  checkCase "PAtan2Double" A.toPrimitive A.fromPrimitive T.PAtan2Double (W.VNode 32 [W.VInt 160]),
+  checkCase "PExpDouble" A.toPrimitive A.fromPrimitive T.PExpDouble (W.VNode 32 [W.VInt 161]),
+  checkCase "PGpuQuote" A.toPrimitive A.fromPrimitive T.PGpuQuote (W.VNode 32 [W.VInt 162]),
+  checkCase "PGpuDeviceNewOrError" A.toPrimitive A.fromPrimitive T.PGpuDeviceNewOrError (W.VNode 32 [W.VInt 163]),
+  checkCase "PGpuBufferOrError" A.toPrimitive A.fromPrimitive T.PGpuBufferOrError (W.VNode 32 [W.VInt 164]),
+  checkCase "PGpuTextureOrError" A.toPrimitive A.fromPrimitive T.PGpuTextureOrError (W.VNode 32 [W.VInt 165]),
+  checkCase "PGpuPipelineOrError" A.toPrimitive A.fromPrimitive T.PGpuPipelineOrError (W.VNode 32 [W.VInt 166]),
+  checkCase "PGpuSubmitGraphOrError" A.toPrimitive A.fromPrimitive T.PGpuSubmitGraphOrError (W.VNode 32 [W.VInt 167]),
+  checkCase "PGpuReleaseOrError" A.toPrimitive A.fromPrimitive T.PGpuReleaseOrError (W.VNode 32 [W.VInt 168]),
+  checkCase "PDecodeImageRgbaOrError" A.toPrimitive A.fromPrimitive T.PDecodeImageRgbaOrError (W.VNode 32 [W.VInt 169])
   ]
 
 graphChecks = [
@@ -823,7 +835,19 @@ graphChecks = [
   \g root -> checkGraph "PByteBufFinishOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 154]),
   \g root -> checkGraph "PByteBufAbort" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 155]),
   \g root -> checkGraph "PWriteByteBufOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 156]),
-  \g root -> checkGraph "PCopyByteArraySliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 157])
+  \g root -> checkGraph "PCopyByteArraySliceOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 157]),
+  \g root -> checkGraph "PSinDouble" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 158]),
+  \g root -> checkGraph "PCosDouble" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 159]),
+  \g root -> checkGraph "PAtan2Double" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 160]),
+  \g root -> checkGraph "PExpDouble" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 161]),
+  \g root -> checkGraph "PGpuQuote" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 162]),
+  \g root -> checkGraph "PGpuDeviceNewOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 163]),
+  \g root -> checkGraph "PGpuBufferOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 164]),
+  \g root -> checkGraph "PGpuTextureOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 165]),
+  \g root -> checkGraph "PGpuPipelineOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 166]),
+  \g root -> checkGraph "PGpuSubmitGraphOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 167]),
+  \g root -> checkGraph "PGpuReleaseOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 168]),
+  \g root -> checkGraph "PDecodeImageRgbaOrError" A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt 169])
   ]
 
 checkGraph label encode decode graph root expected = do
@@ -955,7 +979,7 @@ semanticEdges directory = do
     need "IEEE exact signed bits; not numeric equality" (P.doubleToBits value == bits && same (A.toDouble value) (W.VBits bits))
     term <- expect "IEEE term decode" (A.fromXTerm (W.VNode 78 [W.VBits bits]))
     case term of T.XDoubleTerm d -> need "IEEE term exact" (P.doubleToBits d == bits); _ -> error "IEEE wrong constructor"
-  forM_ [-1,158,2147483647] $ \code -> do
+  forM_ [-1,170,2147483647] $ \code -> do
     let value=W.VNode 32 [W.VInt code]
     reject "unknown primitive ABI code" (A.fromPrimitive value)
     bytes <- W.encode W.defaultLimits 7 [value] >>= expect "unknown primitive is valid wire"

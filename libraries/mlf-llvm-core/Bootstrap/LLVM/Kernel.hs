@@ -46,6 +46,10 @@ safeScalarPrimitive p =
     PMulDouble -> True
     PDivDouble -> True
     PSqrtDouble -> True
+    PSinDouble -> True
+    PCosDouble -> True
+    PAtan2Double -> True
+    PExpDouble -> True
     PEqDouble -> True
     PLtDouble -> True
     PIntToDouble -> True

@@ -227,6 +227,13 @@ immediatePrimitiveArgStrictness ctx p =
         PByteBufAbort -> Just [True]
         PWriteByteBufOrError -> Just [True, True]
         PCopyByteArraySliceOrError -> Just [True, False, False]
+        PGpuDeviceNewOrError -> Just [True]
+        PGpuBufferOrError -> Just [True, True, True]
+        PGpuTextureOrError -> Just [True, True, True]
+        PGpuPipelineOrError -> Just [True, True, True]
+        PGpuSubmitGraphOrError -> Just [True, True, True]
+        PGpuReleaseOrError -> Just [True, True]
+        PDecodeImageRgbaOrError -> Just [True, True]
         _ -> Nothing
 
 -- Context-aware ordered entry demand over unified CoreExpr. Preserves exact

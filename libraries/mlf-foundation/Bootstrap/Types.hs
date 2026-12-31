@@ -205,7 +205,19 @@ module Bootstrap.Types where {
     PByteBufFinishOrError |
     PByteBufAbort |
     PWriteByteBufOrError |
-    PCopyByteArraySliceOrError;
+    PCopyByteArraySliceOrError |
+    PSinDouble |
+    PCosDouble |
+    PAtan2Double |
+    PExpDouble |
+    PGpuQuote |
+    PGpuDeviceNewOrError |
+    PGpuBufferOrError |
+    PGpuTextureOrError |
+    PGpuPipelineOrError |
+    PGpuSubmitGraphOrError |
+    PGpuReleaseOrError |
+    PDecodeImageRgbaOrError;
   data SType =
     STVar String |
     SBottom |

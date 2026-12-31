@@ -43,7 +43,7 @@ metadata = do
   assert (case Metadata.lookupTargetPrimitive "concatStringList" of
     Just PConcatStringList -> True
     _ -> False) "primitive lookup"
-  assert (S.eqList eqInt (S.map Metadata.primitiveCode Metadata.allPrimitives) (S.range 0 157))
+  assert (S.eqList eqInt (S.map Metadata.primitiveCode Metadata.allPrimitives) (S.range 0 169))
     "append-only opcode inventory"
 
 literals :: String -> IO ()

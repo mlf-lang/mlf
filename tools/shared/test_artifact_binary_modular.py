@@ -69,13 +69,14 @@ class ModularControls(unittest.TestCase):
     def test_current_primitive_abi_is_append_only_and_closed(self):
         import artifact_binary_reference as R
         import artifact_binary_typed as T
-        self.assertEqual([code for _, code in T.CONTRACT['primitive_codes']], list(range(158)))
+        self.assertEqual([code for _, code in T.CONTRACT['primitive_codes']], list(range(170)))
         self.assertEqual(T.CONTRACT['primitive_codes'][137], ['PByteArrayEqual', 137])
-        self.assertEqual(T.CONTRACT['primitive_codes'][-1], ['PCopyByteArraySliceOrError', 157])
-        for code in range(158):
+        self.assertEqual(T.CONTRACT['primitive_codes'][157], ['PCopyByteArraySliceOrError', 157])
+        self.assertEqual(T.CONTRACT['primitive_codes'][-1], ['PDecodeImageRgbaOrError', 169])
+        for code in range(170):
             doc = R.read_document(R.tree_document([T.n(32, ('int', code))], 7), 7)
             T.validate_type(doc, doc.roots[0], 'Primitive')
-        for value in [('int', -1), ('int', 158), ('int', 2147483647), ('bits', 136)]:
+        for value in [('int', -1), ('int', 170), ('int', 2147483647), ('bits', 136)]:
             with self.subTest(value=value):
                 doc = R.read_document(R.tree_document([T.n(32, value)], 7), 7)
                 with self.assertRaises(R.Invalid):

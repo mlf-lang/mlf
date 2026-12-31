@@ -283,6 +283,10 @@ nonIndexOperation p =
     PMulDouble -> True
     PDivDouble -> True
     PSqrtDouble -> True
+    PSinDouble -> True
+    PCosDouble -> True
+    PAtan2Double -> True
+    PExpDouble -> True
     PIntToDouble -> True
     PReadDoubleArray -> True
     PWriteDoubleArray -> True
@@ -842,6 +846,21 @@ scalarPrimitive p values =
             x <- floating a
             value <- result ("call double @llvm.sqrt.f64(double " ++ (x ++ ")"))
             cgPure (Floating value)
+        PSinDouble ->
+          do
+            x <- floating a
+            value <- result ("call double @mlf_sin(double " ++ (x ++ ")"))
+            cgPure (Floating value)
+        PCosDouble ->
+          do
+            x <- floating a
+            value <- result ("call double @mlf_cos(double " ++ (x ++ ")"))
+            cgPure (Floating value)
+        PExpDouble ->
+          do
+            x <- floating a
+            value <- result ("call double @mlf_exp(double " ++ (x ++ ")"))
+            cgPure (Floating value)
         _ -> scalarPrimitiveFallback p values
     [a, b] ->
       if doubleBinary p then scalarDoubleBinary p a b else scalarPrimitiveFallback p values
@@ -854,6 +873,7 @@ doubleBinary p =
     PSubDouble -> True
     PMulDouble -> True
     PDivDouble -> True
+    PAtan2Double -> True
     PEqDouble -> True
     PLtDouble -> True
     _ -> False
@@ -878,15 +898,19 @@ scalarDoubleBinary p a b =
                 ++ (test ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2))))
             )
         cgPure (Boxed value)
-      else do
-        let op =
-              case p of
-                PAddDouble -> "fadd"
-                PSubDouble -> "fsub"
-                PMulDouble -> "fmul"
-                _ -> "fdiv"
-        value <- result (op ++ (" double " ++ (x ++ (", " ++ y))))
-        cgPure (Floating value)
+      else case p of
+        PAtan2Double -> do
+          value <- result ("call double @mlf_atan2(double " ++ (x ++ (", double " ++ (y ++ ")"))))
+          cgPure (Floating value)
+        _ -> do
+          let op =
+                case p of
+                  PAddDouble -> "fadd"
+                  PSubDouble -> "fsub"
+                  PMulDouble -> "fmul"
+                  _ -> "fdiv"
+          value <- result (op ++ (" double " ++ (x ++ (", " ++ y))))
+          cgPure (Floating value)
 
 scalarPrimitiveFallback :: Primitive -> [Scalar] -> Build Scalar
 scalarPrimitiveFallback p values =

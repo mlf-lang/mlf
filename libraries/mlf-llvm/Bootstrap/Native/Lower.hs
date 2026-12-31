@@ -2412,9 +2412,22 @@ evaluateDoubleLeaf ctx scope@(Scope locals _) expr = case expr of
       x <- evaluateDouble ctx scope a
       y <- evaluateDouble ctx scope b
       binary LF64 LFDiv x y
+    (IR.CPrim PAtan2Double, [a, b]) -> do
+      x <- evaluateDouble ctx scope a
+      y <- evaluateDouble ctx scope b
+      call LF64 (LSymbol "mlf_atan2") [(LF64, x), (LF64, y)]
     (IR.CPrim PSqrtDouble, [a]) -> do
       x <- evaluateDouble ctx scope a
       define (\r -> LUnary r LF64 LFSqrt x)
+    (IR.CPrim PSinDouble, [a]) -> do
+      x <- evaluateDouble ctx scope a
+      call LF64 (LSymbol "mlf_sin") [(LF64, x)]
+    (IR.CPrim PCosDouble, [a]) -> do
+      x <- evaluateDouble ctx scope a
+      call LF64 (LSymbol "mlf_cos") [(LF64, x)]
+    (IR.CPrim PExpDouble, [a]) -> do
+      x <- evaluateDouble ctx scope a
+      call LF64 (LSymbol "mlf_exp") [(LF64, x)]
     (IR.CPrim PIntToDouble, [a]) -> do
       x <- evaluate ctx scope a
       call LF64 (LSymbol "mlf_int_to_double") [(LGc, x)]
@@ -2674,12 +2687,31 @@ evaluate ctx scope term = case term of
           d <- evaluateDoubleLeaf ctx scope term
           boxDouble d
         else primitive ctx scope PSqrtDouble [a]
+    (IR.CPrim PSinDouble, [a]) ->
+      if isUnboxedLocalDouble scope a
+        then do
+          d <- evaluateDoubleLeaf ctx scope term
+          boxDouble d
+        else primitive ctx scope PSinDouble [a]
+    (IR.CPrim PCosDouble, [a]) ->
+      if isUnboxedLocalDouble scope a
+        then do
+          d <- evaluateDoubleLeaf ctx scope term
+          boxDouble d
+        else primitive ctx scope PCosDouble [a]
+    (IR.CPrim PExpDouble, [a]) ->
+      if isUnboxedLocalDouble scope a
+        then do
+          d <- evaluateDoubleLeaf ctx scope term
+          boxDouble d
+        else primitive ctx scope PExpDouble [a]
     (IR.CPrim p, args) ->
       let isBinDouble = case p of
             PAddDouble -> True
             PSubDouble -> True
             PMulDouble -> True
             PDivDouble -> True
+            PAtan2Double -> True
             _ -> False
        in case args of
             [a] ->

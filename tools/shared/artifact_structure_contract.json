@@ -1,7 +1,7 @@
 {
   "verification": "STATIC schema/constructor/tag audit only; no compiler or runtime test executed",
-  "source_sha256": "8ad41e17e18bc1d7425d983f352836214ac3a85cb86fef8fa2f06573b65d7b2a",
-  "bytes": 955390,
+  "source_sha256": "845f992de00651a2e7fd9b1710f57dc4de49dc081d63968df90d6e7c9cfb2da9",
+  "bytes": 956078,
   "constructor_coverage": [
     {
       "type": "Kind",
@@ -1709,6 +1709,54 @@
     [
       "PCopyByteArraySliceOrError",
       157
+    ],
+    [
+      "PSinDouble",
+      158
+    ],
+    [
+      "PCosDouble",
+      159
+    ],
+    [
+      "PAtan2Double",
+      160
+    ],
+    [
+      "PExpDouble",
+      161
+    ],
+    [
+      "PGpuQuote",
+      162
+    ],
+    [
+      "PGpuDeviceNewOrError",
+      163
+    ],
+    [
+      "PGpuBufferOrError",
+      164
+    ],
+    [
+      "PGpuTextureOrError",
+      165
+    ],
+    [
+      "PGpuPipelineOrError",
+      166
+    ],
+    [
+      "PGpuSubmitGraphOrError",
+      167
+    ],
+    [
+      "PGpuReleaseOrError",
+      168
+    ],
+    [
+      "PDecodeImageRgbaOrError",
+      169
     ]
   ],
   "schema_fields": [

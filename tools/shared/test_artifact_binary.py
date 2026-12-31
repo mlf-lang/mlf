@@ -429,6 +429,8 @@ def main():
     headers = [regular(p) for p in sorted((source / 'runtime').rglob('*.h'))]
     require(regular(source / 'runtime/mlf_byte_file.h') in headers,
             'new byte-file transport header missing')
+    require(regular(source / 'runtime/mlf_gpu_metal.h') in headers,
+            'new gpu-metal transport header missing')
     inputs = [regular(__file__), regular(ROOT / 'tools/testing/receipt_selection.py'),
               fixture, shared, query_fixture, controls, *helpers, build_path,
               direct_path, source_manifest, *native_manifests, runtime, *transport_sources, *headers,
@@ -496,9 +498,9 @@ def main():
             record['dependency_parser_controls'] = dependency_parser_controls()
         producer = td.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
         manifest = json.loads(source_manifest.read_text())
-        require(manifest['primitive_abi'] == 'mlf-primitive-158-v14' and
-                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/21',
-                'this finite suite requires the byte stream primitive ABI')
+        require(manifest['primitive_abi'] == 'mlf-primitive-170-v15' and
+                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/22',
+                'this finite suite requires the byte stream + GPU primitive ABI')
         lexer = (source / 'libraries/mlf-frontend/Bootstrap/Lexer.hs').read_text()
         require(re.findall(r'^primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],
                 'package native primitive ABI differs from the source inventory')

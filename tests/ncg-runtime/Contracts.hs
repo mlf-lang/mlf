@@ -293,9 +293,9 @@ checkStatic = do
 
 checkPrimitives :: IO ()
 checkPrimitives = do
-  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 157])
+  check "primitive id gap" (sort [i | (_, P.PrimitivePlan i _ _ _) <- P.primitiveCoverage] == [0 .. 169])
   forM_ P.primitiveCoverage $ \(p, P.PrimitivePlan code arity strict entry) -> do
-    check "direct byte IO range" (B.isByteIOPrimitive p == (code >= 138 && code <= 157))
+    check "direct byte IO range" (B.isByteIOPrimitive p == ((code >= 138 && code <= 157) || (code >= 163 && code <= 169)))
     if B.isByteIOPrimitive p
       then do
         let name = M.textFromChars ("mlf_io_exec" ++ show arity)
