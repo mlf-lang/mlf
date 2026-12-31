@@ -339,31 +339,51 @@ modules can reuse their original typed groups if the following checks pass.
 * The checker follows its usual group and trial order. Reuse requires the
   same preparation and route, matching predecessor contracts and the full
   parameter and evidence candidate lists, including unused entries.
-* The final roots retain their owners, roles and slots. A rechecked
-  private definition can change type only if no reused group depends on
-  that type. All module interface views must match.
+* Reused roots retain their owners, roles and slots. A change to a
+  public or private contract forces its readers to be checked again.
+  Propagation stops when their results are unchanged. A module whose
+  interface view changes counts as checked.
 
-The compiler rebuilds the package index and directory, verifies the staged
-pair independently, and checks that every reused module body matches its
-saved block. A block can move when an earlier module changes size. If a
-reuse check fails, the compiler checks the whole package. Errors writing
-or independently verifying the staged pair, publishing it, or acquiring
-or releasing a lock fail the build.
+For local edits the compiler rebuilds the package index and directory.
+It verifies the staged pair independently and checks each reused module
+body against its saved block, allowing for shifts in package ordinals.
+If the compiler abandons a partial check, the report separates the
+discarded work from the full check.
+Errors writing or independently verifying the staged pair, publishing it,
+or acquiring or releasing a lock fail the build.
 
-A dependency can change its implementation while keeping the same
-public contract. To reuse the consumer, the compiler reconstructs the
-saved input key from the old interface and recorded source stamps,
-using the current local paths and spec.
-It compares the entire ordered provider list, including transitive rows.
-Package identities, semantic fingerprints and resolved paths must match.
-Each changed pin must name a non-builtin interface admitted by this plan
-at its current digest. A legacy interface alone cannot authorize a change.
+For a physical pin change with the same semantic fingerprints, the
+compiler reconstructs the saved input key using the recorded source
+stamps and the current paths and spec. It checks the ordered provider
+list, including transitive rows, against the admitted interfaces. A pin
+can change only for a non-builtin provider admitted at its current digest.
+With unchanged local sources the compiler can reseal the interface and
+keep the object.
 
-If local sources match, the compiler updates the physical pins in the
-consumer interface, checks it against the current providers and publishes
-it with the unchanged object. A local edit can also coincide with a pin
-change. In that case a successful partial check reports `repinned: true`.
-A subsequent build with identical inputs can use the new generation directly.
+If a provider's public contract changes, the compiler resolves current
+sources and imports, including open imports that can become ambiguous.
+Before reusing groups it checks the old dependencies against providers
+admitted by earlier steps in this plan. It checks the new publication
+against the current providers.
+
+With unchanged local sources and an authenticated generation, the compiler
+can also reuse encoded module blocks. It checks the search paths, contracts
+and actual cross-owner references against the current inputs. Declarations,
+exports, layouts, roots and the order of external parameters must still
+agree. All groups must be reused. A rejected trial may have run inference,
+but no trial may contribute a newly inferred group. The compiler reads
+the object index and the metadata around the terms, skips the framed term
+bodies, rebuilds both headers and seals, and binds the new observations to
+the new object. It charges the saved costs for the unchanged sections and
+checks the new sections against the remaining budget.
+
+If those checks fail before any group work, the compiler can recover
+the old pair through the ordinary decoder and recheck affected groups.
+If it abandons a replay after doing work, it records that work separately
+and performs a full check. Explicit `--verify-artifacts` always runs the
+independent check. A partial check with changed pins reports
+`repinned: true`. An identical subsequent build can restore the new
+generation directly.
 
 | Report reason | Module action | Interface and implementation | Each public file |
 | --- | --- | --- | --- |
@@ -373,8 +393,12 @@ A subsequent build with identical inputs can use the new generation directly.
 | `full-fallback` | `check` after abandoning a partial check | `unknown` | `written` |
 | `unmanaged`, `no-exact-generation`, `damaged-generation` or `invalid-interface` | `check` | `unknown` | `written` |
 
-Reports for a partial or full check include `work` for the final pass and
-`discarded` for any abandoned partial pass. Each counts actual calls to
+A whole-package hit or a simple interface reseal needs no accounting
+fields. A group replay that reports `resealed` can include `repinned: true`,
+`work` and `discarded`. In that case every module was reused, `accepted`
+and all discarded counts are zero, and every inference call is a rejected
+trial. Partial and full checks always report `work` for the final pass and
+`discarded` for any abandoned pass. Each counts actual calls to
 inference (`inference_calls`), newly inferred groups accepted in that pass
 (`accepted`), restored groups (`reused`) and rejected trials
 (`rejected_trials`). A trial can return successfully and still be rejected.
@@ -487,15 +511,17 @@ The publisher holds the output lock and then the query directory lock.
 It writes a self-contained image to one of two slots per prefix in the
 query directory. The test suite exercises an image containing the final
 query index and reachable payloads, the checked pair, its interface record
-and a report basis. The separate `MLF-MODULES-2` image stores the typed
-pair, its input binding, per-source byte counts and digests, and group
-route digests and class labels. It omits the declaration graph. Older
-module images require a fresh check. The two readers reject each other's
-images. Each image and public file to back up
-must fit in 256 MiB. Control records are bounded to 8 MiB. A trusted record
-binds the prefix, query directory, slot, generation, compiler inputs and
-complete image. Neither a v3 `CURRENT` file nor an output transaction
-establishes that binding.
+and a report basis. The separate `MLF-MODULES-3` image stores the typed
+pair, its input binding, source stamps and group labels. Its receipt also
+records a digest of the resolved declarations, visible entities and ordered
+parameter names, plus the budget charges for unchanged blocks and checks.
+The sixth frame holds DP v2 group observations. An empty frame permits
+whole-package recovery only. Older module images require a fresh check.
+The readers reject each other's images. Each image and public file to
+back up must fit in 256 MiB. Control records are bounded to 8 MiB. A
+trusted record binds the prefix, query directory, slot, generation,
+compiler inputs and complete image. Neither a v3 `CURRENT` file nor an
+output transaction establishes that binding.
 
 The publisher replaces the intent before installing the public files.
 It replaces the trusted commit only after verifying the pair, report,

@@ -16,7 +16,7 @@ module Bootstrap.ArtifactPair
     writeWith, writeResolved, writeViews, Identity (..), identityContext, writeFresh, writeRecorded,
     readWith, Metadata (..), readMetadata, writePair, readInterface, readInterfaceBytes, readPair, readProjected,
     writeIndexed, Indexed, openIndexed, checkIndexedImage, snapshotIndexed, sameBlocks, indexParts, meterIndexed, readIndexed, snapshot, reseal, relocate,
-    Pending, discover, pendingMetadata, interfacePin, readPending )
+    relayCosts, openRelay, Rebound, reboundMetadata, Pending, discover, pendingMetadata, interfacePin, readPending )
 where
 
 import qualified Bootstrap.ArtifactDeclarations as D
@@ -644,7 +644,8 @@ readIndexed expected edges bodies shape input = attempt (do
         Index.meter source final
     result <- finishRead (M.versioned 4 (Just checker) M.objectHeader) (Just edges) (Just bodies)
                 context view saved parts object left
-    ioReturn (result,indexed))
+    let Indexed p q r t u v _ = indexed
+    ioReturn (result,Indexed p q r t u v left))
 
 finishRead codec extra originals context view saved@(Saved _ _ raw _) parts object@(Saved header cap _ _) final = do
   (projected,groups,table) <- need (M.assembleResolved context parts)
@@ -655,3 +656,74 @@ finishRead codec extra originals context view saved@(Saved _ _ raw _) parts obje
     Nothing -> ioReturn ()
     Just bodies -> matchBodies bodies parts object
   ioReturn (Complete view parts groups table,final)
+
+-- Keep the successful aggregate charge of the opaque part sections
+-- and independent checks. Recompute the dynamic meter on every relay.
+relayCosts (Indexed _ _ _ _ _ (Saved _ _ _ body) before) after =
+  append (T.costs body) (T.costs (T.replayLimit before after))
+
+-- Only the checked envelope writer can produce the binding below.
+data Rebound = Rebound String Metadata
+
+reboundMetadata (Rebound pin metadata) = (pin,metadata)
+
+openRelay limit pending@(Pending _ (Metadata pkg saved oldEdges object views)
+              (Saved _ _ raw surfaceCost) remaining checker) co package charges = do
+  (_,blocks,initial) <- readEnvelope R.ObjectFile (Snapshot co) (Just object) remaining
+  let logical (M.Dependency p fingerprint _ _) = (p,fingerprint)
+      location (M.Dependency _ _ path digest) = (path,digest)
+      refuse = "incomplete relay metadata"
+      spend costs budget = case T.debit costs budget of
+        Just after -> ioReturn after
+        Nothing -> need (Left refuse)
+      outline left bytes = T.readPayload left bytes (\input -> do
+        (version,next) <- T.getWord input
+        W.checkRead (version == 1) "artifact payload version"
+        M.outline next) >>= need
+      codec = M.versioned 4 (Just checker) M.objectHeader
+      join kind left parts = do
+        (Image actual chunks,after) <- envelope kind left parts
+        let free budget = W.maxBytes (fst (T.allowance budget))
+        let total acc xs = case xs of
+              [] -> ioReturn acc
+              x : rest -> do
+                n <- lengthByteArray x
+                let next = acc + n
+                seq next (total next rest)
+        n <- total (free left - free after) parts
+        bytes <- joinImage n chunks
+        ioReturn (actual,bytes,after)
+  hashes <- blockHashes raw
+  case blocks of
+    header : wire : bodies -> do
+      (((_,schedule),_),second) <- decode codec initial header
+      _ <- compareRow codec refuse (T.replayLimit initial second) header
+            (((pkg,map logical saved,hashes),schedule),Just oldEdges)
+      (index,third) <- decode Index.codec second wire
+      checked <- need (Index.charge index third)
+      (outlines,_) <- many outline checked bodies
+      let validate = eqString pkg package && length views == length bodies && length charges == 18
+      R.require validate refuse
+      let rebind current direct layouts types widths = do
+            let M.Edges _ reach entry = oldEdges
+                edges = Just (M.Edges direct reach entry)
+                identity = (pkg,map logical current,hashes)
+                unchanged (M.Dependency p _ path _) (M.Dependency q _ file _) =
+                  eqString p q && eqString path file
+            R.require (eqList unchanged saved current) refuse
+            _ <- need (M.providerPaths pkg current)
+            let partsCost = take 9 charges
+                checks = drop 9 charges
+            b1 <- spend partsCost limit
+            b2 <- spend (T.costs surfaceCost) b1
+            (h,b3) <- encode codec b2 ((identity,schedule),edges)
+            b4 <- spend (T.costs (T.replayLimit second third)) b3
+            b5 <- need (Index.charge index b4) >>= Index.meter (Index.Source index layouts types widths)
+            (newObject,newCo,b6) <- join R.ObjectFile b5 (h : wire : bodies)
+            (front,b7) <- encode (interfaceCodec (Just checker)) b6 ((identity,map location current,newObject),edges)
+            (newPin,newCi,b8) <- join R.InterfaceFile b7 (front : raw)
+            _ <- spend checks b8
+            let bound = Metadata pkg current (M.Edges direct reach entry) newObject views
+            ioReturn (newCi,newCo,Rebound newPin bound)
+      ioReturn (pendingMetadata pending,index,outlines,rebind)
+    _ -> need (Left refuse)

@@ -3570,7 +3570,7 @@ moduleObjects fresh witness original names verifyReport remember = do
 
 -- A failed lowering can reject a trial before inference. A discarded run
 -- may also end in the middle of one call. Do not count either as a reuse.
-moduleWork :: Bool -> J.Json -> Maybe (Int,Int,Int)
+moduleWork :: Bool -> J.Json -> Maybe Cut.Count
 moduleWork discarded value = case value of
   J.Object fields ->
     let count key = case J.get key value of
@@ -3586,7 +3586,7 @@ moduleWork discarded value = case value of
         bound = accepted + rejected
      in if S.length fields == 4 && accepted >= 0 && reused >= 0 && rejected >= 0 &&
            accepted <= calls && calls <= (if discarded then bound + 1 else bound)
-          then Just (accepted,reused,calls + rejected + reused) else Nothing
+          then Just (Cut.Count calls accepted reused rejected) else Nothing
   _ -> Nothing
 
 validModuleReport identity imports total value = case value of
@@ -3618,12 +3618,19 @@ validModuleReport identity imports total value = case value of
             _ -> False
           object row = case row of J.Object _ -> True; _ -> False
           checked = S.length (S.filter (same "action" "check") rows)
-          activity = if whole
-            then S.length fields == 8
+          activity = if whole && S.length fields == 8
+            then True
             else case (J.get "repinned" value,moduleWork False (J.get "work" value),moduleWork True (J.get "discarded" value)) of
-              (J.Boolean repinned,Just (accepted,reused,_),Just (_,_,spent)) ->
-                S.length fields == 11 && (part || (S.not repinned && reused == 0)) &&
-                accepted + reused == total && (eqString reason "full-fallback" || spent == 0)
+              (J.Boolean repinned,Just (Cut.Count calls accepted reused rejected),Just discarded) ->
+                -- Replay can reject a route before reusing the same group.
+                -- Every call on a reseal must be one of those rejections.
+                let replay = eqString reason "resealed" && repinned && accepted == 0 && calls == rejected
+                    clean = case discarded of
+                      Cut.Count 0 0 0 0 -> True
+                      _ -> False
+                 in S.length fields == 11 && accepted + reused == total &&
+                    (replay || part || (full && S.not repinned && reused == 0)) &&
+                    (eqString reason "full-fallback" || clean)
               _ -> False
        in same "format" "MLF-MODULE-REPORT-1" value && same "crate" identity value &&
           (whole || part || full) && status "interface_file" && status "object_file" &&

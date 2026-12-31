@@ -67,6 +67,7 @@ module Bootstrap.ArtifactDeps
     hexToBytes32,
     bytes32ToHex,
     withStreamWriterV2,
+    tryStreamWriterV2,
     writeOwnerV2,
     writeScopeV2,
     writeSymbolV2,
@@ -74,6 +75,7 @@ module Bootstrap.ArtifactDeps
     writeClassInstV2,
     writeGroupV2,
     foldStreamV2,
+    foldSnapshotV2,
   )
 where
 
@@ -987,17 +989,22 @@ checkIO action = do
   require (eqString message "") message
 
 withFile :: forall a. Int -> IO a -> IO a
-withFile file action = do
+withFile file action = withFileResult file action >>= need
+
+-- A producer's refusal is recoverable only after a successful close.
+withFileResult :: forall a. Int -> IO a -> IO (T.Either String a)
+withFileResult file action = do
   result <- attempt action
-  closed <- closeByteHandleOrError file
-  value <- need result
-  require (eqString closed "") closed
-  ioReturn value
+  checkIO (closeByteHandleOrError file)
+  ioReturn result
 
 -- Stage on the destination filesystem. Never truncate an existing file or
 -- reuse a predictable staging path. Only remove a directory we allocated.
 atomic :: forall a. String -> (Int -> IO a) -> IO a
-atomic path emit = do
+atomic path emit = stage path emit >>= need
+
+stage :: forall a. String -> (Int -> IO a) -> IO (T.Either String a)
+stage path emit = do
   -- remove-tree requires a host-absolute path even when mkdtemp and
   -- rename accept a relative one. Check before staging or calling next.
   windows <- Host.isWindows
@@ -1026,9 +1033,12 @@ atomic path emit = do
     attempt
       ( do
           file <- checked (openByteWriterOrError temporary)
-          value <- withFile file (emit file)
-          checkIO (Host.renameNative temporary path)
-          ioReturn value
+          result <- withFileResult file (emit file)
+          case result of
+            T.Left _ -> ioReturn result
+            T.Right _ -> do
+              checkIO (Host.renameNative temporary path)
+              ioReturn result
       )
   removed <- request ["remove-tree", dir]
   require (eqString removed "0\0") (concatString "DP cleanup failed: " dir)
@@ -1295,7 +1305,7 @@ bytes32ToHex bytes = do
             seq next (loop next (digit (quotInt b 16) : digit (remInt b 16) : acc))
   loop 31 []
 
--- State slots in IntArray (length 12):
+-- State slots in IntArray (length 13):
 -- 0 = active ByteBuf handle (0 when closed or mid-slice stream)
 -- 1 = remaining byte budget (excluding the 16 B header and 32 B trailing digest)
 -- 2 = remaining item budget
@@ -1303,6 +1313,7 @@ bytes32ToHex bytes = do
 -- 8 = widthCap, 9 = classInstCount
 -- 10 = writer state (0 = open, 1 = poisoned, 2 = closed)
 -- 11 = bytes currently buffered in active ByteBuf
+-- 12 = a byte or item charge failed
 activeCheckV2 :: StreamWriterV2 -> IO ()
 activeCheckV2 (StreamWriterV2 _ _ st _ _) = do
   state <- readIntArray st 10
@@ -1321,10 +1332,18 @@ poisonOnErrorV2 (StreamWriterV2 _ _ st _ _) act =
         ioError err
     )
 
+-- Only the charge sites can report exhaustion. An I/O error or a
+-- producer returning the same diagnostic must never grant a fallback.
+checkBudgetV2 :: IntArray -> Bool -> String -> IO ()
+checkBudgetV2 st ok message =
+  if ok then ioReturn () else do
+    writeIntArray st 12 1
+    need (T.Left message)
+
 chargeItemsV2 :: IntArray -> Int -> IO ()
 chargeItemsV2 st cost = do
   left <- readIntArray st 2
-  require (cost >= 0 && cost <= left) "DP v2 item budget"
+  checkBudgetV2 st (cost >= 0 && cost <= left) "DP v2 item budget"
   writeIntArray st 2 (left - cost)
 
 chargeBoundedAt :: forall a. IntArray -> Int -> Int -> [a] -> IO Int
@@ -1333,7 +1352,7 @@ chargeBoundedAt st left n ys = case ys of
     writeIntArray st 2 (left - n)
     ioReturn n
   _ : rest -> do
-    require (n < left) "DP v2 item budget"
+    checkBudgetV2 st (n < left) "DP v2 item budget"
     let next = n + 1
     seq next (chargeBoundedAt st left next rest)
 
@@ -1352,7 +1371,7 @@ flushWriterV2 (StreamWriterV2 file sha st _ _) reopen = do
       tracked <- readIntArray st 11
       require (n == tracked) "DP v2 buffer accounting"
       bytesLeft <- readIntArray st 1
-      require (n <= bytesLeft) "DP v2 byte budget"
+      checkBudgetV2 st (n <= bytesLeft) "DP v2 byte budget"
       if n > 0
         then do
           checkIO (sha256FeedByteBufOrError sha buf)
@@ -1376,7 +1395,7 @@ ensureBufV2 w@(StreamWriterV2 _ _ st _ _) needBytes = do
   activeCheckV2 w
   curLen <- readIntArray st 11
   bytesLeft <- readIntArray st 1
-  require (needBytes >= 0 && needBytes <= bytesLeft - curLen) "DP v2 byte budget"
+  checkBudgetV2 st (needBytes >= 0 && needBytes <= bytesLeft - curLen) "DP v2 byte budget"
   if curLen + needBytes > 65536
     then do
       flushWriterV2 w True
@@ -1423,7 +1442,7 @@ putTextV2 w@(StreamWriterV2 file sha st _ _) widthCap allowEmpty s = do
   let vlen = varIntLenV2 n
   curLen0 <- readIntArray st 11
   bytesLeft0 <- readIntArray st 1
-  require (vlen + n <= bytesLeft0 - curLen0) "DP v2 byte budget"
+  checkBudgetV2 st (vlen + n <= bytesLeft0 - curLen0) "DP v2 byte budget"
   putVarIntV2 w n
   if n == 0
     then ioReturn ()
@@ -1443,7 +1462,7 @@ putTextV2 w@(StreamWriterV2 file sha st _ _) widthCap allowEmpty s = do
                   else do
                     let chunk = L.min 65536 left
                     remNow <- readIntArray st 1
-                    require (chunk <= remNow) "DP v2 byte budget"
+                    checkBudgetV2 st (chunk <= remNow) "DP v2 byte budget"
                     checkIO (sha256FeedOrError sha raw (off, chunk))
                     checkIO (writeByteSliceOrError file raw (off, chunk))
                     writeIntArray st 1 (remNow - chunk)
@@ -1853,92 +1872,114 @@ withStreamWriterV2 ::
   StreamHeaderV2 ->
   (StreamWriterV2 -> IO a) ->
   IO (T.Either String (a, Int, Budget))
-withStreamWriterV2 (Budget maxBytes maxItems widthCap) path (StreamHeaderV2 pkg epoch32 relay32 emit32 flags) body =
-  attempt
-    ( do
-        require (maxBytes >= 172 && maxItems >= 1 && flags >= 0 && flags <= 1) "DP v2 stream limits"
-        let pkgLen = stringUtf8Length pkg
-        require (pkgLen > 0 && pkgLen <= widthCap) "DP v2 package"
-        eLen <- lengthByteArray epoch32
-        rLen <- lengthByteArray relay32
-        mLen <- lengthByteArray emit32
-        require (eLen == 32 && rLen == 32 && mLen == 32) "DP v2 header digest"
-        header <- streamHeaderV2
-        atomic
-          path
-          ( \file -> do
-              checkIO (writeByteSliceOrError file header (0, 16))
-              ((res, totalWritten, finalBudget), hex) <-
-                R.withDigest
-                  ""
-                  header
-                  ( \sha -> do
-                      st <- newIntArray 12 0
-                      ownersTbl <- stToIO (newSTArray 1 IM.empty)
-                      writeIntArray st 1 (maxBytes - 48)
-                      writeIntArray st 2 maxItems
-                      writeIntArray st 8 widthCap
-                      let writer = StreamWriterV2 file sha st ownersTbl pkg
-                      catchIOError
-                        ( do
-                            let cap = L.min (maxBytes - 48) 65536
-                                initCap = L.min cap 4096
-                            buf <- checked (newByteBufOrError initCap cap)
-                            writeIntArray st 0 buf
-                            writeIntArray st 11 0
-                            putTextV2 writer widthCap False pkg
-                            putBytes32V2 writer epoch32
-                            putBytes32V2 writer relay32
-                            putBytes32V2 writer emit32
-                            putU8V2 writer flags
-                            res <- body writer
-                            activeCheckV2 writer
-                            gCnt <- readIntArray st 7
-                            oCnt <- readIntArray st 3
-                            sCnt <- readIntArray st 4
-                            yCnt <- readIntArray st 5
-                            fCnt <- readIntArray st 6
-                            cCnt <- readIntArray st 9
-                            require
-                              ( gCnt <= 4294967295
-                                  && oCnt <= 4294967295
-                                  && sCnt <= 4294967295
-                                  && yCnt <= 4294967295
-                                  && fCnt <= 4294967295
-                                  && cCnt <= 4294967295
-                              )
-                              "DP v2 record count overflow"
-                            putU8V2 writer 0
-                            putU32LeV2 writer gCnt
-                            putU32LeV2 writer oCnt
-                            putU32LeV2 writer sCnt
-                            putU32LeV2 writer yCnt
-                            putU32LeV2 writer fCnt
-                            putU32LeV2 writer cCnt
-                            flushWriterV2 writer False
-                            writeIntArray st 10 2
-                            remBytes <- readIntArray st 1
-                            remItems <- readIntArray st 2
-                            ioReturn (res, maxBytes - remBytes, Budget remBytes remItems widthCap)
-                        )
-                        ( \err -> do
-                            buf <- readIntArray st 0
-                            if buf /= 0 then byteBufAbort buf else ioReturn ()
-                            writeIntArray st 0 0
-                            writeIntArray st 10 2
-                            writeIntArray st 11 0
-                            ioError err
-                        )
-                  )
-              raw32 <- hexToBytes32 hex
-              checkIO (writeByteSliceOrError file raw32 (0, 32))
-              ioReturn (res, totalWritten, finalBudget)
-          )
-    )
+withStreamWriterV2 budget path header body =
+  attempt (tryStreamWriterV2 budget path header body >>= need)
 
--- 64 KiB windowed streaming decoder for DP v2.
+-- The callback must propagate write failures unchanged. The writer
+-- distinguishes budget exhaustion by the charge flag and the original
+-- error, after the file has closed and the staging file has been removed.
+-- Left means a charged budget was exhausted and staging was retired.
+-- All other failures, including close and cleanup, throw an I/O error.
+tryStreamWriterV2 ::
+  forall a.
+  Budget ->
+  String ->
+  StreamHeaderV2 ->
+  (StreamWriterV2 -> IO a) ->
+  IO (T.Either String (a, Int, Budget))
+tryStreamWriterV2 (Budget maxBytes maxItems widthCap) path (StreamHeaderV2 pkg epoch32 relay32 emit32 flags) body = do
+  require (maxBytes >= 172 && maxItems >= 1 && flags >= 0 && flags <= 1) "DP v2 stream limits"
+  let pkgLen = stringUtf8Length pkg
+  require (pkgLen > 0 && pkgLen <= widthCap) "DP v2 package"
+  eLen <- lengthByteArray epoch32
+  rLen <- lengthByteArray relay32
+  mLen <- lengthByteArray emit32
+  require (eLen == 32 && rLen == 32 && mLen == 32) "DP v2 header digest"
+  header <- streamHeaderV2
+  st <- newIntArray 13 0
+  result <- stage
+    path
+    ( \file -> do
+        checkIO (writeByteSliceOrError file header (0, 16))
+        ((res, totalWritten, finalBudget), hex) <-
+          R.withDigest
+            ""
+            header
+            ( \sha -> do
+                ownersTbl <- stToIO (newSTArray 1 IM.empty)
+                writeIntArray st 1 (maxBytes - 48)
+                writeIntArray st 2 maxItems
+                writeIntArray st 8 widthCap
+                let writer = StreamWriterV2 file sha st ownersTbl pkg
+                catchIOError
+                  ( do
+                      let cap = L.min (maxBytes - 48) 65536
+                          initCap = L.min cap 4096
+                      buf <- checked (newByteBufOrError initCap cap)
+                      writeIntArray st 0 buf
+                      writeIntArray st 11 0
+                      putTextV2 writer widthCap False pkg
+                      putBytes32V2 writer epoch32
+                      putBytes32V2 writer relay32
+                      putBytes32V2 writer emit32
+                      putU8V2 writer flags
+                      res <- body writer
+                      activeCheckV2 writer
+                      gCnt <- readIntArray st 7
+                      oCnt <- readIntArray st 3
+                      sCnt <- readIntArray st 4
+                      yCnt <- readIntArray st 5
+                      fCnt <- readIntArray st 6
+                      cCnt <- readIntArray st 9
+                      require
+                        ( gCnt <= 4294967295
+                            && oCnt <= 4294967295
+                            && sCnt <= 4294967295
+                            && yCnt <= 4294967295
+                            && fCnt <= 4294967295
+                            && cCnt <= 4294967295
+                        )
+                        "DP v2 record count overflow"
+                      putU8V2 writer 0
+                      putU32LeV2 writer gCnt
+                      putU32LeV2 writer oCnt
+                      putU32LeV2 writer sCnt
+                      putU32LeV2 writer yCnt
+                      putU32LeV2 writer fCnt
+                      putU32LeV2 writer cCnt
+                      flushWriterV2 writer False
+                      writeIntArray st 10 2
+                      remBytes <- readIntArray st 1
+                      remItems <- readIntArray st 2
+                      ioReturn (res, maxBytes - remBytes, Budget remBytes remItems widthCap)
+                  )
+                  ( \err -> do
+                      buf <- readIntArray st 0
+                      if buf /= 0 then byteBufAbort buf else ioReturn ()
+                      writeIntArray st 0 0
+                      writeIntArray st 10 2
+                      writeIntArray st 11 0
+                      ioError err
+                  )
+            )
+        raw32 <- hexToBytes32 hex
+        checkIO (writeByteSliceOrError file raw32 (0, 32))
+        ioReturn (res, totalWritten, finalBudget)
+    )
+  case result of
+    T.Right _ -> ioReturn result
+    T.Left message -> do
+      exhausted <- readIntArray st 12
+      if exhausted == 1 && (eqString message "DP v2 item budget" || eqString message "DP v2 byte budget")
+        then ioReturn result
+        else need (T.Left message)
+
+-- The same parser consumes 64 KiB windows of either source. A snapshot
+-- already belongs to the caller and needs no temporary file or window copy.
+data SourceV2 = ReaderV2 !Int | SnapshotV2 ByteArray
+
 data CursorV2
-  = CursorV2 !Int !Int !Int !Int !ByteArray !Int !Int !Int !Int
+  = CursorV2 !SourceV2 !Int !Int !Int !ByteArray !Int !Int !Int !Int
 
 refillV2 :: CursorV2 -> IO CursorV2
 refillV2 c@(CursorV2 file sha pos end _ _ avail items cap) =
@@ -1947,9 +1988,13 @@ refillV2 c@(CursorV2 file sha pos end _ _ avail items cap) =
     else do
       require (pos < end) "DP v2 truncated"
       let n = L.min 65536 (end - pos)
-      win <- checked (readByteRangeOrError file pos n)
-      checkIO (sha256FeedOrError sha win (0, n))
-      ioReturn (CursorV2 file sha pos end win 0 n items cap)
+      (win, start) <- case file of
+        ReaderV2 handle -> do
+          bytes <- checked (readByteRangeOrError handle pos n)
+          ioReturn (bytes, 0)
+        SnapshotV2 bytes -> ioReturn (bytes, pos)
+      checkIO (sha256FeedOrError sha win (start, n))
+      ioReturn (CursorV2 file sha pos end win start n items cap)
 
 readU8V2 :: CursorV2 -> IO (Int, CursorV2)
 readU8V2 c0 = do
@@ -2149,16 +2194,39 @@ foldStreamV2 ::
   (TablesV2 -> a -> GroupV2 -> T.Either String a) ->
   a ->
   IO (T.Either String (StreamHeaderV2, TablesV2, a, Budget))
-foldStreamV2 (Budget maxBytes maxItems widthCap) path step seed =
+foldStreamV2 budget path step seed =
+  let open limit parse = do
+        (handle, size) <- checked (openByteReaderOrError path limit)
+        withFile handle (parse (ReaderV2 handle) size)
+   in foldInputV2 budget open step seed
+
+-- The caller must keep the snapshot immutable through the fold. The
+-- byte limit, all item charges, and the seal cover the same bytes as on disk.
+foldSnapshotV2 ::
+  forall a.
+  Budget ->
+  ByteArray ->
+  (TablesV2 -> a -> GroupV2 -> T.Either String a) ->
+  a ->
+  IO (T.Either String (StreamHeaderV2, TablesV2, a, Budget))
+foldSnapshotV2 budget bytes step seed =
+  let open limit parse = do
+        size <- lengthByteArray bytes
+        require (size <= limit) "byte file exceeds limit"
+        parse (SnapshotV2 bytes) size
+   in foldInputV2 budget open step seed
+
+foldInputV2 (Budget maxBytes maxItems widthCap) open step seed =
   attempt
     ( do
         require (maxBytes >= 16 && maxItems >= 1) "DP v2 read limits"
-        (file, size) <- checked (openByteReaderOrError path maxBytes)
-        withFile
-          file
-          ( do
+        open
+          maxBytes
+          ( \file size -> do
               require (size >= 16) "DP v2 stream truncated"
-              magicBytes <- checked (readByteRangeOrError file 0 16)
+              magicBytes <- case file of
+                ReaderV2 handle -> checked (readByteRangeOrError handle 0 16)
+                SnapshotV2 bytes -> ioReturn bytes
               prefixMatch <- byteArrayFromString "MLF-DP-STREAM\0"
               let checkPrefix :: Int -> IO Bool
                   checkPrefix i =
@@ -2445,7 +2513,12 @@ foldStreamV2 (Budget maxBytes maxItems widthCap) path step seed =
                       loop c5 initTables 0 seed
                   )
               expectedRaw <- hexToBytes32 expectedHex
-              actualRaw <- checked (readByteRangeOrError file end 32)
+              actualRaw <- case file of
+                ReaderV2 handle -> checked (readByteRangeOrError handle end 32)
+                SnapshotV2 bytes -> do
+                  seal <- newByteArray 32 0
+                  checkIO (copyByteArraySliceOrError (seal, 0) (bytes, end) 32)
+                  ioReturn seal
               same <- byteArrayEqual expectedRaw actualRaw
               require same "DP v2 stream checksum"
               ioReturn result

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 
 from artifact_binary_open import compatibility_identity
+import test_artifact_deps as deps
 import test_artifact_terms as tools
 from test_direct import authenticate_build
 
@@ -178,6 +179,30 @@ def envelope(kind, blocks, index=0):
     locator = b'MLFEND\r\n' + struct.pack('<IIQQ', 1, kind, len(contents), len(directory))
     seal = hashlib.sha256(b'MLF.DIR.1\n' + header + locator + directory).digest()
     return bytes(contents + directory + locator + seal)
+
+
+def blocks(blob, kind):
+    offset = struct.unpack_from('<Q', blob, len(blob) - 48)[0]
+
+    def number():
+        nonlocal offset
+        value = shift = 0
+        while True:
+            byte = blob[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+            shift += 7
+
+    result = []
+    for _ in range(number()):
+        start, length = number(), number()
+        result.append(blob[start:start + length])
+        width = number()
+        offset += width + 32
+    tools.require(envelope(kind, result) == blob, 'object control block boundaries')
+    return result
 
 
 def scheme(i):
@@ -666,6 +691,300 @@ A.seed
 """
 
 
+def module_frames(image):
+    pos = 0
+    for _ in range(6):
+        start, size = pos, 0
+        for shift in range(0, 35, 7):
+            b = image[pos]
+            pos += 1
+            size |= (b & 127) << shift
+            if b < 128:
+                break
+        tools.require(image[start:pos] == deps.varbytes(size) and pos + size <= len(image),
+                      'bad module frame')
+        yield image[pos:pos + size]
+        pos += size
+    tools.require(pos == len(image), 'extra module frame')
+
+
+def check_cutoff_streams(work):
+    """Read the private frames independently, including owners with no group."""
+    modules, links, groups = [], [], 0
+    for path in work.rglob('*.mlfgen'):
+        _, _, co, tag, receipt, stream = module_frames(path.read_bytes())
+        tools.require(tag == b'MLF-MODULES-3' and receipt, 'missing module receipt')
+        rows = deps.parse_v2(stream)
+        tools.require(rows['emission'] == hashlib.sha256(co).hexdigest(), 'wrong object pin')
+        for owner, _, mode, guard, members, _, uses, _, _ in rows['groups']:
+            who = rows['owners'][owner][1]
+            tools.require(mode & 4, f'missing conservative class wildcard in {who}')
+            if mode & 3 == 2:
+                modules.append(who)
+                continue
+            tools.require(guard and members, 'incomplete group proof')
+            groups += 1
+            for sym, facet in uses:
+                supplier, name = rows['symbols'][sym][1:3]
+                tools.require(rows['facets'][facet][0] == 10, 'wrong contract facet')
+                links.append((who, rows['owners'][supplier][1], name))
+    expected = [('OnlyFoo', 'Origin', 'foo'), ('OpenBoth', 'Origin', 'foo'),
+                ('OnlyBar', 'Origin', 'bar'), ('Hidden', 'Origin', 'bar'),
+                ('FarFoo', 'OnlyFoo', 'usingFoo'), ('FarBar', 'OnlyBar', 'usingBar')]
+    sources = sorted(p.stem for p in work.glob('*.emlf'))
+    tools.require(sorted(modules) == sources and groups == 11 and sorted(links) == sorted(expected),
+                  f'wrong observed module dependencies: {modules}, {groups}, {links}')
+    return sorted(links)
+
+
+def symbol_cutoff(scratch, compiler):
+    """Drive the real step planner. Each edit also runs a fresh artifact checker."""
+    work = (scratch / 'cutoff').resolve()
+    work.mkdir()
+    store = work / 'store'
+    store.mkdir(mode=0o700)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('MLF_')}
+    env['MLF_CHECKED_STORE'] = str(store)
+
+    def pack(fields):
+        return ''.join(f'{len(str(f))}:{f}' for f in fields)
+
+    def write(name, text):
+        path = work / name
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def source(name, text):
+        return write(name + '.emlf', f'module {name} where\n{text}\n')
+
+    def spec(name, rows, deps):
+        members = pack(pack([who, source(who, body)]) for who, body in rows.items())
+        return write(name + '.spec', pack(['MLF-CRATE-1', f'test-{name}/1.0.0/library', '', 'false',
+                                           members, pack(deps), work / (name + '-cache'), work / 'builtin']))
+
+    origin = 'foo = 5\nbar = 7'
+    spare = 'seed = 8'
+    a = spec('alpha', dict(Origin=origin, Spare=spare), [])
+    b = spec('beta', dict(OnlyFoo='import Origin (foo)\nusingFoo = foo',
+                          OnlyBar='import Origin (bar)\nusingBar = bar',
+                          OpenBoth='import Origin\nimport Spare\nvisible = foo',
+                          EmptyImport='import Origin ()\nunit = 19',
+                          Hidden='import Origin hiding (foo)\nvisibleBar = bar',
+                          Shadow='import Origin\nshadow foo = foo',
+                          NoDecl=''), [work / 'alpha.mlfci'])
+    c = spec('gamma', dict(FarFoo='import OnlyFoo (usingFoo)\nfarFoo = usingFoo',
+                           FarBar='import OnlyBar (usingBar)\nfarBar = usingBar'), [work / 'beta.mlfci'])
+    plan = write('steps', pack(['MLF-CRATE-PLAN-1', pack([pack([a, work / 'alpha']),
+                                                          pack([b, work / 'beta'])])]))
+    crates = ('alpha', 'beta', 'gamma')
+    args = ['--steps', plan, c, '-o', work / 'gamma']
+
+    def invoke(*flags, fresh=False, error=None, **extra):
+        mode = (['checked-artifacts', '--no-incremental', '--verify-artifacts']
+                if fresh else ['checked-modules'])
+        result = subprocess.run([compiler, 'build', '--emit', *mode, *flags, *args], cwd=work,
+                                capture_output=True, timeout=120, env={**env, **extra})
+        tools.require(result.returncode == int(error is not None) and not result.stdout and
+                      (error in result.stderr if error else not result.stderr),
+                      f'cutoff {mode}: {result.returncode} {result.stderr[:512]!r}')
+        return result.stderr
+
+    def products(names=None):
+        return {p.name: p.read_bytes() for name in (crates if names is None else names)
+                for p in (work / f'{name}.mlfci', work / f'{name}.mlfco')}
+
+    def reports():
+        return [json.loads((work / (name + '.queries')).read_bytes()) for name in crates]
+
+    comparisons = []
+
+    def compare(**extra):
+        invoke(**extra)
+        pair, decisions = products(), reports()
+        invoke(fresh=True)
+        tools.require(products() == pair, f'cutoff changed fresh bytes: {decisions}')
+        comparisons.append(dict(reports=decisions, sha256={file: hashlib.sha256(raw).hexdigest()
+                                                         for file, raw in pair.items()}))
+        return decisions
+
+    def check(report, reason, dirty=(), calls=0, reused=0):
+        actual = {r['module'] for r in report['modules'] if r['action'] == 'check'}
+        tools.require(report['reason'] == reason and actual == set(dirty), f'{reason} {dirty}: {report}')
+        if reason in ('exact', 'resealed'):
+            tools.require(report['checked_modules'] == 0 and report['reused_modules'] == len(report['modules'])
+                          and all(m['action'] == 'reuse' for m in report['modules']), report)
+        if reason == 'partial':
+            tools.require(report['work'] == dict(inference_calls=calls, accepted=calls, reused=reused,
+                                                 rejected_trials=0) and not any(report['discarded'].values()),
+                          f'wrong inference count: {report}')
+
+    cold = compare()
+    tools.require(all(r['reason'] == 'no-exact-generation' for r in cold), cold)
+    baseline = products()
+    links = check_cutoff_streams(work)
+    for text in ('foo = 6\nbar = 7', origin, origin + '\nfresh = True', origin):
+        source('Origin', text)
+        upstream, middle, downstream = compare()
+        check(upstream, 'partial', ['Origin'], len(text.splitlines()), 1)
+        for r in (middle, downstream):
+            check(r, 'resealed')
+        if 'fresh' in text:
+            for name, report, reused in [('beta', middle, 6), ('gamma', downstream, 2)]:
+                tools.require(report['repinned'] and not any(report['discarded'].values()) and
+                              report['work'] == dict(inference_calls=0, accepted=0,
+                                                     reused=reused, rejected_trials=0), report)
+                for suffix, kind in [('mlfci', 2), ('mlfco', 1)]:
+                    file = f'{name}.{suffix}'
+                    old, new = (blocks(raw[file], kind) for raw in (baseline, products()))
+                    tools.require(old[0] != new[0] and old[1:] == new[1:], f'wrong reseal of {file}')
+            invoke(MLF_DISK_AUDIT='1')
+            for report in reports():
+                check(report, 'exact')
+        if text == origin:
+            tools.require(products() == baseline, 'cutoff failed to reproduce the original pair')
+
+    for text in ('foo = True\nbar = 7', origin):
+        source('Origin', text)
+        upstream, middle, downstream = compare(MLF_DISK_AUDIT='1')
+        check(upstream, 'partial', ['Origin'], 2, 1)
+        check(middle, 'partial', ['OnlyFoo', 'OpenBoth'], 2, 4)
+        check(downstream, 'partial', ['FarFoo'], 1, 1)
+        tools.require(middle['repinned'] and downstream['repinned'], 'missing transitive repin')
+        invoke()
+        for r in reports():
+            check(r, 'exact')
+
+    # Losing an upstream snapshot cuts off the old plan. A new verified
+    # provider cannot stand in for the consumer's old provider.
+    (work / 'alpha.mlfci').write_bytes(b'not a checked interface')
+    source('Origin', 'foo = True\nbar = 7')
+    lost = compare()
+    tools.require([r['reason'] for r in lost] ==
+                  ['damaged-generation', 'no-exact-generation', 'no-exact-generation'] and
+                  [r['work']['inference_calls'] for r in lost] == [3, 6, 2], lost)
+    source('Origin', origin)
+    compare()
+    tools.require(products() == baseline, 'bad plan recovery')
+
+    # The other exported symbol has different readers, including a
+    # hiding import. The lexical binder named foo is never an import.
+    for text in ('foo = 5\nbar = True', origin):
+        source('Origin', text)
+        upstream, middle, downstream = compare()
+        check(upstream, 'partial', ['Origin'], 2, 1)
+        check(middle, 'partial', ['Hidden', 'OnlyBar'], 2, 4)
+        check(downstream, 'partial', ['FarBar'], 1, 1)
+
+    # A losing open import is absent from all previously selected symbols.
+    # A new winner must still be diagnosed before entering group reuse.
+    source('Spare', spare + '\nfoo = 1')
+    before = products(crates[1:])
+    diagnostic = b'OpenBoth.emlf: ambiguous name foo: Origin.foo, Spare.foo'
+    actual = invoke(error=diagnostic)
+    # Spare precedes Origin in the object schedule. Adding a group
+    # shifts Origin's package ordinals without changing either body.
+    check(json.loads((work / 'alpha.queries').read_bytes()), 'partial', ['Spare'], 2, 2)
+    tools.require(products(crates[1:]) == before, 'published ambiguous consumers')
+    tools.require(invoke(fresh=True, error=diagnostic) == actual, 'changed ambiguity diagnostic')
+    source('Spare', spare)
+    invoke(MLF_DISK_AUDIT='1')
+    check(reports()[0], 'partial', ['Spare'], 1, 2)
+    tools.require(products() == baseline, 'wrong recovery after ambiguity')
+    for flags, extra in [(['--no-incremental'], {}), ([], {'MLF_INCREMENTAL': '0'})]:
+        previous = {p: p.read_bytes() for p in store.iterdir() if p.is_file()}
+        invoke(*flags, **extra)
+        tools.require(products() == baseline and not list(work.glob('*.queries')) and
+                      previous == {p: p.read_bytes() for p in store.iterdir() if p.is_file()},
+                      'disabled cutoff changed an artifact or the store')
+    # Within a group the ordered parameter list may run against the
+    # stream's symbol numbering. Both orders must survive a round trip.
+    source('OpenBoth', 'import Origin\nimport Spare\nvisible = (foo, bar)\nagain = (bar, foo)')
+    compare(MLF_DISK_AUDIT='1')
+    source('Origin', origin + '\nfresh = True')
+    _, middle, downstream = compare(MLF_DISK_AUDIT='1')
+    check(middle, 'resealed')
+    check(downstream, 'resealed')
+    original = comparisons
+    comparisons = []
+
+    # Change the saved term block, with and without a valid new directory.
+    # Neither a valid outer seal nor the unchanged public CO is sufficient.
+    for reseal in (False, True):
+        saved = products()['beta.mlfco']
+        hits = []
+        for path in work.rglob('*.mlfgen'):
+            fields = list(module_frames(path.read_bytes()))
+            if fields[2] == saved:
+                hits.append((path, fields))
+        tools.require(len(hits) == 1, 'ambiguous private consumer generation')
+        path, fields = hits[0]
+        parts = blocks(saved, 1)
+        i = max(range(2, len(parts)), key=lambda j: len(parts[j]))
+        n = len(parts[i]) // 2
+        parts[i] = parts[i][:n] + bytes([parts[i][n] ^ 1]) + parts[i][n + 1:]
+        damaged = envelope(1, parts)
+        if not reseal:
+            end = 16 + sum(map(len, parts))
+            damaged = damaged[:end] + saved[end:]
+        tools.require(len(damaged) == len(saved) and damaged != saved, 'invalid payload control')
+        fields[2] = damaged
+        path.write_bytes(b''.join(map(frame, fields)))
+        source('Origin', origin)
+        _, middle, downstream = compare()
+        tools.require(middle['reason'] == 'damaged-generation' and
+                      downstream['reason'] == 'no-exact-generation', (middle, downstream))
+        invoke(MLF_DISK_AUDIT='1')
+        for report in reports():
+            check(report, 'exact')
+        source('Origin', origin + '\nfresh = True')
+        compare()
+
+    # A change in first-use order must update the remote index, even with
+    # identical names, types and the same provider paths.
+    source('Origin', origin)
+    b = spec('beta', dict(Readers='import Origin\na = foo\nb = bar'), [work / 'alpha.mlfci'])
+    short = write('short', pack(['MLF-CRATE-PLAN-1', pack([pack([a, work / 'alpha'])])]))
+    crates = ('alpha', 'beta')
+    args = ['--steps', short, b, '-o', work / 'beta']
+
+    def order():
+        _, consumer = compare()
+        index = blocks(products()['beta.mlfco'], 1)[1]
+        tools.require(index.count(b'foo') == index.count(b'bar') == 1, 'ambiguous index keys')
+        return index.index(b'foo') < index.index(b'bar'), consumer
+
+    first, _ = order()
+    source('Readers', 'import Origin\na = bar\nb = foo')
+    source('Origin', origin + '\nfresh = True')
+    second, changed = order()
+    tools.require(first != second and changed['checked_modules'] == 1 and
+                  changed['work']['accepted'] == 2, changed)
+    current, warm = order()
+    tools.require(current == second, 'unstable index order')
+    check(warm, 'exact')
+    # The unsigned result is polymorphic. Its local evidence trial cannot
+    # discharge the whole group. Replay that rejection before reusing it.
+    source('Readers', 'import Origin\nclass Score a where { score :: a -> Int; score _ = 7 }\n'
+                      'instance Score Int where {}\ncopy x = let n = score foo in (x, n)')
+    _, before = compare()
+    tools.require(before['work'] == dict(inference_calls=5, accepted=4,
+                                         reused=0, rejected_trials=1), before)
+    source('Origin', origin)
+    _, replay = compare()
+    check(replay, 'resealed')
+    tools.require(replay['repinned'] and not any(replay['discarded'].values()) and
+                  replay['work'] == dict(inference_calls=1, accepted=0,
+                                         reused=4, rejected_trials=1), replay)
+    pair = products()
+    invoke('--verify-artifacts')
+    tools.require(products() == pair and all(r['reason'] == 'unmanaged' for r in reports()),
+                  'explicit verification reused a generation or changed the pair')
+    for report in compare(MLF_DISK_AUDIT='1'):
+        check(report, 'exact')
+    return dict(comparisons=original, controls=comparisons, links=links,
+                ambiguity=actual.decode('utf-8'))
+
+
 def checked_modules(scratch, compiler):
     """Exercise package reuse, mirror recovery and dependency changes on the host."""
     work = (scratch / 'modules').resolve()
@@ -775,21 +1094,29 @@ def checked_modules(scratch, compiler):
     edit('A.emlf', 'seed = 42', 'seed = 43', {'A', 'B'}, 2)
     edit('Self.emlf', 'local = 5', 'local = 6', {'Self'}, 1)
 
-    # An inferred public type change invalidates the attempted cut.
-    # Keep the failed work separate from the final check.
-    path = work / 'Self.emlf'
-    original = path.read_text(encoding='utf-8')
-    for content in (original.replace('local = 5', 'local = True'), original):
-        write(path.name, content)
-        invoke(*args)
-        report = json.loads(reports[0].read_bytes())
-        tools.require(report['reason'] == 'full-fallback' and report['work'] == counts(3)
-                      and report['discarded']['inference_calls'] == 1 and report['checked_modules'] == 4,
-                      f'wrong public change fallback: {report}')
-        fresh = {p: p.read_bytes() for p in pairs}
-        invoke('--no-incremental', '--verify-artifacts', *args, emit='checked-artifacts')
-        tools.require(all(p.read_bytes() == raw for p, raw in fresh.items()), 'fallback differs')
-    check(['exact'] * 2, [retained] * 2)
+    # The inferred public type changes, but neither the other local
+    # component nor the external consumer uses that symbol.
+    edit('Self.emlf', 'local = 5', 'local = True', {'Self'}, 1)
+
+    # Both modules need checking, but a trial has reused the independent
+    # group in Reader. Discard the entire trial and count its work separately.
+    trial = spec('trial', dict(Input='item = 5', Reader='import Input (item)\ncopy = item\nother = 3'))
+    trial_args = [trial, '-o', work / 'trial']
+    invoke(*trial_args)
+    write('Input.emlf', 'module Input where\nitem = True\n')
+    invoke(*trial_args)
+    fallback = json.loads((work / 'trial.queries').read_bytes())
+    tools.require(fallback['reason'] == 'full-fallback' and not fallback['repinned']
+                  and fallback['checked_modules'] == 2 and fallback['reused_modules'] == 0
+                  and fallback['work'] == counts(3) and fallback['discarded'] == counts(2, 1),
+                  f'wrong abandoned trial: {fallback}')
+    full = {path: path.read_bytes() for path in (work / 'trial.mlfci', work / 'trial.mlfco')}
+    invoke('--no-incremental', '--verify-artifacts', *trial_args, emit='checked-artifacts')
+    tools.require(all(path.read_bytes() == data for path, data in full.items()), 'fallback changed fresh bytes')
+    invoke(*trial_args)
+    hit = json.loads((work / 'trial.queries').read_bytes())
+    tools.require(hit['reason'] == 'exact' and hit['reused_modules'] == 2 and hit['checked_modules'] == 0
+                  and all(path.read_bytes() == data for path, data in full.items()), f'wrong trial recovery: {hit}')
 
     # A valid prior table with different members is a miss, even on shrink.
     renamed = {('Other' if key == 'Empty' else key): value for key, value in alpha.items()}
@@ -868,8 +1195,12 @@ def checked_modules(scratch, compiler):
         decision(name, 'exact')
     write('Origin.emlf', 'module Origin where\nhidden = 43\nseed :: Int\nseed = hidden\n')
     invoke(*chain_args)
-    for name in ('origin', 'relay', 'top'):
-        decision(name, 'no-exact-generation')
+    decision('origin', 'no-exact-generation')
+    for name in ('relay', 'top'):
+        decision(name, 'resealed')
+    edited = products()
+    invoke('--no-incremental', '--verify-artifacts', *chain_args, emit='checked-artifacts')
+    tools.require(products() == edited, 'symbol cutoff differs from full verification')
 
     # Bare deriving in the guest syntax uses the intrinsic class even
     # when the source import supplies only Int. The selector stays hidden.
@@ -1259,29 +1590,6 @@ instance K Bool where
 
     # Use the block directory to edit only the intended block. Reconstruct
     # the complete envelope before editing to check every boundary.
-    def blocks(blob, kind):
-        offset = struct.unpack_from('<Q', blob, len(blob) - 48)[0]
-
-        def number():
-            nonlocal offset
-            value = shift = 0
-            while True:
-                byte = blob[offset]
-                offset += 1
-                value |= (byte & 127) << shift
-                if byte < 128:
-                    return value
-                shift += 7
-
-        result = []
-        for _ in range(number()):
-            start, length = number(), number()
-            result.append(blob[start:start+length])
-            width = number()
-            offset += width + 32
-        tools.require(envelope(kind, result) == blob, 'object control block boundaries')
-        return result
-
     def edited(name, tag, block, before, after, reason):
         ci, co = images(name)
         parts = blocks(co, 1)
@@ -1572,7 +1880,8 @@ def main():
     output = args.output.resolve()
     tools.require(not output.is_relative_to(receipt.parent), 'output overlaps producer')
     output.mkdir()
-    files = (receipt, FIXTURE, Path(__file__), Path(tools.__file__), tools.RUNNER, ROOT / 'runtime/mlf_runtime.c')
+    files = (receipt, FIXTURE, Path(__file__), Path(deps.__file__), Path(tools.__file__),
+             tools.RUNNER, ROOT / 'runtime/mlf_runtime.c')
     inputs = {str(path): tools.sha(path) for path in files}
     producer = authenticate_build(receipt, receipt.parent / 'bin', ROOT)
     with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -1581,6 +1890,7 @@ def main():
         tools.require(set(images) == {'ghc', 'llvm', 'mlf-ncg'}, 'missing owner fixture')
         results = qualify(output, Path(directory), binaries)
         results['plan'] = checked_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)
+        results['cutoff'] = symbol_cutoff(Path(directory), receipt.parent / 'bin/emlf')
         results['modules'] = checked_modules(Path(directory), receipt.parent / 'bin/emlf')
         results['installed'] = installed_links(Path(directory), receipt.parent / 'bin/emlf', producer)
         results['graph'] = graph_artifacts(output, Path(directory), receipt.parent / 'bin/emlf', binaries)

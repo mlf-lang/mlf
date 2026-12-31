@@ -95,7 +95,13 @@ pack identity ci co row groups session = do
   frame identity ci co row groups (\h -> putFrame h graph)
 
 -- This private module receipt is independent of both public wire formats.
-packModules identity ci co receipt = frame identity ci co "MLF-MODULES-2" receipt (\_ -> ioReturn ())
+-- If the optional stream cannot fit beside the pair, leave its frame
+-- empty. This generation can still serve an exact hit.
+packModules identity ci co (receipt,dp) =
+  frame identity ci co "MLF-MODULES-3" receipt (\h -> do
+    used <- checked (byteBufLengthOrError h)
+    n <- lengthByteArray dp
+    if W.varBytes n + n <= Storage.maxBytes - used then putFrame h dp else byteBufPutVarInt h 0)
 
 frame identity ci co row groups finish =
   buffer (\h -> do
@@ -128,9 +134,14 @@ textFrame raw span = do
 -- Only the separately committed stamp permits skipping graph decoding.
 -- Rehash the exact snapshot from which we extract the replay fields.
 open :: String -> String -> ByteArray -> IO (ByteArray,ByteArray,String,String)
-open = openImage False
+open identity expected raw = do
+  (i,o,r,g,_) <- openImage False identity expected raw
+  ioReturn (i,o,r,g)
 
-openModules = openImage True
+openModules identity expected raw = do
+  (i,o,r,g,span) <- openImage True identity expected raw
+  stream <- readFrame raw span
+  ioReturn (i,o,r,(g,stream))
 
 openImage modules identity expected raw = do
   actual <- stamp raw
@@ -142,16 +153,15 @@ openImage modules identity expected raw = do
         co <- spanOf
         row <- spanOf
         groups <- spanOf
-        if modules then W.returnRead () else do
-          graph <- spanOf
-          W.checkRead (snd graph > 0) "empty generation graph"
-        W.returnRead (binding,ci,co,row,groups)
-  (binding,ci,co,row,groups) <- W.runSection raw 0 size layout >>= need
+        extra <- spanOf
+        W.checkRead (modules || snd extra > 0) "empty generation graph"
+        W.returnRead (binding,ci,co,row,groups,extra)
+  (binding,ci,co,row,groups,extra) <- W.runSection raw 0 size layout >>= need
   recorded <- textFrame raw binding
   check (eqString recorded identity) "generation identity mismatch"
   i <- readFrame raw ci
   o <- readFrame raw co
   r <- textFrame raw row
   g <- textFrame raw groups
-  check (not modules || (eqString r "MLF-MODULES-2" && not (eqString g ""))) "invalid module generation"
-  ioReturn (i,o,r,g)
+  check (not modules || (eqString r "MLF-MODULES-3" && not (eqString g ""))) "invalid module generation"
+  ioReturn (i,o,r,g,extra)
