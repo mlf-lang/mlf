@@ -5,5 +5,5 @@
 module Bootstrap.Version where {
   import MLF.Primitive;
   version :: String;
-  version = "0.3.0"
+  version = "0.4.0"
 }

@@ -56,7 +56,7 @@ support = "@support" :: Key
 
 probe = "CguProbe" :: Key
 
-targetName = "mlf-crates/0.3.0/library" :: Key
+targetName = "mlf-crates/0.4.0/library" :: Key
 
 probeName = "dev-probe/1/library" :: Key
 

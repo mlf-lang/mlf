@@ -1,6 +1,6 @@
 format = 1
 name = "mlf-interpreter"
-version = "0.3.0"
+version = "0.4.0"
 source-syntax = "shared-haskell-v1"
 
 [dependencies]

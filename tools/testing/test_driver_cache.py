@@ -266,7 +266,7 @@ class DriverCacheTests(unittest.TestCase):
             'cache_directory': str(ncg_source), 'builds': builds,
             'toolchain': {
                 'backend': 'mlf-ncg',
-                'backend-crates': {'mlf-backend-drivers/0.3.0/target-llvm': 'llvm'},
+                'backend-crates': {'mlf-backend-drivers/0.4.0/target-llvm': 'llvm'},
                 'native-crate-target': native_target,
             },
         }
