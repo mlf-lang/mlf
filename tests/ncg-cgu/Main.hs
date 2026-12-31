@@ -273,5 +273,427 @@ exercise target edit =
 
 main :: IO ()
 main = do
+  L.mapM_ cleanChecks supportedTargets
   count <- getArgCount
   L.mapM_ (\t -> exercise t (count > 0)) supportedTargets
+
+-- No matching on helper names. Feed the same cleaned graphs to all four
+-- emitters, including the trap, overflow and collecting paths.
+cleanChecks :: Target -> IO ()
+cleanChecks target = do
+  let edge i = LowEdge i []
+      ret = LRet [LImm 12]
+      raw v = LUnary v LI64 (LBitcast LGc) (LReg 0)
+      index v a =
+        [ LLoad v LI64 (LReg a) 0,
+          raw (v + 1),
+          LBin (v + 2) LI64 LAShr (LReg (v + 1)) (LImm 1),
+          LUnary (v + 3) LI1 (LTrunc LI64) (LReg (v + 1)),
+          LCmp (v + 4) LI64 LULt (LReg (v + 2)) (LReg v),
+          LBin (v + 5) LI1 LAnd (LReg (v + 3)) (LReg (v + 4))
+        ]
+      array mid =
+        LowFunction
+          "checked"
+          False
+          [(0, LGc), (1, LPtr)]
+          [LGc]
+          [ H.block 5 (index 2 1) (LBranch (LReg 7) (edge 4) (edge 3)),
+            H.block 3 [] LTrap,
+            H.block 4 (L.append mid (LCopy 8 LPtr (LReg 1) : index 9 8)) (LBranch (LReg 14) (edge 2) (edge 1)),
+            H.block 1 [] LTrap,
+            H.block 2 [LOverflow 15 16 LAdd (LReg 10) (LImm 2), LUnary 17 LGc (LBitcast LI64) (LReg 15)] (LBranch (LReg 16) (edge 3) (edge 0)),
+            H.block 0 [] (LRet [LReg 17])
+          ]
+      clean f = case N.cleanLow f of
+        out@(LowFunction _ _ _ _ bs) -> case N.validate M.empty out of
+          Left err -> panic err
+          Right () -> bs
+      store = LStore LI64 (LImm 1) (LReg 1) 0
+      collect = LCall [] (LSymbol "mlf_gc_collect") []
+      loads op = case op of
+        LLoad _ _ _ _ -> True
+        _ -> False
+      shifts op = case op of
+        LBin _ _ LAShr _ _ -> True
+        _ -> False
+      barrier mid n = case clean (array mid) of
+        [_, _, LowBlock 4 _ body (LBranch (LReg 13) _ _), LowBlock 1 _ _ LTrap, _, _] ->
+          L.length (L.filter loads body) == 1 && L.length (L.filter shifts body) == n
+        _ -> False
+  case clean (array []) of
+    [LowBlock 5 _ _ (LBranch (LReg 7) _ (LowEdge 3 [])), LowBlock 3 _ _ LTrap, LowBlock 4 _ body (LJump (LowEdge 2 [])), LowBlock 2 _ (LOverflow _ _ _ _ _ : _) (LBranch (LReg 16) _ _), _] ->
+      check (L.null (L.filter loads body) && L.null (L.filter shifts body)) "redundant array access"
+    _ -> panic "lost first trap or overflow"
+  check (barrier [store] 0 && barrier [LAlloca 18 8 8] 0 && barrier [collect] 1) "invalid knowledge across effects"
+  let go = LowEdge 2 [LImm 12, LReg 0]
+      args =
+        LowFunction
+          "arguments"
+          False
+          [(0, LGc), (1, LI1)]
+          [LGc]
+          [ H.block 0 [LCopy 4 LGc (LImm 12)] (LBranch (LReg 1) go (edge 1)),
+            H.block 1 [] (LSwitch LI1 (LReg 1) [(0, go), (1, edge 3)] go),
+            LowBlock 2 [(2, LGc), (3, LGc)] [] (LRet [LReg 3]),
+            H.block 3 [] (LJump go)
+          ]
+  case clean args of
+    [LowBlock _ _ [] (LBranch _ (LowEdge _ [LReg 0]) _), LowBlock _ _ _ (LSwitch _ _ [(0, LowEdge 2 [LReg 0]), (1, LowEdge 3 [])] (LowEdge 2 [LReg 0])), LowBlock _ [(3, LGc)] _ _, LowBlock _ _ _ (LJump (LowEdge _ [LReg 0]))] -> ioReturn ()
+    _ -> panic "unused block arguments"
+  let test d k = [raw d, LBin (d + 1) LI64 LAnd (LReg d) (LImm k), LCmp (d + 2) LI64 LNe (LReg (d + 1)) (LImm 0)]
+      diamond mask miss =
+        LowFunction
+          "diamond"
+          False
+          [(0, LGc), (1, LI1)]
+          [LGc]
+          [ H.block 0 (test 2 mask) (LBranch (LReg 4) (edge 1) (edge miss)),
+            H.block 1 [] (LBranch (LReg 1) (edge 2) (edge 3)),
+            H.block 2 [collect] (LJump (edge 3)),
+            H.block 3 (test 5 1) (LBranch (LReg 7) (edge 4) (edge 5)),
+            H.block 4 [] ret,
+            H.block 5 [] LTrap
+          ]
+      folded f = case clean f of
+        _ : _ : _ : LowBlock 3 _ _ (LJump (LowEdge 4 [])) : _ -> True
+        _ -> False
+  check (folded (diamond 1 5) && L.not (folded (diamond 15 5)) && L.not (folded (diamond 1 3))) "unsound tag implication"
+  let bump body =
+        LowFunction
+          "cursor"
+          False
+          []
+          [LGc]
+          [ H.block 0 [] (LTryBump 16 1 1 2),
+            LowBlock 1 [(0, LPtr)] body ret,
+            H.block 2 [] LTrap
+          ]
+      initialized = bump [LStore LI64 (LImm 268) (LReg 0) 0, LStore LGc (LImm 1) (LReg 0) 8]
+  -- A literally unused cursor is structurally protected, but the verifier
+  -- still requires initialization before a successful reservation can exit.
+  case N.cleanLow (bump []) of
+    f@(LowFunction _ _ _ _ [_, LowBlock 1 [(0, LPtr)] [] _, _]) -> case N.validate M.empty f of
+      Left _ -> ioReturn ()
+      Right () -> panic "accepted an uninitialized reservation"
+    _ -> panic "lost implicit cursor"
+  case clean initialized of
+    [_, LowBlock 1 [(0, LPtr)] _ _, _] -> ioReturn ()
+    _ -> panic "invalid initialized cursor"
+  let shared v =
+        if v == 33
+          then []
+          else LBin v LI1 LAnd (LReg (v - 1)) (LReg (v - 1)) : shared (v + 1)
+      dag =
+        LowFunction
+          "conjunction"
+          False
+          [(0, LGc)]
+          [LGc]
+          [ H.block 0 (raw 1 : LUnary 2 LI1 (LTrunc LI64) (LReg 1) : shared 3) (LBranch (LReg 32) (edge 1) (edge 3)),
+            H.block 1 (test 33 1) (LBranch (LReg 35) (edge 2) (edge 3)),
+            H.block 2 [] ret,
+            H.block 3 [] LTrap
+          ]
+  case clean dag of
+    [LowBlock 0 _ _ (LBranch (LReg 32) _ _), LowBlock 1 _ _ (LJump (LowEdge 2 [])), _, _] -> ioReturn ()
+    _ -> panic "lost odd fact in shared conjunction"
+  let branch v i = LBranch (LReg v) (edge i) (edge 6)
+      trap = H.block 6 [] LTrap
+      result i v = H.block i [] (LRet [LReg v])
+      scalar name ps main = LowFunction name False ps [LI64] (L.append main [trap])
+      trunc d x = LUnary d LI1 (LTrunc LI64) (LReg x)
+      shift d x = LBin d LI64 LAShr (LReg x) (LImm 1)
+      -- Each comparison adds a distinct bound to the same index.
+      chain i =
+        if i == 64
+          then []
+          else
+            let n = 3 + 3 * i
+             in LLoad n LI64 (LReg 1) (8 * i)
+                  : LCmp (n + 1) LI64 LULt (LReg 0) (LReg n)
+                  : LBin (n + 2) LI1 LAnd (LReg (n - 1)) (LReg (n + 1))
+                  : chain (i + 1)
+      bounds =
+        scalar
+          "bounds"
+          [(0, LI64), (1, LPtr)]
+          [ H.block 0 (trunc 2 0 : chain 0) (branch 194 1),
+            H.block 1 [LCmp 195 LI64 LULt (LReg 0) (LReg 3)] (branch 195 2),
+            result 2 0
+          ]
+      early =
+        scalar
+          "opaque"
+          [(0, LGc)]
+          [ H.block 0 [raw 1, shift 2 1, trunc 3 1] (branch 3 1),
+            H.block 1 [shift 4 1] (LRet [LReg 4])
+          ]
+  case clean bounds of
+    [_, LowBlock 1 _ [] (LJump (LowEdge 2 [])), _, _] -> ioReturn ()
+    _ -> panic "lost shared index bounds"
+  case clean early of
+    [_, LowBlock 1 _ [LBin 4 LI64 LAShr _ _] (LRet [LReg 4]), _] -> ioReturn ()
+    _ -> panic "reused opaque shift"
+  let inputs = [(0, LGc), (1, LI1), (2, LI64)]
+      tag = [raw 3, trunc 4 3]
+      checked v = [shift 6 v, trunc 7 v, LCmp 8 LI64 LULt (LReg 6) (LReg 2), LBin 9 LI1 LAnd (LReg 7) (LReg 8)]
+      indirect =
+        scalar
+          "indirect"
+          inputs
+          [ H.block 0 tag (LJump (edge 1)),
+            H.block 1 [] (branch 4 2),
+            H.block 2 (raw 5 : checked 5) (branch 9 3),
+            result 3 6
+          ]
+      join name rest =
+        scalar
+          name
+          inputs
+          (H.block 0 tag (branch 4 1) : H.block 1 [] (LBranch (LReg 1) (edge 2) (edge 3)) : H.block 2 [] (LJump (edge 3)) : rest)
+      old = join "view" [H.block 3 (checked 3) (branch 9 4), result 4 6]
+      select = [LSelect 8 LGc (LReg 1) (LReg 0) (LImm 1), LUnary 9 LI64 (LBitcast LGc) (LReg 8), shift 10 9]
+      guarded = join "guarded" [H.block 3 [raw 5, trunc 6 5] (branch 6 4), H.block 4 select (LRet [LReg 10])]
+      grandchild = join "grandchild" [H.block 3 (test 5 1) (branch 7 4), H.block 4 [] (LJump (edge 5)), H.block 5 select (LRet [LReg 10])]
+      intact bs = case L.reverse bs of
+        _ : _ : LowBlock _ _ code (LBranch (LReg 9) _ _) : _ -> case L.reverse code of
+          LBin 9 LI1 LAnd _ _ : LCmp 8 LI64 LULt _ _ : LUnary 7 LI1 (LTrunc LI64) _ : LBin 6 LI64 LAShr _ _ : _ -> True
+          _ -> False
+        _ -> False
+      kept f = case clean f of
+        _ : _ : _ : LowBlock 3 _ _ (LBranch _ _ _) : _ -> True
+        _ -> False
+  check (intact (clean indirect) && intact (clean old)) "lost checked unbox"
+  check (kept guarded && kept grandchild) "lost local guard for select"
+  let header d = LLoad d LI8 (LReg 1) (0 - 8)
+      box name ps prefix =
+        scalar
+          name
+          ps
+          [ H.block 0 (L.append prefix [raw 3, LUnary 4 LI64 (LBitcast LGc) (LReg 1), LBin 5 LI64 LAnd (LReg 4) (LImm 15), LCmp 6 LI64 LEq (LReg 5) (LImm 8), trunc 7 3, LBin 8 LI1 LAnd (LReg 6) (LReg 7)]) (branch 8 1),
+            H.block 1 [header 9, LCmp 10 LI8 LEq (LReg 9) (LImm 6)] (branch 10 2),
+            H.block 2 [LLoad 11 LI64 (LReg 1) 0, raw 12, LBin 13 LI64 LAdd (LReg 11) (LReg 12)] (LRet [LReg 13])
+          ]
+      small = box "small" [(0, LGc), (2, LI1)] [LSelect 1 LGc (LReg 2) (LImm 1) (LImm 3)]
+      repeated = box "header" [(0, LGc), (1, LGc)] [header 14]
+      two f = case clean f of
+        [_, LowBlock 1 _ [LLoad 9 LI8 _ _, LCmp 10 LI8 LEq (LReg 9) _] _, _, _] -> True
+        _ -> False
+      reload name body c =
+        scalar
+          name
+          [(0, LPtr)]
+          [ H.block 0 (LLoad 1 LGc (LReg 0) 0 : LUnary 2 LI64 (LBitcast LGc) (LReg 1) : body) (branch c 1),
+            H.block 1 [LLoad 5 LGc (LReg 0) 0, LLoad 6 LI64 (LReg 5) 0] (LRet [LReg 6])
+          ]
+      odd = reload "odd" [trunc 3 2] 3
+      even = reload "even" [LBin 3 LI64 LAnd (LReg 2) (LImm 7), LCmp 4 LI64 LEq (LReg 3) (LImm 4)] 4
+      fresh f = case clean f of
+        [_, LowBlock 1 _ [LLoad 5 LGc _ _, LLoad 6 LI64 (LReg 5) _] _, _] -> True
+        _ -> False
+  check (two small && two repeated) "changed INTEGER header proof"
+  check (fresh odd && fresh even) "reused locally refined handle"
+  let aliases name body =
+        scalar
+          name
+          [(0, LPtr)]
+          [ H.block 0 [LLoad 1 LGc (LReg 0) 0, LLoad 2 LGc (LReg 0) 0, LUnary 3 LI64 (LBitcast LGc) (LReg 2), trunc 4 3] (branch 4 1),
+            H.block 1 body (LRet [LReg 6])
+          ]
+      preBranchAlias = aliases "preBranch" [LLoad 6 LI64 (LReg 1) 0]
+      aliasedReload = aliases "aliases" [LLoad 5 LGc (LReg 0) 0, LLoad 6 LI64 (LReg 5) 0]
+      view d v = LUnary d LI64 (LBitcast LGc) (LReg v)
+      proof = H.block 5 [view 16 15, trunc 17 16] (branch 17 0)
+      foldedAndReload =
+        scalar
+          "nestedReload"
+          [(0, LPtr), (1, LI1), (15, LGc)]
+          [ proof,
+            H.block 0 [view 18 15, trunc 19 18, LLoad 2 LGc (LReg 0) 0, LUnary 3 LI64 (LBitcast LGc) (LReg 2), trunc 4 3, LBin 5 LI1 LAnd (LReg 19) (LReg 4), LBin 6 LI1 LAnd (LReg 1) (LReg 5)] (branch 6 1),
+            H.block 1 [LLoad 7 LGc (LReg 0) 0, LLoad 8 LI64 (LReg 7) 0] (LRet [LReg 8])
+          ]
+      less d = LCmp d LI64 LULt (LReg 1) (LReg 2)
+      foldedAnd =
+        scalar
+          "nested"
+          [(0, LGc), (1, LI64), (2, LI64), (3, LI1), (15, LGc)]
+          [ proof,
+            H.block 0 [view 18 15, trunc 19 18, raw 4, trunc 5 4, less 6, LBin 7 LI1 LAnd (LReg 5) (LReg 6), LBin 8 LI1 LAnd (LReg 19) (LReg 7), LBin 9 LI1 LAnd (LReg 3) (LReg 8)] (branch 9 1),
+            H.block 1 [raw 10, trunc 11 10, less 12, LBin 13 LI1 LAnd (LReg 11) (LReg 12)] (branch 13 2),
+            H.block 2 [shift 14 10] (LRet [LReg 14])
+          ]
+  case clean preBranchAlias of
+    [LowBlock 0 _ (LLoad 1 LGc _ _ : LLoad 2 LGc _ _ : _) _, LowBlock 1 _ [LLoad 6 LI64 (LReg 1) _] _, _] -> ioReturn ()
+    _ -> panic "merged handles before refinement"
+  case clean foldedAndReload of
+    [_, LowBlock 0 _ body _, LowBlock 1 _ [LLoad 7 LGc _ _, LLoad 8 LI64 (LReg 7) _] _, _] -> case L.reverse body of
+      LBin 6 LI1 LAnd (LReg 1) (LReg 4) : _ -> ioReturn ()
+      _ -> panic "lost nested conjunction"
+    _ -> panic "merged reload after rewriting conjunction"
+  case clean foldedAnd of
+    [_, _, LowBlock 1 _ _ (LJump (LowEdge 2 [])), _, _] -> ioReturn ()
+    _ -> panic "lost facts after rewriting conjunction"
+  let bad ps i qs = LowFunction "arity" False [] [LGc] [LowBlock 0 ps [] (LJump (edge i)), LowBlock i qs [] ret]
+      malformed f = case N.cleanLow f of
+        out@(LowFunction _ _ _ _ [LowBlock _ ps _ _, LowBlock _ qs _ _]) -> case N.validate M.empty out of
+          Left _ -> L.length ps + L.length qs == 1
+          Right () -> False
+        _ -> False
+      unused = [(0, LGc)]
+      same =
+        LowFunction
+          "same"
+          False
+          [(0, LGc)]
+          [LGc]
+          [ H.block 0 (test 1 1) (LBranch (LReg 3) (edge 1) (edge 1)),
+            H.block 1 (test 4 1) (branch 6 2),
+            H.block 2 [] ret,
+            trap
+          ]
+      distinct =
+        LowFunction
+          "distinct"
+          False
+          [(0, LPtr)]
+          [LI64]
+          [ H.block 0 [LLoad 1 LI64 (LReg 0) 0] (LJump (edge 1)),
+            H.block 1 [LLoad 2 LPtr (LReg 0) 0, LLoad 3 LF64 (LReg 0) 0] (LRet [LReg 1])
+          ]
+  check (malformed (bad [] 1 unused) && malformed (bad unused 1 []) && malformed (bad [] 0 unused)) "repaired invalid input"
+  case clean same of
+    [_, LowBlock 1 _ _ (LBranch (LReg 6) _ _), _, _] -> ioReturn ()
+    _ -> panic "refined a shared destination"
+  case clean distinct of
+    [_, LowBlock 1 _ [LLoad _ LPtr _ _, LLoad _ LF64 _ _] _] -> ioReturn ()
+    _ -> panic "reused load of different type"
+  let masked v d = [LBin d LI64 LAnd (LReg v) (LImm 7), LCmp (d + 1) LI64 LEq (LReg d) (LImm 4)]
+      boxWord d w = LUnary d LGc (LBitcast LI64) (LReg w)
+      literalAnd =
+        LowFunction
+          "literalAnd"
+          False
+          [(0, LGc), (1, LI64)]
+          [LGc]
+          [ H.block 0 (view 2 0 : L.append (masked 2 3) [LBin 5 LI1 LAnd (LImm 1) (LReg 4), trunc 6 1, LBin 7 LI1 LAnd (LReg 5) (LReg 6)]) (LBranch (LReg 7) (edge 1) (edge 2)),
+            H.block 1 [boxWord 8 2] (LRet [LReg 8]),
+            result 2 0
+          ]
+      joinGuard =
+        LowFunction
+          "joinGuard"
+          False
+          [(0, LGc), (1, LGc)]
+          [LGc]
+          [ H.block 0 [view 2 1, raw 3, trunc 4 3] (LBranch (LReg 4) (edge 1) (edge 4)),
+            H.block 1 [raw 5, trunc 6 5] (LBranch (LReg 6) (edge 2) (edge 3)),
+            H.block 2 (masked 2 7) (LBranch (LReg 8) (edge 3) (edge 4)),
+            H.block 3 [boxWord 9 2] (LRet [LReg 9]),
+            result 4 1
+          ]
+      rawPair =
+        scalar
+          "rawPair"
+          [(0, LGc), (1, LGc), (2, LGc), (3, LI1), (4, LI64)]
+          [ H.block 0 (raw 5 : masked 5 6) (branch 7 1),
+            H.block 1 [LSelect 8 LGc (LReg 3) (LReg 0) (LReg 1), view 9 8, view 10 2, LBin 11 LI64 LAnd (LReg 9) (LReg 10), trunc 12 11] (branch 12 2),
+            H.block 2 [view 13 2, shift 14 13, trunc 15 13, LCmp 16 LI64 LULt (LReg 14) (LReg 4), LBin 17 LI1 LAnd (LReg 15) (LReg 16)] (branch 17 3),
+            result 3 14
+          ]
+      badDeadEdge =
+        LowFunction
+          "badEdge"
+          False
+          [(0, LGc), (1, LPtr)]
+          [LGc]
+          [ H.block 0 [LLoad 2 LI64 (LReg 1) 0, raw 3, trunc 4 3] (branch 4 1),
+            H.block 1 [LLoad 5 LI64 (LReg 1) 0, raw 6, trunc 7 6] (LBranch (LReg 7) (edge 2) (LowEdge 6 [LImm 1])),
+            H.block 2 [] ret,
+            trap
+          ]
+      literal op = case op of
+        LBin _ LI1 LAnd (LImm 1) _ -> True
+        _ -> False
+  case clean literalAnd of
+    LowBlock 0 _ body _ : _ -> check (L.any literal body) "exposed literal conjunction guard"
+    _ -> panic "missing literal conjunction"
+  -- Removing the second edge into block 3 exposes a new guard on h.
+  case N.cleanLowResult joinGuard of
+    (True, LowFunction _ _ _ _ (_ : LowBlock 1 _ _ (LJump (LowEdge 2 [])) : _)) -> ioReturn ()
+    _ -> panic "expected changed join"
+  case N.cleanLowResult badDeadEdge of
+    (False, out@(LowFunction _ _ _ _ (_ : LowBlock 1 _ (LLoad 5 _ _ _ : _) (LBranch _ _ (LowEdge 6 [LImm 1])) : _))) -> case N.validate M.empty out of
+      Left _ -> ioReturn ()
+      Right () -> panic "accepted excess edge argument"
+    _ -> panic "hid malformed edge"
+  let casts name code = LowFunction name False [] [LGc] [H.block 0 code (LJump (edge 1)), H.block 1 [] ret]
+      toGc = LUnary 1 LGc (LBitcast LPtr) (LReg 0)
+      staticAddress = casts "staticAddress" [LBin 0 LPtr LAdd (LSymbol "staticAddress") (LImm 8), toGc]
+      frameAddress = casts "frameAddress" [LAlloca 0 8 8, toGc]
+      integerAddress = casts "integerAddress" [LUnary 0 LPtr (LBitcast LI64) (LImm 0)]
+      plan f = N.cguPlanFor target (N.UnitStream Nothing (\_ -> False) (stream [f] [] []))
+      rejected f = case plan f of
+        Left _ -> True
+        Right _ -> False
+  case (clean staticAddress, clean frameAddress, clean integerAddress) of
+    ([LowBlock 0 _ [LBin _ LPtr _ _ _] _, _], [LowBlock 0 _ [_, LUnary _ LGc (LBitcast LPtr) _] _, _], [LowBlock 0 _ [LUnary _ LPtr (LBitcast LI64) _] _, _]) -> check (rejected frameAddress && rejected integerAddress) "accepted invalid dead cast"
+    _ -> panic "wrong dead pointer cast"
+  -- The post-call comparison keeps the owner of the derived address live.
+  let derivedWitness =
+        LowFunction
+          "derivedWitness"
+          False
+          [(0, LGc)]
+          [LI64]
+          [ H.block 0 [LBin 1 LPtr LAdd (LReg 0) (LImm 8)] (LJump (edge 1)),
+            H.block 1 [collect, LCmp 2 LGc LEq (LReg 0) (LImm 1), LLoad 3 LI64 (LReg 1) 0] (LRet [LReg 3])
+          ]
+      reads = [LLoad 3 LI64 (LReg 0) 0, LLoad 4 LI64 (LReg 0) 0]
+      barrierTail =
+        LowFunction
+          "barrierTail"
+          False
+          [(0, LPtr), (1, LGc)]
+          []
+          [ H.block 0 reads (LJump (edge 1)),
+            H.block 1 [LBin 2 LPtr LAdd (LReg 0) (LImm 8), LStore LGc (LReg 1) (LReg 2) 0, LCall [] (LSymbol "mlf.wb.slot") [(LPtr, LReg 0), (LPtr, LReg 2), (LGc, LReg 1)], LCmp 5 LGc LEq (LReg 1) (LImm 1)] (LRet [])
+          ]
+      alignedFrame =
+        LowFunction
+          "alignedFrame"
+          False
+          [(0, LPtr)]
+          [LGc]
+          [ H.block 0 (LAlloca 1 4 4 : reads) (LBranch (LImm 1) (edge 2) (edge 1)),
+            H.block 1 [LAlloca 2 4 4] ret,
+            H.block 2 [LAlloca 5 8 4, LStore LGc (LImm 1) (LReg 5) 0] ret
+          ]
+      badGcLiteralCast = casts "badGcLiteralCast" [LUnary 0 LI64 (LBitcast LGc) (LImm 8)]
+      direct f = case target of
+        TargetDarwinArm64 -> L.mapEither (\_ -> ()) (N.emitFunction M.empty N.start f)
+        TargetLinuxArm64 -> L.mapEither (\_ -> ()) (N.emitElfFunction M.empty N.startElf f)
+        TargetLinuxX86_64 -> L.mapEither (\_ -> ()) (N.emitX86ElfFunction M.empty N.startX86Elf f)
+        TargetWindowsX86_64 -> L.mapEither (\_ -> ()) (N.emitX86CoffFunction M.empty N.startX86Coff f)
+      expectRetry f = case direct f of
+        Left err -> panic err
+        Right () -> ioReturn ()
+  case N.cleanLowResult derivedWitness of
+    (True, LowFunction _ _ _ _ [_, LowBlock 1 _ [LCall _ _ _, LLoad _ _ _ _] _]) -> ioReturn ()
+    _ -> panic "missed dead witness"
+  case N.cleanLowResult barrierTail of
+    (True, LowFunction _ _ _ _ [_, LowBlock 1 _ [_, LStore _ _ _ _, LCall _ _ _] (LRet [])]) -> ioReturn ()
+    _ -> panic "missed barrier tail"
+  case N.cleanLowResult alignedFrame of
+    (True, LowFunction _ _ _ _ [LowBlock 0 _ _ (LJump (LowEdge 2 [])), LowBlock 2 _ _ _]) -> ioReturn ()
+    _ -> panic "missed change to frame layout"
+  case clean badGcLiteralCast of
+    [LowBlock 0 _ [LUnary 0 LI64 (LBitcast LGc) (LImm 8)] _, _] -> check (rejected badGcLiteralCast) "accepted invalid GC literal"
+    _ -> panic "removed invalid GC literal"
+  L.mapM_ expectRetry [joinGuard, derivedWitness, barrierTail, alignedFrame]
+  L.mapM_
+    ( \f -> case plan f of
+        Left err -> panic err
+        Right _ -> ioReturn ()
+    )
+    [args, array [], array [store], array [LAlloca 18 8 8], array [collect], diamond 1 5, initialized, dag, bounds, early, indirect, old, guarded, grandchild, small, repeated, odd, even, preBranchAlias, aliasedReload, foldedAndReload, foldedAnd, same, distinct, literalAnd, joinGuard, rawPair, staticAddress, derivedWitness, barrierTail, alignedFrame]

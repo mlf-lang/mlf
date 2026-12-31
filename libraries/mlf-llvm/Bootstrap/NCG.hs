@@ -12,6 +12,7 @@ module Bootstrap.NCG where
 
 import qualified Bootstrap.Host as Host
 import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.Map as M
 import Bootstrap.NCG.Arm64.Fixup (Code (..), Fixups (..), Positioned, Relocation (..))
@@ -161,6 +162,396 @@ specializedInput = specializedInputFor (\_ -> False)
 specializedInputFor :: (String -> Bool) -> LowFunction -> SM.Input
 specializedInputFor = L.snd compilerInputs
 
+-- Facts about immutable words survive joins through the immediate
+-- dominator. Index decodes and memory facts need a single incoming edge.
+-- The odd map names the block where the original test refines the word.
+-- The set tracks moved bitcasts with a global scalar proof.
+data LowFacts = LowFacts !(IntMap Int) !(IntMap LowInst) !IntSet !(IntMap Int) !(IntMap [(Int, Int, Int)]) !(IntMap IntSet)
+
+data LowEdit = LowEdit !(IntMap LowValue) !(IntMap [LowInst])
+
+data LowScan = LowScan !LowFacts !LowEdit ![LowInst]
+
+data LowWalk = LowWalk !(IntMap (LowFacts, LowBlock)) !LowEdit
+
+forgetReads :: LowFacts -> LowFacts
+forgetReads (LowFacts odds defs plain shifts _ _) = LowFacts odds defs plain shifts IM.empty IM.empty
+
+forgetChain :: LowFacts -> LowFacts
+forgetChain (LowFacts odds defs plain _ _ _) = LowFacts odds defs plain IM.empty IM.empty IM.empty
+
+lowValue :: IntMap LowValue -> LowValue -> LowValue
+lowValue names v = case v of
+  LReg r -> IM.findWithDefault v r names
+  _ -> v
+
+gcHandle :: IntMap LowInst -> Int -> Maybe Int
+gcHandle defs v = case IM.lookup v defs of
+  Just (LUnary _ LI64 (LBitcast LGc) (LReg x)) -> Just x
+  _ -> Nothing
+
+wordKey :: IntMap LowInst -> Int -> Int
+wordKey defs v = case gcHandle defs v of
+  Just x -> x
+  _ -> v
+
+-- StackMap.immediateInputs needs this entire block, with no extra cast.
+isBoxCheck :: [LowInst] -> Bool
+isBoxCheck ops = case ops of
+  [LLoad d LI8 (LReg _) off, LCmp _ LI8 LEq (LReg u) (LImm 6)] -> off == 0 - 8 && d == u
+  _ -> False
+
+-- Match checkedUnboxes on the surviving suffix. A shift before the
+-- guard is otherwise opaque, even if the true arm proves its input odd.
+checkedShift :: IntSet -> IntMap LowInst -> IntMap Int -> [LowInst] -> Int -> LowEdge -> IntMap Int
+checkedShift traps defs shifts body c (LowEdge failLabel args) =
+  if L.null args && IS.member failLabel traps
+    then case L.reverse body of
+      LBin t LI1 LAnd (LReg a) (LReg b) : LCmp cmp LI64 LULt (LReg q) _ : LUnary tag LI1 (LTrunc LI64) (LReg x) : LBin d LI64 LAShr (LReg y) (LImm 1) : _ ->
+        if c == t && a == tag && b == cmp && q == d && x == y
+          then case gcHandle defs y of
+            Just src -> IM.insert src d shifts
+            Nothing -> shifts
+          else shifts
+      _ -> shifts
+    else shifts
+
+-- StackMap.tested only walks the branch block. The pair expansion
+-- and the casts to the original handles may use dominating definitions.
+lowSuccess :: IntSet -> Int -> Bool -> LowBlock -> LowFacts -> LowFacts
+lowSuccess traps label boxed (LowBlock _ _ body term) facts@(LowFacts odds defs plain shifts loads bounds) =
+  let index acc op = case op of
+        LBin d _ _ _ _ -> IM.insert d op acc
+        LUnary d _ _ _ -> IM.insert d op acc
+        LCmp d _ _ _ _ -> IM.insert d op acc
+        _ -> acc
+      localDefs = L.foldlStrict index IM.empty body
+      add known src =
+        seq src (if boxed || IM.member src known then known else IM.insert src label known)
+      tag known v = case IM.lookup v defs of
+        Just (LBin _ LI64 LAnd (LReg a) (LReg b)) -> case (gcHandle defs a, gcHandle defs b) of
+          (Just x, Just y) -> add (add known x) y
+          _ -> known
+        _ -> case gcHandle defs v of
+          Just src -> add known src
+          Nothing -> known
+      walk seen known tests todo =
+        seq
+          known
+          ( seq
+              tests
+              ( case todo of
+                  [] -> LowFacts known defs plain shifts loads tests
+                  v : rest ->
+                    if IS.member v seen
+                      then walk seen known tests rest
+                      else
+                        let next = IS.insert v seen
+                         in case IM.lookup v localDefs of
+                              Just (LBin _ LI1 LAnd (LReg a) (LReg b)) -> walk next known tests (a : b : rest)
+                              Just (LUnary _ LI1 (LTrunc LI64) (LReg x)) -> walk next (tag known x) tests rest
+                              Just (LCmp _ LI64 LULt (LReg i) (LReg n)) ->
+                                let nextSet = IS.insert n (IM.findWithDefault IS.empty i tests)
+                                 in seq nextSet (walk next known (IM.insert i nextSet tests) rest)
+                              Just (LCmp _ LI64 LNe (LReg mask) (LImm 0)) -> case IM.lookup mask localDefs of
+                                Just (LBin _ LI64 LAnd (LReg x) (LImm 1)) -> walk next (tag known x) tests rest
+                                _ -> walk next known tests rest
+                              _ -> walk next known tests rest
+              )
+          )
+   in case term of
+        LBranch (LReg c) (LowEdge yes _) failure@(LowEdge no _) ->
+          if yes == label && no /= label
+            then case walk IS.empty odds bounds [c] of
+              LowFacts known _ _ _ _ tests -> LowFacts known defs plain (checkedShift traps defs shifts body c failure) loads tests
+            else facts
+        LTryBump _ _ _ _ -> forgetChain facts
+        _ -> facts
+
+-- Keep guards used by the original handle on the taken edge or in the
+-- two unique-predecessor steps refined by StackMap.immediateInputs.
+guardSensitive :: Int -> IntMap LowBlock -> IntMap [Int] -> Int -> LowTerm -> IntSet
+guardSensitive entry table incoming label term =
+  let add acc x = case x of
+        LReg r -> IS.insert r acc
+        _ -> acc
+      uses acc op = case op of
+        LCopy _ LGc x -> add acc x
+        LSelect _ LGc _ x y -> add (add acc x) y
+        LLoad _ _ x _ -> add acc x
+        LUnary _ t (LBitcast LGc) x -> if sameType t LI64 then acc else add acc x
+        _ -> acc
+      unique p i =
+        i /= p && i /= entry && case IM.lookup i incoming of
+          Just [j] -> p == j
+          _ -> False
+      edge acc (LowEdge _ xs) = L.foldlStrict add acc xs
+      block acc (LowBlock _ _ body exit) = L.foldlStrict edge (L.foldlStrict uses acc body) (Verify.edges exit)
+   in case term of
+        LBranch _ e@(LowEdge yes _) (LowEdge no _) ->
+          let here = edge IS.empty e
+              child acc (LowEdge i _) = if unique yes i then block acc (IM.get i table) else acc
+           in if yes /= no && unique label yes
+                then case IM.get yes table of
+                  b@(LowBlock _ _ _ exit) -> L.foldlStrict child (block here b) (Verify.edges exit)
+                else here
+        _ -> IS.empty
+
+lowStep :: IntSet -> IntSet -> LowScan -> LowInst -> LowScan
+lowStep bitcasted sensitive (LowScan facts@(LowFacts odds defs plainWords shifts loads bounds) edit@(LowEdit names moved) rev) op =
+  let keep next = LowScan next edit (op : rev)
+      record d inst = keep (LowFacts odds (IM.insert d inst defs) plainWords shifts loads bounds)
+      replace d x = seq x (LowScan facts (LowEdit (IM.insert d x names) moved) rev)
+      yes d = replace d (LImm 1)
+      canFold v = IS.member v plainWords && IS.notMember (wordKey defs v) sensitive
+      resolve = lowValue names
+      base x = case IM.lookup x defs of
+        Just (LCopy _ _ (LReg a)) -> a
+        _ -> x
+   in case op of
+        LStore _ _ _ _ -> keep (forgetReads facts)
+        LAlloca _ _ _ -> keep (forgetReads facts)
+        LCall _ _ _ -> keep (forgetChain facts)
+        LCopy d t x -> case resolve x of
+          LReg a -> let key = base a in seq key (record d (LCopy d t (LReg key)))
+          _ -> keep facts
+        LLoad d t x off ->
+          if sameType t LGc && IS.member d bitcasted
+            then keep facts
+            else case resolve x of
+              LReg a ->
+                let key = base a
+                    old = IM.findWithDefault [] key loads
+                    find pending = case pending of
+                      [] -> keep (LowFacts odds defs plainWords shifts (IM.insert key ((typeCode t, off, d) : old) loads) bounds)
+                      (ty, pos, r) : more -> if pos == off && ty == typeCode t then replace d (LReg r) else find more
+                 in seq key (find old)
+              _ -> keep facts
+        LUnary d LI64 (LBitcast LGc) (LReg v) ->
+          let src = case resolve (LReg v) of
+                LReg r -> r
+                _ -> v
+              castOp = LUnary d LI64 (LBitcast LGc) (LReg src)
+              next plain = LowFacts odds (IM.insert d castOp defs) plain shifts loads bounds
+           in seq
+                src
+                ( case IM.lookup src odds of
+                    Nothing -> keep (next plainWords)
+                    -- Anchor the cast at the first local refinement, before any join.
+                    Just label ->
+                      let oldMoved = IM.findWithDefault [] label moved
+                          plainWords' = IS.insert d plainWords
+                       in seq oldMoved (seq plainWords' (LowScan (next plainWords') (LowEdit names (IM.insert label (castOp : oldMoved) moved)) rev))
+                )
+        LBin d LI64 LAShr (LReg v) (LImm 1) ->
+          let key = wordKey defs v
+           in seq
+                key
+                ( case IM.lookup key shifts of
+                    Just r -> replace d (LReg r)
+                    Nothing ->
+                      if IS.member v plainWords
+                        then keep (LowFacts odds defs plainWords (IM.insert key d shifts) loads bounds)
+                        else keep facts
+                )
+        LUnary d LI1 (LTrunc LI64) (LReg v) -> if canFold v then yes d else record d op
+        LBin d LI64 LAnd _ _ -> record d op
+        LCmp d LI64 LNe (LReg mask) (LImm 0) -> case IM.lookup mask defs of
+          Just (LBin _ LI64 LAnd (LReg a) (LImm 1)) ->
+            let both = case IM.lookup a defs of
+                  Just (LBin _ LI64 LAnd (LReg x) (LReg y)) -> canFold x && canFold y
+                  _ -> False
+             in if canFold a || both then yes d else record d op
+          _ -> keep facts
+        LCmp d LI64 LULt i n -> case (resolve i, resolve n) of
+          (LReg x, LReg y) ->
+            if IS.member y (IM.findWithDefault IS.empty x bounds) then yes d else record d (LCmp d LI64 LULt (LReg x) (LReg y))
+          _ -> keep facts
+        LBin d LI1 LAnd x@(LReg _) y@(LReg _) -> case (resolve x, resolve y) of
+          (LImm 1, b) -> replace d b
+          (a, LImm 1) -> replace d a
+          _ -> record d op
+        _ -> keep facts
+
+-- Redirect uses, never definitions. The producer is retained even when
+-- CSE makes a load's last consumer dead.
+lowOperands :: (LowValue -> LowValue) -> LowInst -> LowInst
+lowOperands f op = case op of
+  LCopy d t x -> LCopy d t (f x)
+  LUnary d t u x -> LUnary d t u (f x)
+  LBin d t b x y -> LBin d t b (f x) (f y)
+  LCmp d t c x y -> LCmp d t c (f x) (f y)
+  LOverflow d r b x y -> LOverflow d r b (f x) (f y)
+  LSelect d t c x y -> LSelect d t (f c) (f x) (f y)
+  LLoad d t x k -> LLoad d t (f x) k
+  LStore t x y k -> LStore t (f x) (f y) k
+  LCall ds callee args -> LCall ds (f callee) (L.map (\(t, x) -> (t, f x)) args)
+  LAlloca _ _ _ -> op
+
+lowExit :: (LowValue -> LowValue) -> (LowEdge -> LowEdge) -> LowTerm -> LowTerm
+lowExit f edge term = case term of
+  LBranch c y n -> LBranch (f c) (edge y) (edge n)
+  LJump e -> LJump (edge e)
+  LSwitch t x arms other -> LSwitch t (f x) (L.map (\(k, e) -> (k, edge e)) arms) (edge other)
+  LTail callee args -> LTail (f callee) (L.map (\(t, x) -> (t, f x)) args)
+  LRet args -> LRet (L.map f args)
+  _ -> term
+
+cleanDeadResult :: [LowBlock] -> (Bool, [LowBlock])
+cleanDeadResult [] = (False, [])
+cleanDeadResult blocks@(LowBlock entry _ _ _ : _) =
+  let register x = case x of
+        LReg v -> [v]
+        _ -> []
+      uses = IS.fromList (H.references register blocks)
+      -- The cursor is an implicit block argument, not a LowEdge value.
+      protect acc (LowBlock _ _ _ term) = case term of
+        LTryBump _ _ yes _ -> IS.insert yes acc
+        _ -> acc
+      protected = L.foldlStrict protect (IS.singleton entry) blocks
+      live (v, _) = IS.member v uses
+      collect acc (LowBlock label ps _ _) =
+        if IS.member label protected || L.all live ps then acc else IM.insert label ps acc
+      dropped = L.foldlStrict collect IM.empty blocks
+      edge e@(LowEdge label xs) = case IM.lookup label dropped of
+        Nothing -> e
+        Just ps -> LowEdge label (L.map L.snd (L.filter (\(p, _) -> live p) (L.zip ps xs)))
+      -- A symbol plus a constant is PStatic. A general LPtr can instead
+      -- point into the frame, so its cast must still be checked.
+      address acc inst = case inst of
+        LBin p LPtr LAdd (LSymbol _) (LImm _) -> IS.insert p acc
+        _ -> acc
+      staticPtrs = L.foldlStrict (\acc (LowBlock _ _ body _) -> L.foldlStrict address acc body) IS.empty blocks
+      retain op = case op of
+        LCopy d _ _ -> IS.member d uses
+        LUnary d LI64 (LBitcast LGc) (LReg _) -> IS.member d uses
+        LUnary d LGc (LBitcast LPtr) (LReg p) -> IS.member d uses || IS.notMember p staticPtrs
+        LUnary _ _ (LBitcast _) _ -> True
+        LUnary d _ _ _ -> IS.member d uses
+        LCmp d _ _ _ _ -> IS.member d uses
+        LBin d _ bin _ _ -> case bin of
+          LSDiv -> True
+          LSRem -> True
+          LFDiv -> True
+          _ -> IS.member d uses
+        _ -> True
+      -- Even a dead instruction can keep a root live across a call.
+      -- Report every deletion so the real backend can retry the input.
+      trim (changed, rev) block@(LowBlock label ps code term) =
+        let body = L.filter retain code
+            shorter = L.length body /= L.length code
+            next = if IM.null dropped && L.not shorter then block else LowBlock label (if IS.member label protected then ps else L.filter live ps) body (if IM.null dropped then term else lowExit L.id edge term)
+            more = changed || shorter
+         in seq shorter (seq more (seq next (more, next : rev)))
+   in case L.foldlStrict trim (L.not (IM.null dropped), []) blocks of
+        (True, rev) -> (True, L.reverse rev)
+        (False, _) -> (False, blocks)
+
+cleanGraph :: Int -> [LowBlock] -> IntMap LowBlock -> [Int] -> IntMap [Int] -> (Bool, [LowBlock])
+cleanGraph entry blocks table order incoming =
+  let parents = Verify.domParents entry (L.drop 1 order) incoming
+      empty = LowFacts IM.empty IM.empty IS.empty IM.empty IM.empty IM.empty
+      -- StackMap.refine follows a bitcast back to its original handle.
+      -- Exclude both sides of any such load alias, even before the test.
+      view acc op = case op of
+        LUnary _ LI64 (LBitcast LGc) (LReg v) -> IS.insert v acc
+        _ -> acc
+      bitcasted = L.foldlStrict (\acc (LowBlock _ _ code _) -> L.foldlStrict view acc code) IS.empty blocks
+      noInputs op = case op of
+        LCall _ (LSymbol _) [] -> True
+        _ -> False
+      trap acc (LowBlock i _ body term) = case term of
+        LTrap -> if L.all noInputs body then IS.insert i acc else acc
+        _ -> acc
+      traps = L.foldlStrict trap IS.empty blocks
+      visit (LowWalk done edits) label =
+        let LowBlock _ ps body term = IM.get label table
+            boxed = isBoxCheck body
+            sensitive = guardSensitive entry table incoming label term
+            initial =
+              if label == entry
+                then empty
+                else case IM.findWithDefault [] label incoming of
+                  [p] -> case IM.get p done of
+                    (facts, b) -> lowSuccess traps label boxed b facts
+                  _ -> case IM.get label parents of
+                    Verify.DomLink _ p -> forgetChain (L.fst (IM.get p done))
+            branch f exit = case exit of
+              LBranch c y n -> case f c of
+                LImm 1 -> LJump y
+                other -> LBranch other y n
+              _ -> exit
+         in case L.foldlStrict (lowStep bitcasted sensitive) (LowScan (if boxed then forgetReads initial else initial) edits []) body of
+              LowScan out next@(LowEdit names _) rev ->
+                let f = lowValue names
+                    b = LowBlock label ps (L.map (lowOperands f) (L.reverse rev)) (branch f term)
+                 in LowWalk (IM.insert label (out, b) done) next
+      finish done (LowEdit names moved) =
+        let f = lowValue names
+            edge (LowEdge i xs) = LowEdge i (L.map f xs)
+            reach seen pending =
+              seq
+                seen
+                ( case pending of
+                    [] -> seen
+                    LowEdge i _ : rest ->
+                      if IS.member i seen
+                        then reach seen rest
+                        else case IM.get i done of
+                          (_, LowBlock _ _ _ t) -> reach (IS.insert i seen) (L.append (Verify.edges t) rest)
+                )
+            kept = reach IS.empty [LowEdge entry []]
+            rebuild (LowBlock i _ _ _) =
+              if IS.member i kept
+                then case IM.get i done of
+                  (_, LowBlock _ ps body term) -> Just (LowBlock i ps (L.map (lowOperands f) (L.append (IM.findWithDefault [] i moved) body)) (lowExit f edge term))
+                else Nothing
+         in if IM.null names && IM.null moved
+              then cleanDeadResult blocks
+              else (True, L.snd (cleanDeadResult (L.snd (cleanDeadResult (L.mapMaybe rebuild blocks)))))
+   in case L.foldlStrict visit (LowWalk IM.empty (LowEdit IM.empty IM.empty)) order of
+        LowWalk done edits -> finish done edits
+
+-- Check the original arities before folding any edge out of the CFG.
+-- TryBump passes the cursor implicitly, outside the explicit edge lists.
+validShape :: Int -> [LowBlock] -> Bool
+validShape entry blocks =
+  let count acc (LowBlock i ps _ _) = let n = L.length ps in seq n (IM.insert i n acc)
+      paramCounts = L.foldlStrict count IM.empty blocks
+      arity i n = IM.findWithDefault (0 - 1) i paramCounts == n
+      valid (LowBlock _ _ _ term) = case term of
+        LTryBump _ _ yes no -> arity yes 1 && arity no 0
+        _ -> L.all (\(LowEdge i xs) -> arity i (L.length xs)) (Verify.edges term)
+   in arity entry 0 && L.all valid blocks
+
+cleanLow :: LowFunction -> LowFunction
+cleanLow fn = L.snd (cleanLowResult fn)
+
+cleanLowResult :: LowFunction -> (Bool, LowFunction)
+cleanLowResult fn@(LowFunction name public args rets blocks) = case blocks of
+  [] -> (False, fn)
+  [_] -> (False, fn)
+  LowBlock entry _ _ _ : _ ->
+    let result changed xs = (changed, LowFunction name public args rets xs)
+        candidate op = case op of
+          LLoad _ _ _ _ -> True
+          LBin _ LI64 LAnd _ (LImm 1) -> True
+          LUnary _ LI1 (LTrunc LI64) _ -> True
+          _ -> False
+     in case Specialize.indexUniqueBlocks blocks of
+          Nothing -> (False, fn)
+          Just table ->
+            if L.not (validShape entry blocks)
+              then (False, fn)
+              else
+                if L.any (\(LowBlock _ _ body _) -> L.any candidate body) blocks
+                  then case Verify.domOrder entry table of
+                    Right (order, incoming) -> case cleanGraph entry blocks table order incoming of
+                      (changed, xs) -> result changed xs
+                    Left _ -> (False, fn)
+                  else case cleanDeadResult blocks of
+                    (changed, xs) -> result changed xs
+
 -- Only a root's declared, positive-arity factory bindings use the
 -- import-vector ABI. Neither an initializer suffix nor a getter suffices.
 factoryInitializers :: PreparedNativeUnit -> String -> Bool
@@ -174,10 +565,22 @@ factoryInitializers (PreparedNativeUnit (NativeBody _ _ _ _ _ (NativeBindings _ 
        in \sym -> S.member compareString sym names
     _ -> \_ -> False
 
+-- Selection, frame layout and site liveness can invalidate a stack-map
+-- proof after cleanup. Retry from the same accumulator, and propagate the
+-- original diagnostic if even the unmodified specialized input fails.
+emitSpecialized :: forall a. (Map String R.Signature -> a -> SM.Input -> Either String a) -> (String -> Bool) -> Map String R.Signature -> a -> LowFunction -> Either String a
+emitSpecialized emit factories declarations assembly fn =
+  let make = specializedInputFor factories
+   in case cleanLowResult fn of
+        (False, _) -> emit declarations assembly (make fn)
+        (True, cleaned) -> case emit declarations assembly (make cleaned) of
+          Right ok -> Right ok
+          Left _ -> emit declarations assembly (make fn)
+
 foldSpecialized :: forall a. (Map String R.Signature -> a -> SM.Input -> Either String a) -> a -> PreparedNativeUnit -> Either String (Lower.Lowered a)
 foldSpecialized emit initial unit =
-  let input = specializedInputFor (factoryInitializers unit)
-   in Lower.foldNative (\s acc fn -> emit s acc (input (Specialize.specialize fn))) initial unit
+  let run = emitSpecialized emit (factoryInitializers unit)
+   in Lower.foldNative (\s acc fn -> run s acc (Specialize.specialize fn)) initial unit
 
 -- Monomorphic Darwin ARM64 Mach-O pipeline.
 encode :: Assembly -> LowFunction -> Positioned -> Either String Assembly
@@ -188,8 +591,7 @@ encode (Assembly obj) (LowFunction name public _ _ _) code =
         Right after -> seq after (Right (Assembly after))
 
 emitFunction :: Map String R.Signature -> Assembly -> LowFunction -> Either String Assembly
-emitFunction declarations assembly fn =
-  emitFunctionInput declarations assembly (specializedInput fn)
+emitFunction = emitSpecialized emitFunctionInput (\_ -> False)
 
 emitFunctionInput :: Map String R.Signature -> Assembly -> SM.Input -> Either String Assembly
 emitFunctionInput declarations assembly input = do
@@ -236,8 +638,7 @@ encodeElf (ElfAssembly obj) (LowFunction name public _ _ _) code =
         Right after -> seq after (Right (ElfAssembly after))
 
 emitElfFunction :: Map String R.Signature -> ElfAssembly -> LowFunction -> Either String ElfAssembly
-emitElfFunction declarations assembly fn =
-  emitElfFunctionInput declarations assembly (specializedInput fn)
+emitElfFunction = emitSpecialized emitElfFunctionInput (\_ -> False)
 
 emitElfFunctionInput :: Map String R.Signature -> ElfAssembly -> SM.Input -> Either String ElfAssembly
 emitElfFunctionInput declarations assembly input = do
@@ -284,8 +685,7 @@ encodeX86Elf (X86ElfAssembly obj) (LowFunction name public _ _ _) code =
         Right after -> seq after (Right (X86ElfAssembly after))
 
 emitX86ElfFunction :: Map String R.Signature -> X86ElfAssembly -> LowFunction -> Either String X86ElfAssembly
-emitX86ElfFunction declarations assembly fn =
-  emitX86ElfFunctionInput declarations assembly (specializedInput fn)
+emitX86ElfFunction = emitSpecialized emitX86ElfFunctionInput (\_ -> False)
 
 emitX86ElfFunctionInput :: Map String R.Signature -> X86ElfAssembly -> SM.Input -> Either String X86ElfAssembly
 emitX86ElfFunctionInput declarations assembly input = do
@@ -332,8 +732,7 @@ encodeX86Coff (X86CoffAssembly obj) (LowFunction name public _ _ _) code =
         Right after -> seq after (Right (X86CoffAssembly after))
 
 emitX86CoffFunction :: Map String R.Signature -> X86CoffAssembly -> LowFunction -> Either String X86CoffAssembly
-emitX86CoffFunction declarations assembly fn =
-  emitX86CoffFunctionInput declarations assembly (specializedInput fn)
+emitX86CoffFunction = emitSpecialized emitX86CoffFunctionInput (\_ -> False)
 
 emitX86CoffFunctionInput :: Map String R.Signature -> X86CoffAssembly -> SM.Input -> Either String X86CoffAssembly
 emitX86CoffFunctionInput declarations assembly input = do
@@ -442,7 +841,14 @@ runProfile (ProfileBackend initial lowerFn encodeFn helpersFn staticsFn bytesFn)
             ioReturn (L.mapEither (\bytes -> NativeObject bytes exports refs) answer)
           Right (Lower.Emit fn rest) -> do
             specialized <- Host.phaseValue profile "specialize_ms" Stats.low (Specialize.specialize fn)
-            made <- profileOne signatures state (inputFor specialized)
+            let run f = profileOne signatures state (inputFor f)
+            made <- case cleanLowResult specialized of
+              (False, _) -> run specialized
+              (True, cleaned) -> do
+                attempt <- run cleaned
+                case attempt of
+                  Right _ -> ioReturn attempt
+                  Left _ -> run specialized
             case made of
               Left msg -> ioReturn (Left msg)
               Right after -> profileStream signatures after rest
@@ -704,11 +1110,21 @@ planCgu target (CguBackend startAsm emit place view) source =
           Right (table, ready, addresses)
         Right (Lower.Emit raw rest) -> do
           checkUnitName (H.helperName raw)
-          let input = specializedInputFor factories (Specialize.specialize raw)
-          checkGlobalOffsets (SM.inputFunction input)
-          next <- emit declarations assembly input
-          let names = remember table (SM.inputFunction input)
-          seq names (seq next (user env names next rest))
+          let specialized = Specialize.specialize raw
+              run fn = do
+                checkGlobalOffsets fn
+                next <- emit declarations assembly (specializedInputFor factories fn)
+                Right (fn, next)
+              result = case cleanLowResult specialized of
+                (False, _) -> run specialized
+                (True, cleaned) -> case run cleaned of
+                  Right ok -> Right ok
+                  Left _ -> run specialized
+          case result of
+            Left err -> Left err
+            Right (used, next) ->
+              let names = remember table used
+               in seq names (seq next (user env names next rest))
       helper assembly fn = emit M.empty assembly (helperInput fn)
       finish declarations entry publish initial =
         case initial of
