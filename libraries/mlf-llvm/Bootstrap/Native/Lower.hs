@@ -109,7 +109,8 @@ callback :: Context -> [XName] -> Maybe XName -> IR.CoreExpr -> Build Supply Str
 callback = callbackWith Return []
 
 -- Intern short straight-line callback bodies by a prefix code. The key
--- includes the calling convention and every captured WHNF guarantee.
+-- records WHNF at entry and representation proofs at their use sites.
+-- Ordinary slots must share even when their erased annotations differ.
 -- Local identities become slots, while global and closed worker references
 -- retain their unit-local ids. A worker with implicit captures, a binder,
 -- or unsupported syntax makes the whole callback ineligible.
@@ -120,6 +121,20 @@ callbackKey ctx@(Context _ _ _ _ _ _ facts _) strict names param body =
       slots = case param of
         Just x -> L.append names [x]
         Nothing -> names
+      -- The application node encodes exactly the variable proofs read by
+      -- doubleOperand. Compound arguments encode their own proofs below.
+      proof rep arg = case arg of
+        IR.CVar n -> if declaredRep ctx n rep then 1 else 0
+        _ -> 0
+      application f arg = case f of
+        IR.CPrim PIntToDouble -> proof IR.RepInt arg
+        IR.CPrim PSqrtDouble -> proof IR.RepDouble arg
+        IR.CPrim PDoubleToBits -> proof IR.RepDouble arg
+        IR.CApp (IR.CPrim p) a ->
+          if SH.isDoubleOperandPrim p && Prim.primitiveArity p == 2
+            then proof IR.RepDouble a + 2 * proof IR.RepDouble arg
+            else 0
+        _ -> 0
       position n i rest = case rest of
         [] -> Nothing
         x : xs -> if nameId x == n then Just i else position n (i + 1) xs
@@ -132,8 +147,13 @@ callbackKey ctx@(Context _ _ _ _ _ _ facts _) strict names param body =
               let more key = visit (budget - 1) key xs
                   atom kind value = more (value : kind : fields)
                in case x of
-                    IR.CApp f a -> visit (budget - 1) (0 : fields) (f : a : xs)
+                    IR.CApp f a ->
+                      let bits = application f a
+                          tag = if bits == 0 then 0 else 6 + bits
+                       in visit (budget - 1) (tag : fields) (f : a : xs)
                     IR.CInt n -> atom 1 n
+                    -- A write barrier can depend on refined slot hints.
+                    IR.CPrim PWriteSTArray -> Nothing
                     IR.CPrim p -> atom 2 (Prim.primitiveCode p)
                     IR.CBool b -> atom 3 (if b then 1 else 0)
                     IR.CDouble d -> atom 4 (doubleToBits d)
@@ -225,7 +245,7 @@ data Fixup = Fixup LowValue [XName]
 -- Initialize registered slots as bindings come into scope. A recursive
 -- group publishes every handle before its first environment is filled.
 publish :: Context -> Scope -> XName -> LowValue -> Bool -> Build Supply Scope
-publish (Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name value ready =
+publish (Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) scope name value ready =
   case IM.lookup (nameId name) roots of
     Nothing -> result (addLocal scope name value ready)
     Just index -> do
@@ -479,7 +499,7 @@ delayedPrimitive ctx@(Context _ _ _ constructors _ _ _ _) scope@(Scope locals _)
 -- Every step must select the scrutinee of the next case, or the final
 -- variable. Prove the whole path before emitting any loads or captures.
 projectionPath :: Context -> IR.CoreExpr -> Maybe [Int]
-projectionPath (Context _ _ _ tags _ _ _ (UnitInfo _ _ layouts _ _ _)) term =
+projectionPath (Context _ _ _ tags _ _ _ (UnitInfo _ _ layouts _ _ _ _)) term =
   let find :: XName -> Int -> [Maybe XName] -> Maybe Int
       find selected i fields = case fields of
         [] -> Nothing
@@ -687,11 +707,11 @@ initialize ctx scope prefix fallbacks args = do
         else failure "invalid factory temporary count"
 
 privateEntry :: Context -> XName -> Maybe W.PrivateEntry
-privateEntry (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ entries _ _)) name =
+privateEntry (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ entries _ _ _)) name =
   IM.lookup (nameId name) entries
 
 readStrictBits :: Context -> String -> [Bool]
-readStrictBits (Context _ _ _ _ _ _ facts (UnitInfo _ _ _ _ _ readFacts)) cname =
+readStrictBits (Context _ _ _ _ _ _ facts (UnitInfo _ _ _ _ _ readFacts _)) cname =
   W.canonicalReadBits (WW.cgfConstructorFacts facts) readFacts cname
 
 paramIndexOf :: W.PrivateParam -> Int
@@ -867,7 +887,7 @@ unpackProdArg ::
   [Int] ->
   IR.CoreExpr ->
   Build Supply (IntMap FieldBinding)
-unpackProdArg ctx@(Context _ _ _ _ _ _ facts (UnitInfo roots _ _ _ _ _)) scope@(Scope locals _) ctor arity liveFields fieldOrder arg =
+unpackProdArg ctx@(Context _ _ _ _ _ _ facts (UnitInfo roots _ _ _ _ _ _)) scope@(Scope locals _) ctor arity liveFields fieldOrder arg =
   let fromHeap = do
         val <- evaluate ctx scope arg
         unpackProdFromHeap ctx ctor arity liveFields fieldOrder val
@@ -1237,7 +1257,7 @@ bindFields scope value bits fields =
 data Alternative = Alternative Int Int [Bool] [Maybe XName] IR.CoreExpr
 
 caseOf :: Context -> Scope -> Exit -> LowValue -> [IR.CoreAlt] -> Build Supply ()
-caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope dest value alternatives =
+caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _ _)) scope dest value alternatives =
   let collect (arms, def) (IR.CoreAlt pat body) = case pat of
         XDefaultPattern name -> case def of
           Nothing -> result (arms, Just (name, body))
@@ -1273,7 +1293,7 @@ caseOf ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) scope dest value
 data JoinBody = JoinBody Int [XName] [Int] [LowType] IR.CoreExpr
 
 joins :: Context -> Scope -> Exit -> IR.JoinKind -> Bool -> [(XName, [(IR.RuntimeRep, XName)], IR.CoreExpr)] -> IR.CoreExpr -> Build Supply ()
-joins ctx@(Context fs _ strings tags (NativeBindings _ _ direct _) _ facts (UnitInfo _ _ layouts _ _ _)) scope@(Scope locals _) dest kind recursiveGroup defs body =
+joins ctx@(Context fs _ strings tags (NativeBindings _ _ direct _) _ facts (UnitInfo _ _ layouts _ _ _ _)) scope@(Scope locals _) dest kind recursiveGroup defs body =
   let knownWhnf =
         L.foldlStrict
           (\s (k, b) -> if knownBinding b then IS.insert k s else s)
@@ -1377,7 +1397,7 @@ forcePrefix ctx scope@(Scope locals _) binder names =
    in go 0 [] names
 
 skipLet :: Context -> XName -> Bool
-skipLet ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) name =
+skipLet ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) name =
   (IS.member (nameId name) excluded && L.not (IM.member (nameId name) roots)) || L.isJust (worker ctx name)
 
 knownInScope :: Scope -> Int -> Bool
@@ -1385,20 +1405,15 @@ knownInScope (Scope locals _) nid = case IM.lookup nid locals of
   Just place -> knownBinding place
   Nothing -> False
 
-isDirectDoubleCall :: Context -> IR.CoreExpr -> Bool
-isDirectDoubleCall ctx expr = case IR.applications expr of
-  (IR.CVar n, args) -> case (worker ctx n, privateEntry ctx n) of
-    (Just f, Just entry) ->
-      L.length args
-        == L.length (A.parameters f)
-        && case W.peReturn entry of
-          W.RetDouble -> True
-          _ -> False
-    _ -> False
-  _ -> False
+directDoubleWorker :: Context -> XName -> [IR.CoreExpr] -> Maybe (A.WorkerFunction, W.PrivateEntry)
+directDoubleWorker ctx callee args = case (worker ctx callee, privateEntry ctx callee) of
+  (Just f, Just entry) -> case W.peReturn entry of
+    W.RetDouble -> if L.length args == L.length (A.parameters f) then Just (f, entry) else Nothing
+    _ -> Nothing
+  _ -> Nothing
 
 bindLet :: Context -> Scope -> XName -> IR.CoreExpr -> Build Supply Scope
-bindLet ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name rhs =
+bindLet ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) scope name rhs =
   if skipLet ctx name
     then result scope
     else case rhs of
@@ -1437,7 +1452,7 @@ bindLet ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _)) scope name rhs =
 -- Consume one lexical demand spine. The suffix belongs to the next let
 -- alone. Never re-use it in a branch, callback, join, or recursive group.
 lowerLets :: Context -> Scope -> Exit -> Maybe A.LetDemands -> Int -> XName -> IR.CoreExpr -> IR.CoreExpr -> Build Supply ()
-lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope dest pending skip name rhs body =
+lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _ _)) scope dest pending skip name rhs body =
   let next local tail nextSkip =
         seq
           nextSkip
@@ -1500,18 +1515,15 @@ lowerLets ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots analyze _ _ _ _)) scope des
                     Nothing -> ordinary rest nextSkip
                     Just prefix -> do
                       local <- L.foldM enter scope prefix
-                      if isDirectDoubleCall ctx rhs
+                      if isWordExpr rhs && shouldUnboxLocalInt local name body
                         then do
-                          d <- evaluateDouble ctx local rhs
-                          next (addBinding local name (UnboxedDouble d)) rest nextSkip
-                        else
-                          if isWordExpr rhs && shouldUnboxLocalInt local name body
-                            then do
-                              w <- evaluateInt 16 ctx local rhs
-                              next (addBinding local name (UnboxedInt w)) rest nextSkip
-                            else do
-                              value <- evaluate ctx local rhs
-                              next (addLocal local name value True) rest nextSkip
+                          w <- evaluateInt 16 ctx local rhs
+                          next (addBinding local name (UnboxedInt w)) rest nextSkip
+                        else do
+                          operand <- doubleOperand ctx local rhs
+                          case operand of
+                            ScalarDouble d _ -> next (addBinding local name (UnboxedDouble d)) rest nextSkip
+                            BoxedOperand v -> next (addLocal local name v True) rest nextSkip
 
 -- An action in administrative normal form is often named immediately
 -- before it runs. Preserve the ordinary binding if the continuation
@@ -1536,7 +1548,7 @@ statePartsSymbol n = "mlf.st.parts." ++ showInt (nameId n)
 -- Inspect only the constructor at the end of the original let/seq spine.
 -- Lowering still visits every binding and demand in its original order.
 returnedProduct :: Context -> IR.CoreExpr -> Maybe W.ReturnConv
-returnedProduct (Context _ _ _ tags _ _ facts (UnitInfo _ _ layouts _ _ _)) expr =
+returnedProduct (Context _ _ _ tags _ _ facts (UnitInfo _ _ layouts _ _ _ _)) expr =
   let product c width = case M.lookup compareString c tags of
         Just (tag, arity) -> case M.lookup L.compareInt tag layouts of
           Just (_, 1, _) -> if arity == width && (arity == 1 || arity == 2) then Just (W.RetProd c tag arity) else Nothing
@@ -1813,7 +1825,7 @@ ioPlan fs =
    in L.foldlStrict record IM.empty candidates
 
 ioModes :: Context -> IntMap (Int, Core.DirectIOMode)
-ioModes (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ modes _)) = modes
+ioModes (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ modes _ _)) = modes
 
 directIO :: Context -> IR.CoreExpr -> Bool
 directIO ctx = Core.isDirectIOActionWith (ioModes ctx)
@@ -1942,7 +1954,7 @@ valueIn mode ctx scope term = do
 -- Unpack a boxed LGc value into a private ReturnConv when a non-CPR
 -- callee or fallback expression sits in tail position of a CPR worker.
 unpackBoxedReturn :: Context -> W.ReturnConv -> LowValue -> Build Supply ()
-unpackBoxedReturn ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _)) retConv value = case retConv of
+unpackBoxedReturn ctx@(Context _ _ _ _ _ _ _ (UnitInfo _ _ layouts _ _ _ _)) retConv value = case retConv of
   W.RetProd _ _ arity -> do
     fields <- L.mapM (\i -> load LGc value (Case.fieldOffset arity i)) (L.range 0 (arity - 1))
     close (LRet fields)
@@ -2151,7 +2163,7 @@ partsCase ctx scope dest scrutinee binder alts =
     _ -> Nothing
 
 matchLetParts :: Context -> Scope -> Exit -> XName -> IR.CoreExpr -> IR.CoreExpr -> Maybe (Build Supply ())
-matchLetParts ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ entries _ _)) scope dest r rhs body =
+matchLetParts ctx@(Context _ _ _ _ _ _ _ (UnitInfo roots _ _ entries _ _ _)) scope dest r rhs body =
   let blocked n = skipLet ctx n || IM.member (nameId n) roots
       lookupRet cid = case IM.lookup cid entries of
         Just entry -> case W.peReturn entry of
@@ -2206,18 +2218,49 @@ unpackedProdCase ctx scope@(Scope locals _) dest scrutinee binder alts =
       _ -> Nothing
     _ -> Nothing
 
--- Direct unboxed Double evaluation for ReturnDouble, ParamUnboxedDouble,
--- and RepDouble product fields. Control-flow expressions reuse `lower` via
--- ContinueDouble so joins, cases, lets, and if/seq share one lowering path.
--- Restrict the boxed-context primitive fast path strictly to locals already
--- proven UnboxedDouble (never bare CDouble literals) so untyped runtime
--- error tests like `addDouble 1.0 "bad"` still route through mlf_prim2.
-isUnboxedLocalDouble :: Scope -> IR.CoreExpr -> Bool
-isUnboxedLocalDouble (Scope locals _) expr = case expr of
-  IR.CVar n -> case IM.lookup (nameId n) locals of
-    Just (UnboxedDouble _) -> True
-    _ -> False
-  _ -> False
+doubleBinOp :: Primitive -> Maybe LowBin
+doubleBinOp p = case p of
+  PAddDouble -> Just LFAdd
+  PSubDouble -> Just LFSub
+  PMulDouble -> Just LFMul
+  PDivDouble -> Just LFDiv
+  _ -> Nothing
+
+-- Only the representation of a binder or constructor field is evidence.
+-- In particular, a hint inferred from this use cannot remove a tag check.
+declaredRep :: Context -> XName -> IR.RuntimeRep -> Bool
+declaredRep (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ _ _ reps)) n rep =
+  IR.eqRuntimeRep (IM.findWithDefault IR.RepPtr (nameId n) reps) rep
+
+-- Retain the original handle or static literal when a sibling lacks a
+-- proof. Only a computed scalar needs a fresh box on the checked path.
+data DoubleOperand = ScalarDouble LowValue (Build Supply LowValue) | BoxedOperand LowValue
+
+boxedOperand :: DoubleOperand -> Build Supply LowValue
+boxedOperand operand = case operand of
+  ScalarDouble _ asBox -> asBox
+  BoxedOperand v -> result v
+
+checkedOperands :: Primitive -> DoubleOperand -> DoubleOperand -> Build Supply LowValue
+checkedOperands p a b = do
+  x <- boxedOperand a
+  y <- boxedOperand b
+  emitPrimitive p [x, y]
+
+doubleComparison :: Context -> Scope -> Primitive -> IR.CoreExpr -> IR.CoreExpr -> Maybe (Build Supply LowValue)
+doubleComparison ctx scope p a b =
+  let compare cmp = do
+        left <- doubleOperand ctx scope a
+        right <- doubleOperand ctx scope b
+        case (left, right) of
+          (ScalarDouble x _, ScalarDouble y _) -> compareValue LF64 cmp x y
+          _ -> do
+            tested <- checkedOperands p left right
+            compareValue LGc LEq tested (LImm 6)
+   in case p of
+        PEqDouble -> Just (compare LFOEq)
+        PLtDouble -> Just (compare LFOLt)
+        _ -> Nothing
 
 isUnboxedLocalInt :: Scope -> IR.CoreExpr -> Bool
 isUnboxedLocalInt (Scope locals _) expr = case expr of
@@ -2432,72 +2475,95 @@ isIntJoinParam facts scope@(Scope _ targets) jName idx rep param rhs body defs =
         (True, sc, bx) -> sc >= 1 && bx == 0
         _ -> False
 
-evaluateDoubleLeaf :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
-evaluateDoubleLeaf ctx scope@(Scope locals _) expr = case expr of
-  IR.CDouble d -> result (LBits (doubleToBits d))
-  IR.CVar n -> case IM.lookup (nameId n) locals of
-    Just (UnboxedDouble d) -> result d
-    _ -> do
-      v <- lookupForced ctx scope n
-      unboxDouble v
-  IR.CApp _ _ -> case IR.applications expr of
-    (IR.CPrim PAddDouble, [a, b]) -> do
-      x <- evaluateDouble ctx scope a
-      y <- evaluateDouble ctx scope b
-      binary LF64 LFAdd x y
-    (IR.CPrim PSubDouble, [a, b]) -> do
-      x <- evaluateDouble ctx scope a
-      y <- evaluateDouble ctx scope b
-      binary LF64 LFSub x y
-    (IR.CPrim PMulDouble, [a, b]) -> do
-      x <- evaluateDouble ctx scope a
-      y <- evaluateDouble ctx scope b
-      binary LF64 LFMul x y
-    (IR.CPrim PDivDouble, [a, b]) -> do
-      x <- evaluateDouble ctx scope a
-      y <- evaluateDouble ctx scope b
-      binary LF64 LFDiv x y
-    (IR.CPrim PSqrtDouble, [a]) -> do
-      x <- evaluateDouble ctx scope a
-      define (\r -> LUnary r LF64 LFSqrt x)
-    (IR.CPrim PIntToDouble, [a]) -> do
-      x <- evaluate ctx scope a
-      call LF64 (LSymbol "mlf_int_to_double") [(LGc, x)]
-    (IR.CVar callee, args) -> case (worker ctx callee, privateEntry ctx callee) of
-      (Just f, Just entry) -> case W.peReturn entry of
-        W.RetDouble ->
-          if L.length args == L.length (A.parameters f)
-            then do
-              actual <- preparePrivateArgs ctx scope f entry args
-              call LF64 (LSymbol (W.peSymbol entry)) actual
-            else do
-              v <- evaluate ctx scope expr
-              unboxDouble v
-        _ -> do
-          v <- evaluate ctx scope expr
-          unboxDouble v
-      _ -> do
-        v <- evaluate ctx scope expr
-        unboxDouble v
-    _ -> do
-      v <- evaluate ctx scope expr
-      unboxDouble v
-  _ -> do
-    v <- evaluate ctx scope expr
-    unboxDouble v
+doubleBits :: DoubleOperand -> Build Supply LowValue
+doubleBits operand = case operand of
+  ScalarDouble x _ -> do
+    bits <- define (\r -> LUnary r LI64 (LBitcast LF64) x)
+    runtime "mlf_box_int64" [bits]
+  BoxedOperand v -> emitPrimitive PDoubleToBits [v]
 
+-- Prove and emit saturated arithmetic in a single postorder walk. A failed
+-- proof carries the checked value up the same stack, never restarting the
+-- walk at a child. Finish the left operand before entering the right.
+data DoubleFrame
+  = DoubleLeft Primitive LowBin IR.CoreExpr
+  | DoubleRight Primitive LowBin DoubleOperand
+  | DoubleSqrt
+  | DoubleFromBits
+
+doubleOperand :: Context -> Scope -> IR.CoreExpr -> Build Supply DoubleOperand
+doubleOperand ctx scope@(Scope locals _) term =
+  let integer arg = case arg of
+        IR.CInt _ -> True
+        IR.CVar n -> isUnboxedLocalInt scope arg || declaredRep ctx n IR.RepInt
+        _ -> False
+      fromInt stack proven x =
+        if proven
+          then call LF64 (LSymbol "mlf_int_to_double") [(LGc, x)] >>= scalar stack
+          else emitPrimitive PIntToDouble [x] >>= boxed stack
+      resume stack value = case stack of
+        [] -> result value
+        DoubleFromBits : rest -> do
+          bits <- doubleBits value
+          fromInt rest (case value of ScalarDouble _ _ -> True; _ -> False) bits
+        DoubleLeft p op rhs : rest -> enter (DoubleRight p op value : rest) rhs
+        DoubleRight p op lhs : rest -> case (lhs, value) of
+          (ScalarDouble x _, ScalarDouble y _) -> binary LF64 op x y >>= scalar rest
+          _ -> checkedOperands p lhs value >>= boxed rest
+        DoubleSqrt : rest -> case value of
+          ScalarDouble d _ -> define (\r -> LUnary r LF64 LFSqrt d) >>= scalar rest
+          BoxedOperand x -> emitPrimitive PSqrtDouble [x] >>= boxed rest
+      scalar stack d = resume stack (ScalarDouble d (boxDouble d))
+      boxed stack x = resume stack (BoxedOperand x)
+      enter stack expr =
+        let ordinary = evaluate ctx scope expr >>= boxed stack
+         in case expr of
+              IR.CDouble d -> resume stack (ScalarDouble (LBits (doubleToBits d)) (doubleValue d))
+              IR.CVar n -> case IM.lookup (nameId n) locals of
+                Just (UnboxedDouble d) -> scalar stack d
+                _ ->
+                  if declaredRep ctx n IR.RepDouble
+                    then do
+                      v <- lookupForced ctx scope n
+                      d <- unboxDouble v
+                      resume stack (ScalarDouble d (result v))
+                    else ordinary
+              IR.CApp _ _ -> case IR.applications expr of
+                (IR.CPrim p, [a, b]) -> case doubleBinOp p of
+                  Just op -> enter (DoubleLeft p op b : stack) a
+                  Nothing -> ordinary
+                (IR.CPrim PSqrtDouble, [a]) -> enter (DoubleSqrt : stack) a
+                (IR.CPrim PIntToDouble, [IR.CApp (IR.CPrim PDoubleToBits) a]) -> enter (DoubleFromBits : stack) a
+                (IR.CPrim PIntToDouble, [a]) -> evaluate ctx scope a >>= fromInt stack (integer a)
+                (IR.CVar callee, args) -> case directDoubleWorker ctx callee args of
+                  Just (f, entry) -> do
+                    actual <- preparePrivateArgs ctx scope f entry args
+                    call LF64 (LSymbol (W.peSymbol entry)) actual >>= scalar stack
+                  Nothing -> ordinary
+                _ -> ordinary
+              _ -> ordinary
+   in enter [] term
+
+-- Only a typed destination can request an unboxed control-flow join.
 evaluateDouble :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
-evaluateDouble ctx scope expr = case expr of
-  IR.CLet _ _ _ _ -> continuationDouble ctx scope expr
-  IR.CLetRec _ _ -> continuationDouble ctx scope expr
-  IR.CJoin _ _ _ _ _ -> continuationDouble ctx scope expr
-  IR.CJoinRec _ _ _ -> continuationDouble ctx scope expr
-  IR.CCase _ _ _ _ -> continuationDouble ctx scope expr
-  IR.CApp _ _ -> case IR.applications expr of
-    (IR.CPrim PIfThenElse, [_, _, _]) -> continuationDouble ctx scope expr
-    (IR.CPrim PSeq, [_, _]) -> continuationDouble ctx scope expr
-    _ -> evaluateDoubleLeaf ctx scope expr
-  _ -> evaluateDoubleLeaf ctx scope expr
+evaluateDouble ctx scope term =
+  let control = continuationDouble ctx scope term
+      operand = do
+        arg <- doubleOperand ctx scope term
+        case arg of
+          ScalarDouble d _ -> result d
+          BoxedOperand v -> unboxDouble v
+   in case term of
+        IR.CLet _ _ _ _ -> control
+        IR.CLetRec _ _ -> control
+        IR.CJoin _ _ _ _ _ -> control
+        IR.CJoinRec _ _ _ -> control
+        IR.CCase _ _ _ _ -> control
+        IR.CApp _ _ -> case IR.applications term of
+          (IR.CPrim PIfThenElse, [_, _, _]) -> control
+          (IR.CPrim PSeq, [_, _]) -> control
+          _ -> operand
+        _ -> operand
 
 continuationDouble :: Context -> Scope -> IR.CoreExpr -> Build Supply LowValue
 continuationDouble ctx scope term = do
@@ -2518,13 +2584,9 @@ testValue ctx scope expr =
       enter (local, values) arg = do
         (after, value) <- testValue ctx local arg
         result (after, value : values)
-      unboxedDoubleCmp p args = case (p, args) of
-        (PEqDouble, [a, b]) -> isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-        (PLtDouble, [a, b]) -> isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-        _ -> False
    in case IR.applications expr of
         (IR.CPrim p, args) ->
-          if CG.totalReadyPrimitive p && Prim.primitiveStrict p && L.length args == Prim.primitiveArity p && L.not (unboxedDoubleCmp p args)
+          if CG.totalReadyPrimitive p && Prim.primitiveStrict p && L.length args == Prim.primitiveArity p
             then do
               (after, values) <- L.foldM enter (scope, []) args
               v <- emitPrimitive p (L.reverse values)
@@ -2549,12 +2611,6 @@ testBranches ctx scope yes no expr =
         cond <- compareValue LGc LEq tested (LImm 6)
         branch cond yes no
         result (after, after)
-      doubleBranch cmp a b = do
-        x <- evaluateDouble ctx scope a
-        y <- evaluateDouble ctx scope b
-        cond <- compareValue LF64 cmp x y
-        branch cond yes no
-        result (scope, scope)
       intBranch cmp a b = do
         x <- evaluateInt 16 ctx scope a
         y <- evaluateInt 16 ctx scope b
@@ -2568,20 +2624,14 @@ testBranches ctx scope yes no expr =
           result (n, y)
         (IR.CPrim PIfThenElse, [c, IR.CBool b, n]) -> chain c n True b
         (IR.CPrim PIfThenElse, [c, y, IR.CBool b]) -> chain c y False b
-        (IR.CPrim PEqDouble, [a, b]) ->
-          if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-            then doubleBranch LFOEq a b
-            else ordinary
-        (IR.CPrim PLtDouble, [a, b]) ->
-          if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-            then doubleBranch LFOLt a b
-            else ordinary
-        (IR.CPrim p, [a, b]) -> case wordCmpOp p of
-          Just cmp ->
-            if useWordChain scope p a b
-              then intBranch cmp a b
-              else ordinary
-          Nothing -> ordinary
+        (IR.CPrim p, [a, b]) -> case doubleComparison ctx scope p a b of
+          Just comparison -> do
+            cond <- comparison
+            branch cond yes no
+            result (scope, scope)
+          Nothing -> case wordCmpOp p of
+            Just cmp -> if useWordChain scope p a b then intBranch cmp a b else ordinary
+            Nothing -> ordinary
         _ -> ordinary
 
 lower :: Context -> Scope -> Exit -> IR.CoreExpr -> Build Supply ()
@@ -2600,7 +2650,7 @@ lower ctx scope dest term =
             then case IR.applications expr of
               (IR.CVar n, args@(_ : _)) -> namedCall ctx scope expr n args (invokePrivate dest) (finish dest)
               _ -> do
-                d <- evaluateDoubleLeaf ctx scope expr
+                d <- evaluateDouble ctx scope expr
                 finishDouble dest d
             else case IR.applications expr of
               (IR.CVar n, args@(_ : _)) -> namedCall ctx scope expr n args (invokePrivate dest) (finish dest)
@@ -2617,7 +2667,7 @@ lower ctx scope dest term =
         IR.CJump n args -> transfer ctx scope n args
         IR.CCase scrutinee binder _ alternatives ->
           let checkForward = case ctx of
-                Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _) ->
+                Context _ _ _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _) ->
                   W.tailReturnForwardWith (\n -> skipLet ctx n || IM.member (nameId n) roots) (knownInScope scope) term
               returnForwarded = case dest of
                 Return -> checkForward
@@ -2690,59 +2740,30 @@ evaluate ctx scope term = case term of
       if directIO ctx act
         then ioDescriptor ctx scope term (directIO ctx body)
         else ioBindValue ctx scope act x body lambda
-    (IR.CPrim PEqDouble, [a, b]) ->
-      if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-        then do
-          x <- evaluateDouble ctx scope a
-          y <- evaluateDouble ctx scope b
-          cmp <- compareValue LF64 LFOEq x y
-          define (\r -> LSelect r LGc cmp (LImm 6) (LImm 2))
-        else primitive ctx scope PEqDouble [a, b]
-    (IR.CPrim PLtDouble, [a, b]) ->
-      if isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b
-        then do
-          x <- evaluateDouble ctx scope a
-          y <- evaluateDouble ctx scope b
-          cmp <- compareValue LF64 LFOLt x y
-          define (\r -> LSelect r LGc cmp (LImm 6) (LImm 2))
-        else primitive ctx scope PLtDouble [a, b]
-    (IR.CPrim PDoubleToBits, [a]) ->
-      if isUnboxedLocalDouble scope a
-        then do
-          x <- evaluateDouble ctx scope a
-          bits <- define (\r -> LUnary r LI64 (LBitcast LF64) x)
-          runtime "mlf_box_int64" [bits]
-        else primitive ctx scope PDoubleToBits [a]
-    (IR.CPrim PSqrtDouble, [a]) ->
-      if isUnboxedLocalDouble scope a
-        then do
-          d <- evaluateDoubleLeaf ctx scope term
-          boxDouble d
-        else primitive ctx scope PSqrtDouble [a]
     (IR.CPrim p, args) ->
-      let isBinDouble = case p of
-            PAddDouble -> True
-            PSubDouble -> True
-            PMulDouble -> True
-            PDivDouble -> True
-            _ -> False
+      let ordinary = primitive ctx scope p args
+          floating = doubleOperand ctx scope term >>= boxedOperand
        in case args of
-            [a] ->
-              case wordUnaryOp p of
+            [a] -> case p of
+              PDoubleToBits -> doubleOperand ctx scope a >>= doubleBits
+              PSqrtDouble -> floating
+              PIntToDouble -> floating
+              _ -> case wordUnaryOp p of
                 Just op ->
                   if isUnboxedLocalInt scope a || isWordExpr a || isWideIntLit a
                     then do
                       x <- evaluateInt 16 ctx scope a
                       w <- define (\r -> LUnary r LI64 op x)
                       boxIntWord w
-                    else primitive ctx scope p args
-                Nothing -> primitive ctx scope p args
-            [a, b] ->
-              if isBinDouble && (isUnboxedLocalDouble scope a || isUnboxedLocalDouble scope b)
-                then do
-                  d <- evaluateDoubleLeaf ctx scope term
-                  boxDouble d
-                else
+                    else ordinary
+                Nothing -> ordinary
+            [a, b] -> case doubleComparison ctx scope p a b of
+              Just comparison -> do
+                c <- comparison
+                define (\r -> LSelect r LGc c (LImm 6) (LImm 2))
+              Nothing -> case doubleBinOp p of
+                Just _ -> floating
+                Nothing ->
                   if useWordChain scope p a b
                     then case wordCmpOp p of
                       Just cmp -> do
@@ -2756,9 +2777,9 @@ evaluate ctx scope term = case term of
                           y <- evaluateInt 16 ctx scope b
                           w <- binary LI64 op x y
                           boxIntWord w
-                        Nothing -> primitive ctx scope p args
-                    else primitive ctx scope p args
-            _ -> primitive ctx scope p args
+                        Nothing -> ordinary
+                    else ordinary
+            _ -> ordinary
     (IR.CCon name, args) -> knownConstructor ctx scope name args
     (IR.CVar n, args) -> namedCall ctx scope term n args callWorker result
     (head, args) -> do
@@ -2861,7 +2882,7 @@ declarations :: Context -> [LowFunction] -> Map String R.Signature
 declarations = declarationsWithPromoted M.empty
 
 declarationsWithPromoted :: Map String String -> Context -> [LowFunction] -> Map String R.Signature
-declarationsWithPromoted promoted ctx@(Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _)) adapters =
+declarationsWithPromoted promoted ctx@(Context fs _ _ _ (NativeBindings _ factories direct _) entry _ (UnitInfo _ _ _ entries modes _ _)) adapters =
   let boxedSignature n = R.Signature (L.replicate n LGc) [LGc]
       addWorker table n f =
         let logical = L.length (A.parameters f) + L.length (A.captures f)
@@ -2956,11 +2977,11 @@ streamNative unit@(PreparedNativeUnit (NativeBody _ tags layouts families facts 
       adapters <- Entry.functions entry
       let demands = IM.map (\dw -> (ABI.directWorkerArity dw, ABI.directWorkerStrictOrder dw)) direct
           analyze = A.letBodyDemandsWith (IM.keysSet strings) families demands fs
-          W.PrivatePlanWithHints entries readFacts refinedHints =
+          W.PrivatePlanWithHints entries readFacts refinedHints declared =
             W.planPrivateWithHints entry tags families demands facts (IM.keysSet strings) excluded roots factories fs term
           factsWithHints =
             WW.CodegenFacts (WW.cgfConstructorFacts facts) (WW.cgfStrictWrappers facts) refinedHints
-          info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts
+          info = UnitInfo roots analyze layouts entries (ioPlan fs) readFacts declared
           ctx = Context fs (IS.union excluded (IM.keysSet roots)) strings tags bindings entry factsWithHints info
           (promotedMap, keptWrappers) = extractPromotedWrappers wrappers
           keptOther = L.append keptWrappers adapters

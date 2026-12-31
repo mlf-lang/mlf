@@ -245,7 +245,7 @@ def exercise(compiler, runtime, work):
         dict(os.environ, MLF_NURSERY='1', MLF_NURSERY_MB='1', MLF_GC_VERIFY='2'),
         dict(os.environ, MLF_NURSERY='0', MLF_GC_VERIFY='2'),
     ]
-    for mode in range(27):
+    for mode in range(30):
         if mode != 18:
             ref = subprocess.run([*driver, '--run', ww_source, '--', str(mode)],
                                  cwd=work, capture_output=True, timeout=60)
@@ -265,6 +265,8 @@ def exercise(compiler, runtime, work):
             if exp_rc != 0:
                 if exp_err_line and exp_err_line not in run.stderr:
                     raise ValueError((mode, 'error mismatch', exp_err_line, run.stderr))
+                if mode == 27 and (b'fp-first' not in run.stderr or b'fp-second' in run.stderr):
+                    raise ValueError((mode, 'expected fp-first before fp-second', run.stderr))
                 if mode == 24 and (b'rd-first' not in run.stderr or b'other-second' in run.stderr):
                     raise ValueError((mode, 'expected rd-first before other-second', run.stderr))
                 if mode == 25 and b'other-second' not in run.stderr:

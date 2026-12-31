@@ -615,14 +615,17 @@ constructorKey constructors =
         (M.toList constructors)
     )
 
-erasedHasWriteSTArray :: IR.CoreExpr -> Bool
-erasedHasWriteSTArray root =
+-- Besides write barriers, native intToDouble consults a binder's Int
+-- representation even in a unit without any declared Double binders.
+erasedNeedsRepHints :: IR.CoreExpr -> Bool
+erasedNeedsRepHints root =
   let go work =
         case work of
           [] -> False
           expr : rest ->
             case expr of
               IR.CPrim PWriteSTArray -> True
+              IR.CPrim PIntToDouble -> True
               IR.CLam _ _ body -> go (body : rest)
               IR.CApp f arg -> go (f : arg : rest)
               IR.CLet _ _ rhs body -> go (rhs : body : rest)
@@ -714,7 +717,7 @@ caseResultRepsKey root =
 
 needsHintInputKey :: IR.CoreExpr -> IntMap ScalarHint.ScalarHint -> Bool
 needsHintInputKey erased hints =
-  erasedHasWriteSTArray erased || hintsHaveDouble hints || erasedHasDoubleCase erased
+  erasedNeedsRepHints erased || hintsHaveDouble hints || erasedHasDoubleCase erased
 
 compareNewtypeRow :: (String, String, String) -> (String, String, String) -> Int
 compareNewtypeRow (t1, c1, w1) (t2, c2, w2) =

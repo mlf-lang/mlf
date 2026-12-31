@@ -38,6 +38,8 @@ module Bootstrap.LLVM.WorkerWrapper
     emptyPlan,
     planWorkerWrapper,
     planWorkerWrapperWithFacts,
+    workerScalars,
+    planWithScalars,
     lookupWorkerSpec,
     isUnboxedWorker,
     hasCprReturn,
@@ -221,16 +223,9 @@ canUnboxDoubleReturnFor selfName arity constructors families hints body =
                      in check activeJoins nextFb hMap next
                   Nothing ->
                     case expr of
-                      IR.CLet n rep rhs inner ->
-                        let nHint =
-                              case SH.repToHint rep of
-                                Just h -> Just h
-                                Nothing -> SH.exprHint constructors families hMap rhs
-                            nextHints =
-                              case nHint of
-                                Nothing -> hMap
-                                Just h -> IM.insert (IR.xNameId n) h hMap
-                         in seq nextHints (check activeJoins fbDouble nextHints inner)
+                      -- The unit scan already covers nested lets. Re-inserting a
+                      -- declaration here would undo rejection of a shadowed id.
+                      IR.CLet _ _ _ inner -> check activeJoins fbDouble hMap inner
                       IR.CLetRec _ inner -> check activeJoins fbDouble hMap inner
                       IR.CJoin _ j _ rhs inner ->
                         combine
@@ -522,24 +517,66 @@ planWorkerWrapper ::
   Map XName A.WorkerFunction ->
   IR.CoreExpr ->
   WorkerWrapperPlan
-planWorkerWrapper
-  ctorFacts
-  strictWrappers
+planWorkerWrapper ctorFacts wrappers constructors families demands hints =
+  planWorkerWrapperWithFacts (CodegenFacts ctorFacts wrappers hints) constructors families demands
+
+-- The second private planning pass can strengthen strictness but never
+-- changes the Core, field representations or scalar seeds.
+workerScalars ::
+  CodegenFacts ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IR.CoreExpr ->
+  (IntMap IR.RuntimeRep, IntMap SH.ScalarHint)
+workerScalars (CodegenFacts ctorFacts _ rawHints) constructors families termView =
+  if Core.isStaticDataCore termView
+    then (IM.empty, rawHints)
+    else
+      let reps = SH.collectDeclaredReps (CF.conTable ctorFacts) termView
+       in (reps, SH.refineHints reps constructors families rawHints termView)
+
+planWorkerWrapperWithFacts ::
+  CodegenFacts ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  IntSet ->
+  IntSet ->
+  IntSet ->
+  IntSet ->
+  Map XName A.WorkerFunction ->
+  IR.CoreExpr ->
+  WorkerWrapperPlan
+planWorkerWrapperWithFacts facts constructors families directDemands staticWhnf excluded kernelIds exportIds fs termView =
+  case workerScalars facts constructors families termView of
+    (_, refined) -> planWithScalars refined facts constructors families directDemands staticWhnf excluded kernelIds exportIds fs termView
+
+planWithScalars ::
+  IntMap SH.ScalarHint ->
+  CodegenFacts ->
+  Map String (Int, Int) ->
+  Map String (Int, Int) ->
+  IntMap (Int, [Int]) ->
+  IntSet ->
+  IntSet ->
+  IntSet ->
+  IntSet ->
+  Map XName A.WorkerFunction ->
+  IR.CoreExpr ->
+  WorkerWrapperPlan
+planWithScalars
+  refinedHints
+  (CodegenFacts ctorFacts strictWrappers _)
   constructors
   families
   directDemands
-  rawHints
   staticWhnf
   excluded
   kernelIds
   exportIds
   fs
   termView =
-    let refinedHints =
-          if Core.isStaticDataCore termView
-            then rawHints
-            else SH.inferErasedHintsWithConTable (CF.conTable ctorFacts) constructors families rawHints termView
-        demands =
+    let demands =
           D.analyzeWorkerDemandsWithWrappers
             D.PureValue
             staticWhnf
@@ -575,43 +612,6 @@ planWorkerWrapper
             )
             fs
      in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints
-
-planWorkerWrapperWithFacts ::
-  CodegenFacts ->
-  Map String (Int, Int) ->
-  Map String (Int, Int) ->
-  IntMap (Int, [Int]) ->
-  IntSet ->
-  IntSet ->
-  IntSet ->
-  IntSet ->
-  Map XName A.WorkerFunction ->
-  IR.CoreExpr ->
-  WorkerWrapperPlan
-planWorkerWrapperWithFacts
-  (CodegenFacts ctorFacts strictWrappers rawHints)
-  constructors
-  families
-  directDemands
-  staticWhnf
-  excluded
-  kernelIds
-  exportIds
-  fs
-  termView =
-    planWorkerWrapper
-      ctorFacts
-      strictWrappers
-      constructors
-      families
-      directDemands
-      rawHints
-      staticWhnf
-      excluded
-      kernelIds
-      exportIds
-      fs
-      termView
 
 lookupWorkerSpec :: WorkerWrapperPlan -> XName -> Maybe WorkerSpec
 lookupWorkerSpec plan name = M.lookup IR.compareXName name (wwpSpecs plan)

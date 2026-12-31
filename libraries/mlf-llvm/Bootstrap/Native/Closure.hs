@@ -54,6 +54,7 @@ data UnitInfo
       (IntMap W.PrivateEntry)
       (IntMap (Int, Core.DirectIOMode))
       (Map String [Bool])
+      (IntMap IR.RuntimeRep)
 
 rootName :: String
 rootName = "mlf.unit.values"
@@ -720,7 +721,7 @@ workerValue ctx scope name f = do
       if compact then compactStart code desc captured else closure False code captured
 
 binding :: Context -> Scope -> XName -> Build Supply LocalBinding
-binding ctx@(Context _ _ strings _ (NativeBindings imports _ _ _) entry _ (UnitInfo roots _ _ _ _ _)) scope@(Scope locals _) name@(XName i text) =
+binding ctx@(Context _ _ strings _ (NativeBindings imports _ _ _) entry _ (UnitInfo roots _ _ _ _ _ _)) scope@(Scope locals _) name@(XName i text) =
   case IM.lookup i locals of
     Just b -> result b
     Nothing -> case worker ctx name of
