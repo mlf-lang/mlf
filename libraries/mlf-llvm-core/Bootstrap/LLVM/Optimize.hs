@@ -13,6 +13,8 @@ module Bootstrap.LLVM.Optimize where
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.IntTree as Radix
+import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import Bootstrap.RuntimeIR (CoreAlt (..), CoreExpr (..), JoinKind (..), RuntimeRep (..))
@@ -4618,6 +4620,10 @@ singleUseIOPath name insideIO tree =
                   && L.all (singleUseIOPath name False) arguments
               _ -> False
 
+-- Keep eager and deferred substitution on the same guarded paths.
+guardedSingleUse :: XName -> UseTree -> Bool
+guardedSingleUse name body = singleUseIOPath name False body || singleUseBranchPath name False body
+
 -- Sink one nonescaping lazy binding into its unique selected branch.
 -- Conditions/scrutinees and reusable boundaries remain opaque. This does
 -- not make the RHS globally strict: an unselected branch never evaluates it.
@@ -5167,7 +5173,7 @@ rewriteOrdinaryLetIn packed checked tree name rep value body =
             else
               if uses
                 == 1
-                && (singleUseIOPath name False body || singleUseBranchPath name False body)
+                && guardedSingleUse name body
                 then substituteUsedForIn packed checked name (useTerm value) body
                 else case useChildren value of
                   UseAbs _ _ _ ->
@@ -5557,7 +5563,7 @@ rewriteOrdinaryLetWithBlockedIn packed blocked checked tree name rep value body 
                     else
                       if uses
                         == 1
-                        && (singleUseIOPath name False body || singleUseBranchPath name False body)
+                        && guardedSingleUse name body
                         then substituteUsedWithBlockedForIn packed checked blk0 name term body
                         else case useChildren value of
                           UseAbs _ _ _ ->
@@ -7219,7 +7225,7 @@ spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _ _) =
         case remaining of
           [] ->
             if disjointUses replacements base
-              then L.not (singleUseIOPath name False base || singleUseBranchPath name False base)
+              then L.not (guardedSingleUse name base)
               else False
           FrameRec _ : _ -> True
           FrameLet _ _ val : rest ->
@@ -9801,12 +9807,18 @@ optimizeLetSharingIn packed checked cleanInput expression =
 -- Only these checked callers own the freshly renamed, lexically scoped
 -- input. An arbitrary cleanup callback cannot certify that invariant.
 optimizeCheckedUnique :: CoreExpr -> Fresh CoreExpr
-optimizeCheckedUnique unique =
+optimizeCheckedUnique = optimizeCheckedLive False
+
+optimizeCheckedLive :: Bool -> CoreExpr -> Fresh CoreExpr
+optimizeCheckedLive closed unique =
   let clean = checkedIdentitiesUnique unique
-   in seq clean (optimizeClean True True True clean)
+   in seq clean (optimizeCleanWith closed True True True clean)
 
 optimizeClean :: Bool -> Bool -> Bool -> CoreExpr -> Fresh CoreExpr
-optimizeClean owned packed checked clean =
+optimizeClean = optimizeCleanWith False
+
+optimizeCleanWith :: Bool -> Bool -> Bool -> Bool -> CoreExpr -> Fresh CoreExpr
+optimizeCleanWith closed owned packed checked clean =
   do
     recursive <- fixedPointsWithFields (if checked then closedFields clean else IM.empty) clean
     let arities = if owned then ownedConstructorArities recursive else constructorArities recursive
@@ -9827,7 +9839,12 @@ optimizeClean owned packed checked clean =
           simple <- iterationsOwnedFor False arities 16 lifted
           specialized <- specializeHigherOrder simple
           iterationsOwnedFor False arities 16 specialized
-    if checked then scopeSharedCalls False IM.empty result else freshPure result
+    if checked
+      then
+        if closed
+          then scopeCheckedCalls Radix.signBit (Products arities IM.empty) False IM.empty result
+          else scopeSharedCalls False IM.empty result
+      else freshPure result
 
 -- On unique Core a maximal spine accounts for one use, including a bare
 -- name as a zero-argument call. Exceeding a budget discards the whole row.
@@ -9954,50 +9971,276 @@ compactLocalCalls protected term =
          in if IM.null edits then root else rewrite root
    in editLocalCalls (compactLocalSlots (localCalls 0 IM.empty [Right (False, IS.empty, term)])) term
 
+-- Register only bounded workers on unique Core. The node budget bounds
+-- the lambda prefix and every operand. Separately charge every formal,
+-- local and pattern slot, including wildcards that patternNames drops.
+data ProductWorker = ProductWorker ![Int] !CoreExpr
+
+data ProductScope = Products (Map String (Maybe Int)) !(IntMap ProductWorker)
+
+productSlots :: Int -> CoreExpr -> Int
+productSlots budget term =
+  let slots left fields =
+        if left < 0
+          then left
+          else case fields of
+            [] -> left
+            _ : rest -> slots (left - 1) rest
+   in if budget < 0
+        then budget
+        else case term of
+          CLam _ _ body -> productSlots (budget - 1) body
+          CLet _ _ value body -> productSlots (productSlots (budget - 1) value) body
+          CApp fn arg -> productSlots (productSlots budget fn) arg
+          CCase (CVar _) Nothing _ [CoreAlt pat body] -> case pat of
+            XConstructorPattern _ fields -> productSlots (slots budget fields) body
+            XDefaultPattern Nothing -> productSlots budget body
+            _ -> 0 - 1
+          CCase _ _ _ _ -> 0 - 1
+          CLetRec _ _ -> 0 - 1
+          CJoin _ _ _ _ _ -> 0 - 1
+          CJoinRec _ _ _ -> 0 - 1
+          CJump _ _ -> 0 - 1
+          _ -> budget
+
+productBinding :: ProductScope -> XName -> CoreExpr -> ProductScope
+productBinding scope@(Products arities workers) n rhs = case rhs of
+  CLam first _ _ ->
+    if remainingSize 64 rhs < 0
+      then scope
+      else case lambdas rhs of
+        (params, body@(CCase (CVar arg) Nothing _ [CoreAlt (XConstructorPattern _ _) _])) ->
+          if eqName first arg && productSlots 64 rhs >= 0
+            then
+              let worker = ProductWorker (L.map nameId params) body
+               in seq worker (Products arities (IM.insert (nameId n) worker workers))
+            else scope
+        _ -> scope
+  _ -> scope
+
+-- No body scan on lookup. Atomic actuals keep thunks shared.
+productCall :: IntMap ProductWorker -> CoreExpr -> Maybe (Fresh CoreExpr)
+productCall workers term = case applications term of
+  (CVar callee, args) -> case IM.lookup (nameId callee) workers of
+    Just (ProductWorker params body) ->
+      if sameListLength params args && L.all atom args
+        then Just (copyInt (IM.fromList (L.zip params args)) body)
+        else Nothing
+    Nothing -> Nothing
+  _ -> Nothing
+
+scalarOperation :: Primitive -> [CoreExpr] -> Bool
+scalarOperation p args =
+  P.primitiveStrict p && Core.isUnboxedRep (X.primitiveReturnRep p) && L.length args == P.primitiveArity p
+
+scalarTree :: CoreExpr -> Bool
+scalarTree term = case applications term of
+  (CPrim p, args) -> scalarOperation p args && L.all scalarTree args
+  (CVar _, []) -> True
+  (CInt _, []) -> True
+  (CDouble _, []) -> True
+  (CBool _, []) -> True
+  _ -> False
+
+-- A lazy scalar may move to its original occurrence, never to the head
+-- of a strict primitive. Stay on a straight let spine, with no binders in
+-- the destination and no branch, closure, join or effect in the path.
+sinkProductScalar :: XName -> CoreExpr -> CoreExpr -> Maybe CoreExpr
+sinkProductScalar n rhs body =
+  let sink term = case term of
+        CLet m r value rest ->
+          if occurrences 1 n value == 0
+            then case sink rest of
+              Just b -> Just (CLet m r value b)
+              Nothing -> Nothing
+            else
+              if scalarTree value
+                then case substituteAtomCore n rhs value of
+                  Just v -> Just (CLet m r v rest)
+                  Nothing -> Nothing
+                else Nothing
+        _ -> Nothing
+   in if scalarTree rhs && occurrences 2 n body == 1 then sink body else Nothing
+
+-- Expand only saturated consumers in strict operands of a scalar RHS.
+-- All other uses, including escapes in the tail, must fail the final check.
+openConsumers :: IntMap ProductWorker -> XName -> CoreExpr -> Fresh CoreExpr
+openConsumers workers n root =
+  let consumer expr = case expr of
+        CCase (CVar _) Nothing _ [CoreAlt (XConstructorPattern _ _) body] -> consumer body
+        _ -> scalarTree expr
+      operand expr = case applications expr of
+        (CPrim p, args) ->
+          if scalarOperation p args
+            then do xs <- traverseFresh operand args; freshPure (IR.mkApp (CPrim p) xs)
+            else freshPure expr
+        (CVar _, CVar first : _) ->
+          if eqName n first
+            then case productCall workers expr of
+              Just copyBody -> do
+                opened <- copyBody
+                freshPure (if consumer opened then opened else expr)
+              Nothing -> freshPure expr
+            else freshPure expr
+        _ -> freshPure expr
+      walk term = case term of
+        CLet m r value body -> do
+          v <- if occurrences 1 n value == 0 then freshPure value else operand value
+          b <- walk body
+          freshPure (CLet m r v b)
+        _ -> freshPure term
+   in walk root
+
+-- Use the same constructor selector as guarded substitution. Only the
+-- head-demanded consumer can expose additional cases around its let.
+forwardFields :: XName -> CoreExpr -> String -> [CoreExpr] -> CoreExpr -> CoreExpr
+forwardFields n con tag fields root =
+  let reduce expr = case expr of
+        CCase (CVar v) Nothing _ alts@[CoreAlt (XConstructorPattern _ _) _] ->
+          if eqName v n
+            then case selectKnownConstructorCoreWithMbBlocked IS.empty con tag fields Nothing alts of
+              Just (rhs, _) -> reduce rhs
+              Nothing -> expr
+            else expr
+        CApp _ _ -> case applications expr of
+          (CPrim p, args) -> if scalarOperation p args then IR.mkApp (CPrim p) (L.map reduce args) else expr
+          _ -> expr
+        _ -> expr
+      expose m r value body = case value of
+        CCase s Nothing _ [CoreAlt pat rhs] ->
+          CCase s Nothing RepPtr [CoreAlt pat (expose m r rhs body)]
+        _ -> CLet m r value body
+      walk term = case term of
+        CLet m r value body ->
+          if occurrences 1 n value == 0
+            then CLet m r value (walk body)
+            else case reduce value of
+              v@(CCase _ _ _ _) ->
+                if L.null (Core.joinStrictOrder [m] body) then CLet m r v (walk body) else expose m r v (walk body)
+              v -> case sinkProductScalar m v body of
+                Just next -> walk next
+                Nothing -> CLet m r v (walk body)
+        _ -> term
+   in walk root
+
+-- Preserve the producer's exact case/let prefix. The complete, ordered
+-- seq spine is checked against the same strict-wrapper contract as the
+-- frontend. The enclosing cases now return the continuation (generic
+-- representation). Eligibility never depends on an erased annotation.
+withProduct :: Map String (Maybe Int) -> CoreExpr -> (CoreExpr -> String -> [CoreExpr] -> Fresh (Maybe CoreExpr)) -> Fresh (Maybe CoreExpr)
+withProduct arities root use =
+  let walk wrap term = case term of
+        CCase s@(CVar _) Nothing _ [CoreAlt pat@(XConstructorPattern _ _) rhs] ->
+          walk (\b -> wrap (CCase s Nothing RepPtr [CoreAlt pat b])) rhs
+        CLet n r value body ->
+          if scalarTree value then walk (\b -> wrap (CLet n r value b)) body else freshPure Nothing
+        _ -> fields wrap term term
+      fields wrap start term = case IR.isSeqCore term of
+        Just (CVar n, body) -> fields (\b -> wrap (IR.mkSeqCore RepPtr (CVar n) b)) start body
+        _ -> case constructorValue arities term of
+          Just (ctor, args) ->
+            let params = L.mapMaybe (\a -> case a of CVar v -> Just (v, RepPtr); _ -> Nothing) args
+             in if L.not (L.null args) && sameListLength params args && CF.matchesStrictWrapperRhs ctor (L.map (\_ -> True) params) (IR.mkLam params start)
+                  then do
+                    result <- use term ctor args
+                    freshPure (fmap wrap result)
+                  else freshPure Nothing
+          Nothing -> freshPure Nothing
+   in walk (\v -> v) root
+
+forwardProduct :: ProductScope -> XName -> RuntimeRep -> CoreExpr -> CoreExpr -> Fresh CoreExpr
+forwardProduct scope n rep rhs body =
+  let unchanged = CLet n rep rhs body
+      skip = freshPure unchanged
+   in case (scope, rhs, body) of
+        (Products arities workers, CApp _ _, CLet _ _ _ _) ->
+          if IM.null workers || remainingSize 32 rhs < 0
+            then skip
+            else case productCall workers rhs of
+              Just produce ->
+                if remainingSize 128 body < 0
+                  then skip
+                  else
+                    let consume con tag args = do
+                          opened <- openConsumers workers n body
+                          let result = forwardFields n con tag args opened
+                          if remainingSize 192 opened
+                            >= 0
+                            && L.not (L.null (Core.joinStrictOrder [n] opened))
+                            && occurrences 1 n result
+                            == 0
+                            then freshPure (Just result)
+                            else freshPure Nothing
+                        tryProduct = do producer <- produce; withProduct arities producer consume
+                     in -- At most 64 names per copy, one producer and at most
+                        -- one consumer per node of the original continuation.
+                        -- The private interval ends just before identity zero.
+                        Fresh
+                          ( \seed ->
+                              if seed > 0 - 64 * 129
+                                then (unchanged, seed)
+                                else case runFresh tryProduct seed of
+                                  (Just result, next) -> (result, next)
+                                  _ -> (unchanged, seed)
+                          )
+              Nothing -> skip
+        _ -> skip
+
 -- A complete call to a local worker has the same meaning on each invocation
 -- of a callback when its arguments all predate that callback. Keep the call
 -- lazy and share each occurrence independently, even for different evidence.
 scopeSharedCalls :: Bool -> IntMap Int -> CoreExpr -> Fresh CoreExpr
-scopeSharedCalls inside arities term =
-  let visit = scopeSharedCalls inside arities
+scopeSharedCalls = scopeCallsWith PublicCalls
+
+-- First finish all floats on the original supply. Only closed, freshly
+-- numbered Core reaches the second walk. Its negative temporaries cannot
+-- alias a protected binding, consume a float identity or reach codegen.
+-- The usual final tracked/dense copy renames the surviving binders.
+-- As with Fresh, the caller owns the initial supply. The entire walk,
+-- including nested RHSs, threads it forward without resetting it.
+scopeCheckedCalls :: Int -> ProductScope -> Bool -> IntMap Int -> CoreExpr -> Fresh CoreExpr
+scopeCheckedCalls private products inside arities term = do
+  shared <- scopeCallsWith CheckedCalls inside arities term
+  case products of
+    Products layout _ ->
+      if M.null layout
+        then freshPure shared
+        else case runFresh (scopeCallsWith (ForwardProducts products) inside IM.empty shared) private of
+          (result, _) -> freshPure result
+
+data CallPass = PublicCalls | CheckedCalls | ForwardProducts ProductScope
+
+scopeCallsWith :: CallPass -> Bool -> IntMap Int -> CoreExpr -> Fresh CoreExpr
+scopeCallsWith products inside arities term =
+  let visit = scopeCallsWith products inside arities
       alternative baseArities (CoreAlt pattern rhs) = do
         let names = X.patternNames pattern
-        result <- scopeSharedCalls inside (dropCallNames names baseArities) rhs
+        result <- scopeCallsWith products inside (dropCallNames names baseArities) rhs
         freshPure (CoreAlt pattern result)
    in case term of
-        CLet name rep value body -> do
-          (bindings, rhs) <- scopeWorkerCalls inside arities value
-          let next = case (inside, lambdas value) of
-                (True, (_ : xs, _)) -> IM.insert (nameId name) (1 + L.length xs) arities
-                _ -> IM.delete (nameId name) arities
-          rest <- scopeSharedCalls inside next body
-          freshPure (wrapScopeCalls bindings (CLet name rep rhs rest))
+        CLet _ _ _ _ -> scopeCallLets products inside arities term
         CApp (CApp (CPrim p) act) (CLam x rep body) ->
           if (case p of PSTBind -> True; PIOBind -> True; _ -> False)
             then do
               a <- visit act
               let bodyArities = IM.delete (nameId x) arities
-              b <- seq bodyArities (scopeSharedCalls True bodyArities body)
+              b <- seq bodyArities (scopeCallsWith products True bodyArities body)
               freshPure (CApp (CApp (CPrim p) a) (CLam x rep b))
             else children visit term
         CLam _ _ _ -> do
-          (bindings, rhs) <- scopeWorkerCalls inside arities term
+          (bindings, rhs) <- scopeWorkerCallsWith products inside arities term
           freshPure (wrapScopeCalls bindings rhs)
-        CLetRec definitions body ->
-          let names = L.map (\(n, _, _) -> n) definitions
-              within = scopeSharedCalls inside (dropCallNames names arities)
-              binding (n, rep, rhs) = do r <- within rhs; freshPure (n, rep, r)
-           in do ds <- traverseFresh binding definitions; b <- within body; freshPure (CLetRec ds b)
+        CLetRec _ _ -> scopeCallLets products inside arities term
         CJoin kind j ps rhs body -> do
-          r <- scopeSharedCalls inside (dropCallNames (L.map L.snd ps) arities) rhs
-          b <- scopeSharedCalls inside (IM.delete (nameId j) arities) body
+          r <- scopeCallsWith products inside (dropCallNames (L.map L.snd ps) arities) rhs
+          b <- scopeCallsWith products inside (IM.delete (nameId j) arities) body
           freshPure (CJoin kind j ps r b)
         CJoinRec kind defs body ->
           let baseArities = dropCallNames (L.map (\(j, _, _) -> j) defs) arities
               visitDef (j, ps, rhs) = do
-                r <- scopeSharedCalls inside (dropCallNames (L.map L.snd ps) baseArities) rhs
+                r <- scopeCallsWith products inside (dropCallNames (L.map L.snd ps) baseArities) rhs
                 freshPure (j, ps, r)
-           in do ds <- traverseFresh visitDef defs; b <- scopeSharedCalls inside baseArities body; freshPure (CJoinRec kind ds b)
+           in do ds <- traverseFresh visitDef defs; b <- scopeCallsWith products inside baseArities body; freshPure (CJoinRec kind ds b)
         CJump j args -> do as <- traverseFresh visit args; freshPure (CJump j as)
         CCase subj mb rep branches -> do
           s <- visit subj
@@ -10005,6 +10248,50 @@ scopeSharedCalls inside arities term =
           bs <- traverseFresh (alternative altArities) branches
           freshPure (CCase s mb rep bs)
         _ -> children visit term
+
+-- Process both kinds of binding on one explicit spine. The public entry
+-- may never inspect its flag or arities. Owned walks force each new scope
+-- here so a lookup in the tail cannot force a chain of deferred updates.
+scopeCallLets :: CallPass -> Bool -> IntMap Int -> CoreExpr -> Fresh CoreExpr
+scopeCallLets pass inside arities root =
+  let collect mode known frames term seed =
+        let push more local bindings frame rest next =
+              let pending = (mode, bindings, frame) : frames
+                  resume = collect more local pending rest next
+               in seq next (seq pending (case more of PublicCalls -> resume; _ -> seq local resume))
+         in case term of
+              CLet n r value rest ->
+                case runFresh (scopeWorkerCallsWith mode inside known value) seed of
+                  ((bindings, rhs), next) ->
+                    let frame = BuiltTermLet n r rhs
+                     in case mode of
+                          ForwardProducts scope ->
+                            let more = productBinding scope n rhs
+                             in seq more (push (ForwardProducts more) known bindings frame rest next)
+                          _ ->
+                            let local = case (inside, lambdas value) of
+                                  (True, (_ : xs, _)) -> IM.insert (nameId n) (1 + L.length xs) known
+                                  _ -> IM.delete (nameId n) known
+                             in push mode local bindings frame rest next
+              CLetRec ds rest ->
+                let local = dropCallNames (L.map (\(n, _, _) -> n) ds) known
+                    binding (n, rep, rhs) = do r <- scopeCallsWith mode inside local rhs; freshPure (n, rep, r)
+                 in case traverseFreshAt binding ds seed of
+                      (rows, next) -> push mode local [] (BuiltTermRec rows) rest next
+              _ -> case runFresh (scopeCallsWith mode inside known term) seed of
+                (body, next) -> seq next (rebuild frames body next)
+      rebuild frames body seed = case frames of
+        [] -> (body, seed)
+        (mode, bindings, frame) : rest ->
+          let finish value next =
+                let wrapped = wrapScopeCalls bindings value
+                    resume = rebuild rest wrapped next
+                 in case mode of PublicCalls -> resume; _ -> seq wrapped resume
+           in case (mode, frame, inside) of
+                (ForwardProducts scope, BuiltTermLet n r rhs, True) -> case runFresh (forwardProduct scope n r rhs body) seed of
+                  (value, next) -> seq next (finish value next)
+                _ -> finish (rebuildTermFrame body frame) seed
+   in Fresh (collect pass arities [] root)
 
 wrapScopeCalls :: [(XName, CoreExpr)] -> CoreExpr -> CoreExpr
 wrapScopeCalls bindings body = L.foldr (\(name, value) -> CLet name RepPtr value) body bindings
@@ -10016,22 +10303,28 @@ dropCallNames :: forall a. [XName] -> IntMap a -> IntMap a
 dropCallNames names seen = L.foldlStrict (\known n -> IM.delete (nameId n) known) seen names
 
 scopeWorkerCalls :: Bool -> IntMap Int -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
-scopeWorkerCalls inside arities term = case IR.lambdasWithRep term of
-  ([], _) -> do result <- scopeSharedCalls inside arities term; freshPure ([], result)
+scopeWorkerCalls = scopeWorkerCallsWith PublicCalls
+
+scopeWorkerCallsWith :: CallPass -> Bool -> IntMap Int -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
+scopeWorkerCallsWith products inside arities term = case IR.lambdasWithRep term of
+  ([], _) -> do result <- scopeCallsWith products inside arities term; freshPure ([], result)
   (params, core) -> do
     let names = L.map L.fst params
         available = dropCallNames names arities
     (floats, raw) <-
       if IM.null available
         then freshPure ([], core)
-        else collectScopeCalls available (blockCallNames names IS.empty) core
-    result <- scopeSharedCalls True available raw
+        else collectScopeCallsIn products available (blockCallNames names IS.empty) core
+    result <- scopeCallsWith products True available raw
     freshPure (floats, IR.mkLam params result)
 
 collectScopeCalls :: IntMap Int -> IntSet -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
-collectScopeCalls arities blocked term =
-  let visit = collectScopeCalls arities blocked
-      withNames names = collectScopeCalls arities (blockCallNames names blocked)
+collectScopeCalls = collectScopeCallsIn PublicCalls
+
+collectScopeCallsIn :: CallPass -> IntMap Int -> IntSet -> CoreExpr -> Fresh ([(XName, CoreExpr)], CoreExpr)
+collectScopeCallsIn mode arities blocked term =
+  let collect = collectScopeCallsIn mode arities
+      visit = collect blocked
       constant arg = case arg of CVar v -> L.not (IS.member (nameId v) blocked); _ -> False
       spine head args = do
         (hs, h) <- head
@@ -10049,8 +10342,29 @@ collectScopeCalls arities blocked term =
                   Just (front, back) -> Just (a : front, back)
                 else Nothing
       binding scope (name, rep, rhs) = do (fs, r) <- scope rhs; freshPure (fs, (name, rep, r))
+      -- Extend the same blocked set once per binding. Each saved frame
+      -- carries exactly the floats from its RHS, in source order.
+      lets inner frames current seed =
+        let push more floats frame rest next =
+              let stack = (floats, frame) : frames
+                  resume = lets more stack rest next
+               in seq stack (seq next (case mode of PublicCalls -> resume; _ -> seq more resume))
+         in case current of
+              CLet n rep rhs rest ->
+                case runFresh (collect inner rhs) seed of
+                  ((fs, value), next) -> push (IS.insert (nameId n) inner) fs (BuiltTermLet n rep value) rest next
+              CLetRec ds rest ->
+                let names = blockCallNames (L.map (\(n, _, _) -> n) ds) inner
+                 in case traverseFreshAt (binding (collect names)) ds seed of
+                      (rows, next) -> push names (L.concatMap L.fst rows) (BuiltTermRec (L.map L.snd rows)) rest next
+              _ -> case runFresh (collect inner current) seed of
+                ((fs, body), next) -> (L.foldlStrict close (fs, body) frames, next)
+      close (fs, body) (before, frame) =
+        let result = rebuildTermFrame body frame
+            floats = L.append before fs
+         in case mode of PublicCalls -> (floats, result); _ -> seq result (seq floats (floats, result))
       branch altBlocked (CoreAlt pattern rhs) = do
-        (fs, r) <- collectScopeCalls arities (blockCallNames (X.patternNames pattern) altBlocked) rhs
+        (fs, r) <- collect (blockCallNames (X.patternNames pattern) altBlocked) rhs
         freshPure (fs, CoreAlt pattern r)
    in case term of
         CApp _ _ -> case applications term of
@@ -10068,16 +10382,8 @@ collectScopeCalls arities blocked term =
                             v <- freshName
                             spine (freshPure ([(v, IR.mkApp h stable)], CVar v)) rest
                   _ -> original
-        CLet n rep v b -> do
-          (vs, value) <- visit v
-          (bs, body) <- withNames [n] b
-          freshPure (L.append vs bs, CLet n rep value body)
-        CLetRec ds body ->
-          let inner = withNames (L.map (\(n, _, _) -> n) ds)
-           in do
-                rows <- traverseFresh (binding inner) ds
-                (bs, b) <- inner body
-                freshPure (L.append (L.concatMap L.fst rows) bs, CLetRec (L.map L.snd rows) b)
+        CLet _ _ _ _ -> Fresh (lets blocked [] term)
+        CLetRec _ _ -> Fresh (lets blocked [] term)
         CCase x mb rep alts -> do
           (xs, v) <- visit x
           let altBlocked = case mb of Nothing -> blocked; Just n -> IS.insert (nameId n) blocked
@@ -10696,51 +11002,54 @@ unwrapSingleUseFactory term = case term of
       else term
   _ -> term
 
+-- The lexical copy binds every local before looking up its occurrences.
+-- Closed input therefore has the same zero-based supply for every alpha
+-- numbering, as in checkedInputKey. Open fragments keep the old allocation
+-- rule and make no assumption about the sign of an external identity.
+checkedLive :: CoreExpr -> (CoreExpr, Bool, Int)
+checkedLive pre =
+  let high = maxIdentity pre
+   in seq
+        high
+        ( case liveDeclarationSpineIds pre of
+            (live, external) ->
+              if IS.null external
+                then (live, True, 0)
+                else (live, False, L.advanceIdentity 1 high)
+        )
+
 -- Identical CoreExpr output to optimizeChecked, plus a filtered newId -> origId
 -- origin map restricted to trackedIds (or all binders when trackAll is True)
 -- so M2 side-tables survive copyInt renumbering without retaining all crate IDs.
 optimizeCheckedOriginsWith :: Bool -> IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
-optimizeCheckedOriginsWith trackAll tracked expression =
+optimizeCheckedOriginsWith = optimizeCheckedOriginsFor False
+
+-- Production side tables carry arities. Protect precisely their surviving
+-- binders after the first copy, before the final dense renumbering.
+optimizeCheckedWithProtectedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
+optimizeCheckedWithProtectedOrigins = optimizeCheckedOriginsFor True False
+
+-- Even when tracking all original binders, a synthesized binder has no
+-- source. Its intermediate number might itself be a raw input identity.
+optimizeCheckedOriginsFor :: Bool -> Bool -> IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
+optimizeCheckedOriginsFor protect trackAll tracked expression =
   if L.not trackAll && IS.null tracked
     then (optimizeChecked expression, IM.empty)
     else
       let pre =
             unwrapSingleUseFactory
               (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty (foldScopedFieldsInt IM.empty expression)))
-          live = L.fst (liveDeclarationSpineIds pre)
-          seed0 = L.advanceIdentity 1 (maxIdentity pre)
-       in case copyIntTracked trackAll tracked IM.empty seed0 IM.empty live of
-            (unique, seed1, origins1) ->
-              case runFresh (optimizeCheckedUnique unique) seed1 of
-                (clean, _) ->
-                  let normalized = compactLocalCalls IS.empty clean
-                   in if L.not trackAll && IM.null origins1
-                        then case runFresh (copyInt IM.empty normalized) 0 of
-                          (finalTerm, _) -> (finalTerm, IM.empty)
-                        else
-                          let tracked2 = if trackAll then IS.empty else IM.keysSet origins1
-                           in case copyIntTracked trackAll tracked2 IM.empty 0 IM.empty normalized of
-                                (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
-
--- Production side tables carry arities. Protect precisely their surviving
--- binders after the first copy, before the final dense renumbering.
-optimizeCheckedWithProtectedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
-optimizeCheckedWithProtectedOrigins tracked expression =
-  if IS.null tracked
-    then (optimizeChecked expression, IM.empty)
-    else
-      let pre =
-            unwrapSingleUseFactory
-              (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty (foldScopedFieldsInt IM.empty expression)))
-          live = L.fst (liveDeclarationSpineIds pre)
-          seed0 = L.advanceIdentity 1 (maxIdentity pre)
-       in case copyIntTracked False tracked IM.empty seed0 IM.empty live of
-            (unique, seed1, origins1) ->
-              case runFresh (optimizeCheckedUnique unique) seed1 of
-                (clean, _) ->
-                  let protected = IM.keysSet origins1
-                   in case copyIntTracked False protected IM.empty 0 IM.empty (compactLocalCalls protected clean) of
-                        (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
+       in case checkedLive pre of
+            (live, closed, seed0) -> case copyIntTracked trackAll tracked IM.empty seed0 IM.empty live of
+              (unique, seed1, origins1) ->
+                case runFresh (optimizeCheckedLive closed unique) seed1 of
+                  (clean, _) ->
+                    let surviving = IM.keysSet origins1
+                        normalized = compactLocalCalls (if protect then surviving else IS.empty) clean
+                     in if IM.null origins1
+                          then (L.fst (copyIntAt IM.empty normalized 0), IM.empty)
+                          else case copyIntTracked False surviving IM.empty 0 IM.empty normalized of
+                            (finalTerm, _, origins2) -> (finalTerm, composeOrigins origins2 origins1)
 
 optimizeCheckedWithTrackedOrigins :: IntSet -> CoreExpr -> (CoreExpr, IntMap Int)
 optimizeCheckedWithTrackedOrigins tracked = optimizeCheckedOriginsWith False tracked
@@ -10753,13 +11062,11 @@ optimizeCheckedTerm term = optimizeAfterFields (eraseScopedFieldsInt IM.empty te
 
 optimizeAfterFields :: CoreExpr -> CoreExpr
 optimizeAfterFields expression =
-  optimizeOwnedWith
-    ( \term -> do
-        unique <- copyInt IM.empty (L.fst (liveDeclarationSpineIds term))
-        clean <- optimizeCheckedUnique unique
-        freshPure (compactLocalCalls IS.empty clean)
-    )
-    (unwrapSingleUseFactory (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression)))
+  let pre = unwrapSingleUseFactory (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression))
+   in case checkedLive pre of
+        (live, closed, seed) -> case copyIntAt IM.empty live seed of
+          (unique, next) -> case runFresh (optimizeCheckedLive closed unique) next of
+            (clean, _) -> L.fst (copyIntAt IM.empty (compactLocalCalls IS.empty clean) 0)
 
 -- A translation evaluates its one Int input once and adds a constant in
 -- the language's wrapping Int64 ring. Retain every unknown/effectful body.
