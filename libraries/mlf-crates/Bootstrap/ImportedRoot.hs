@@ -15,6 +15,8 @@ module Bootstrap.ImportedRoot
     finishCompilation,
     finishSelected,
     fileImports,
+    placeholder,
+    openIndexed,
     finishNamedImports,
     finishFileImports,
     finishFileImportsIn,
@@ -55,6 +57,7 @@ import qualified Bootstrap.Set as S
 import Bootstrap.Std
 import qualified Bootstrap.Surface as Surface
 import Bootstrap.Types
+import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.X.Type as T
@@ -417,6 +420,84 @@ fileImports rows (program, _) = case program of
             Right (slots, signatures)
     _ -> Left "file import prefix is not indexed"
   _ -> Left "file import prefix needs a class-lowered program"
+
+-- Only constructed by the indexed lowering branch. Never reinterpret a
+-- user-supplied letrec as evidence, even if its binder names look right.
+placeholder name scheme =
+  let ty = Separate.sourceSchemeIn M.empty False scheme
+   in (name, CheckRecursive (SAnnotation [] ty), SChecked ty (SApp (SPrimitive PPanic) (SStringLit "unlinked module parameter")))
+
+-- A plain indexed body has no managed class translation. All its binders
+-- are freshly constructed from the ordered contracts. The independent
+-- checker sees the same complete environment, including unused imports.
+openIndexed deps groundOnly environment parameters declarations inner = do
+  env <- Open.environmentUsing (Just environment) declarations
+  let ds = Open.dataEnvironment env
+      ids = map (\(slot, _, _) -> slot) parameters
+      signatures = map (\(_, key, ty) -> (key, ty)) parameters
+      -- These contracts already passed indexed selection. Only a value
+      -- read needs a graph binder. Exclude both reference forms without
+      -- expanding the candidate environments at every wanted again.
+      values = Dependency.valueOccurrences False False inner
+      slots = IS.fromList (map V.toInt (Dependency.occurrenceGlobalIds (\_ -> values) inner))
+      lexical ref = case ref of
+        LexicalRef name -> Just name
+        _ -> Nothing
+      names = S.fromList compareString (mapMaybe lexical values)
+      -- Index all names, including ordinary value reads. A collision
+      -- must not silently discard either contract before generation.
+      contracts = M.fromList compareString (map (\row@(_, key, _) -> (key, row)) parameters)
+      valid seen rows = case rows of
+        [] -> True
+        (slot, _, ty) : rest ->
+          let i = V.toInt slot
+           in if i < 0 || IS.member i seen
+                then False
+                else case T.closedKindIn ds M.empty ty of
+                  Just Star ->
+                    let next = IS.insert i seen
+                     in seq next (valid next rest)
+                  _ -> False
+      definition (_, key, scheme) = case placeholder key scheme of
+        (_, mode, rhs) -> (key, mode, C.desugar rhs)
+      select first (key, _, _) = case M.lookup compareString key contracts of
+        Nothing -> Nothing
+        Just (slot, _, checked) ->
+          if IS.member (V.toInt slot) slots || S.member compareString key names
+            then Nothing
+            else evidenceTemplate ds first checked
+      issue _ reason = reason
+  ensure (Surface.surfaceCore inner && valid IS.empty parameters) "indexed import requires ordinary validation"
+  ensure (M.size contracts == length parameters) "duplicate indexed import name"
+  C.validateAnnotations ds inner
+  ((_, imports, kinds), constraints, solved) <-
+    C.startAndSolveImportedGenerationWithCacheUsing True deps ds (Just ids) select (map definition parameters) (C.desugar inner)
+  let types = E.prepareValidatedSolvedTypes solved
+      final = Solver.solverGraph solved
+      datatypes =
+        if null kinds
+          then E.graphDatatypes final
+          else D.withKinds (append kinds (mapMaybe E.nodeConstructorKind (IM.elems (G.nodes final))))
+  checked <- traverseEither (verifyImportedParameter types) (zip imports signatures)
+  ensure (length checked == length signatures) "incomplete indexed imports"
+  (body, expected, source) <- Core.elaborateRootHandling issue E.nonGroundEvidenceMessage groundOnly types datatypes constraints solved checked
+  -- Check before removing the empty recursive scope. The closed wrapper
+  -- would add identical outer arrows, CLams and names to both sides.
+  let globals = M.fromList X.compareName checked
+  ensure (M.size globals == length checked) "overlapping indexed parameters"
+  -- The type environment is empty. Validate globals in checker order
+  -- without retaining a pending Either continuation for each import.
+  let checkGlobals types' = case types' of
+        [] -> Right ()
+        ty : rest -> case Check.termType ds M.empty ty of
+          Left reason -> Left reason
+          Right () -> checkGlobals rest
+  checkGlobals (M.elems globals)
+  actual <- Check.inferIn ds (XEnv M.empty globals) body
+  ensure (T.alphaEq actual expected) "direct import elaboration changed the inferred type"
+  ensure (X.equalErased (X.erase body) source) "direct import elaboration changed source erasure"
+  implementation <- removeEmptyGroup body
+  Right (declarations, checked, implementation)
 
 -- Named scripts use the same checked external schemes but carry no
 -- declaration slots. Only the lowering-owned, unindexed prefix is eligible.

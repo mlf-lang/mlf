@@ -506,11 +506,13 @@ instanceLookup instances =
   let concrete ty = case ty of
         XCon cls (XCon constructor _ : _) -> Just (cls, constructor)
         _ -> Nothing
-      compareKey (c, t) (d, u) =
-        let order = compareString c d
-         in if order == 0 then compareString t u else order
+      -- Preserve ordinals across the wildcard tail. The outer directory
+      -- authenticates membership in a class even on a miss. Constructor
+      -- buckets are built only for classes actually queried.
+      constructors reversed =
+        foldlStrict (\table (key, row) -> M.insertWith compareString append key [row] table) M.empty reversed
       group ordinal rows index rest = case rows of
-        [] -> (M.map reverse index, reverse rest)
+        [] -> (M.map constructors index, reverse rest)
         pair : remaining ->
           let row = (ordinal, pair)
               next = ordinal + 1
@@ -518,16 +520,17 @@ instanceLookup instances =
            in seq
                 next
                 ( case concrete head of
-                    Just key ->
-                      let updated = M.insertWith compareKey append key [row] index
+                    Just (cls, key) ->
+                      let updated = M.insertWith compareString append cls [(key, row)] index
                        in seq updated (group next remaining updated rest)
                     Nothing -> group next remaining index (row : rest)
                 )
       grouped = group 0 instances M.empty []
       forGoal goal = case concrete goal of
         Nothing -> instances
-        Just key ->
-          let bucket = M.findWithDefault compareKey [] key (fst grouped)
+        Just (cls, key) ->
+          let table = M.findWithDefault compareString M.empty cls (fst grouped)
+              bucket = M.findWithDefault compareString [] key table
            in map snd (mergeBy (\a b -> compareInt (fst a) (fst b)) bucket (snd grouped))
    in forGoal
 
