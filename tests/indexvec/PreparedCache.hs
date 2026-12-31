@@ -2,15 +2,22 @@
 
 module Main where
 
+import qualified Bootstrap.ArtifactGroups as AG
+import qualified Bootstrap.ArtifactOwners as AO
 import qualified Bootstrap.ArtifactStructure as A
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.CrateGraph as G
 import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.Dependency as D
+import qualified Bootstrap.Evidence as E
 import qualified Bootstrap.IndexVec as V
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as F
+import qualified Bootstrap.ModuleCut as C
+import qualified Bootstrap.OpenFragment as O
 import qualified Bootstrap.QueryGraph as QG
 import qualified Bootstrap.Separate as Separate
+import qualified Bootstrap.Set as Set
 import qualified Bootstrap.SourceInference as S
 import qualified Bootstrap.Types as T
 import Control.Exception (SomeException, displayException, evaluate, try)
@@ -413,7 +420,103 @@ b2cRetentionAndFramingChecks = do
   check ">4,194,304 scalars AND >16,777,216 bytes uses chunked path and distinguishes tail"
     (case (hUtf8Chunked, hUtf8Chunked2) of (T.Right x, T.Right y) -> x /= y; _ -> False)
 
+admitted (T.Left err) = fail (B.unpack err)
+admitted (T.Right x) = pure x
+
+-- Same-class direct givens have identical dependency sets. Replay a
+-- checked declaration with the old authority against a new ordered
+-- inventory and compare the actual evidence with the plain resolver.
+classReplay = do
+  let owner = AO.Owner "pkg" "Origin"
+      labels = ["A","B","C","D"]
+      table = M.fromList P.compareString [(n,AO.Exposed (AO.Key "pkg" (F.Entity "Origin" n F.Class))) | n <- labels]
+      decl n = T.DataDecl n [] [T.ConstructorDecl (P.concatString "Mk" n) []]
+      declarations = map decl labels
+      a = T.XCon "A" []
+      b = T.XCon "B" []
+      c = T.XCon "C" []
+      d = T.XCon "D" []
+      g1 = (T.GivenEvidence,1,"g1",a)
+      g2 = (T.GivenEvidence,2,"g2",a)
+      other = (T.InstanceEvidence,3,"other",b)
+      same = (T.InstanceEvidence,4,"same",a)
+      projection = (T.SuperclassEvidence,5,"project",T.XArrow a c)
+      next = (T.SuperclassEvidence,6,"next",T.XArrow c d)
+      opaque = (T.InstanceEvidence,7,"opaque",T.XBot)
+      key = C.groupKey ["member"]
+      symbol (_,i,n,_) = (n,B.literal ("k" ++ show i),False)
+      universe = [g1,g2,other,same,projection,next,opaque]
+      symbols = D.symbolsWithKeys (("member","key",False) : map symbol universe)
+      scope = S.declarationScope symbols [V.fromInt 0] [] []
+      slots rows = S.GroupSlots scope [V.fromInt 0] [] [V.fromInt i | (_,i,_,_) <- rows]
+      syntax = [("member",T.Nothing,T.SIntLit 0)]
+      root rows = T.Just (S.RootAuthority "member" [("slot","A","dictionary")] False [(r,n,t) | (r,_,n,t) <- rows] [])
+      prepared rows = S.PreparedGroup syntax syntax [] M.empty [("member",[],False)] (root rows) []
+      contracts rows = S.CheckedContracts scope (M.fromList S.compareDecl [(V.fromInt i,S.SourceContract t [] False) | (_,i,_,t) <- rows]) M.empty T.Nothing
+      triples rows = [(r,T.XName i n,t) | (r,i,n,t) <- rows]
+      step plan rows = do
+        run <- C.begin plan table
+        decision <- C.choose (T.Just run) T.NoFunDeps "ordinary" Set.empty (slots rows) (prepared rows) (contracts rows) declarations (error "unexpected syntax fallback") >>= admitted
+        pure (run,decision)
+      ident fragment = case O.body fragment of
+        T.XLet _ (T.XVarTerm (T.XName i n)) _ -> (i,B.unpack n)
+        _ -> error "wrong evidence term"
+  env <- admitted (O.environment declarations)
+  let solve run rows = do
+        let (q,answer) = case run of
+              T.Nothing -> (C.noQueries, E.indexedResolver (O.dataEnvironment env) M.empty (triples rows) a)
+              T.Just _ -> G.observeIndexed run (O.dataEnvironment env) M.empty (triples rows) C.noQueries a
+        case answer of
+          T.Left err -> fail (B.unpack (E.evidenceFailureMessage err))
+          T.Right term@(T.XVarTerm ref) -> do
+            fragment <- admitted (O.check env [(ref,a)] (T.XLet (T.XName 99 "member") term (T.XConstructor "()" [])))
+            admitted (O.audit fragment)
+            pure (q,fragment)
+          _ -> fail "unexpected evidence"
+      initial rows = do
+        (run,C.Infer proof) <- step C.Fresh rows
+        (q,fragment) <- solve (T.Just run) rows
+        (pin,reads,pins) <- C.sealQueries table proof q
+        let trace = C.Trace owner ["member"] pin False reads [] pins
+            flags = [("member",False,[],AG.Program owner)]
+            slot = C.Slot trace fragment flags
+        pure (C.Edit Set.empty (M.singleton key slot) [] False,reads,pins)
+      transition label before after hit expected = do
+        (plan,C.Queries names wildcard,pins) <- initial before
+        (run,choice) <- step plan after
+        (_,fresh) <- solve T.Nothing after
+        (used,result) <- case choice of
+          C.Infer _ -> do
+            (_,current) <- solve (T.Just run) after
+            pure (False,current)
+          C.Reuse _ old _ _ _ _ -> pure (True,old)
+          _ -> fail label
+        check label (hit == used && ident result == expected && ident result == ident fresh && P.eqString (O.fingerprint result) (O.fingerprint fresh))
+        check label (not wildcard && Set.member P.compareString "A" names && length pins == fromIntegral (Set.size names))
+  transition "same" [g1,g2] [g1,g2] True (1,"g1")
+  transition "swap" [g1,g2] [g2,g1] False (2,"g2")
+  transition "drop first" [g1,g2] [g2] False (2,"g2")
+  transition "insert first" [g2] [g1,g2] False (1,"g1")
+  transition "unrelated suffix" [g1,g2] [g1,g2,other] True (1,"g1")
+  transition "shifted evidence" [g1,g2] [other,g1,g2] False (1,"g1")
+  transition "first instance" [g1,g2] [g1,g2,same] False (1,"g1")
+  transition "first selector" [g1,g2] [g1,g2,projection] False (1,"g1")
+  transition "next selector" [g1,g2,projection] [g1,g2,projection,next] False (1,"g1")
+  (plan,_,_) <- initial [g1,g2]
+  (_,C.Infer changed) <- step plan [g1,g2,opaque]
+  (_,C.Queries _ wide,_) <- C.sealQueries table changed C.noQueries
+  check "new opaque row" wide
+  -- A limit observed before rejection cannot disappear on the ordinary path.
+  run <- C.begin C.Fresh table
+  C.mark (T.Just run) "trial"
+  _ <- G.rejectedDirectStep (T.Just run) True "dictionary closure limit exceeded: A"
+  C.rejected (T.Just run)
+  let C.Run _ state _ _ = run
+  C.Progress _ (C.Count _ _ _ rejected) _ _ (C.Queries _ limited) <- P.stToIO (P.readSTArray state 0)
+  check "rejected trial limit" (rejected == 1 && limited)
+
 main = do
+  classReplay
   transitions
   nestedFloats
   metadataChecks

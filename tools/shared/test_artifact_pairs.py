@@ -718,10 +718,11 @@ def check_cutoff_streams(work):
         tools.require(rows['emission'] == hashlib.sha256(co).hexdigest(), 'wrong object pin')
         for owner, _, mode, guard, members, _, uses, _, _ in rows['groups']:
             who = rows['owners'][owner][1]
-            tools.require(mode & 4, f'missing conservative class wildcard in {who}')
             if mode & 3 == 2:
+                tools.require(mode & 4, f'missing module sentinel wildcard in {who}')
                 modules.append(who)
                 continue
+            tools.require(not mode & 4 and not rows['class_insts'], f'spurious class reads in {who}')
             tools.require(guard and members, 'incomplete group proof')
             groups += 1
             for sym, facet in uses:
@@ -981,7 +982,110 @@ def symbol_cutoff(scratch, compiler):
                   'explicit verification reused a generation or changed the pair')
     for report in compare(MLF_DISK_AUDIT='1'):
         check(report, 'exact')
-    return dict(comparisons=original, controls=comparisons, links=links,
+
+    # Add an instance of a class unused by this crate. Both readers of Alpha,
+    # including the rejected local trial, must retain the same dependencies.
+    controls, comparisons = comparisons, []
+    declarations = ('class Alpha a where { alpha :: a -> Int; alpha _ = 1 }\n'
+                    'class Beta a where { beta :: a -> Int; beta _ = 2 }\nseed = 3\n')
+    first = 'instance Alpha Int where {}\n'
+    other = 'instance Beta Bool where {}\n'
+    same = 'instance Alpha Bool where {}\n'
+    api = spec('provider', dict(Api=declarations + first), [])
+    client = spec('user', dict(Client='import Api\nselected = alpha seed\nindependent = seed\n'
+                                     'poly x = let n = alpha seed in (x,n)'), [work / 'provider.mlfci'])
+    plan = write('instance-plan', pack(['MLF-CRATE-PLAN-1', pack([pack([api, work / 'provider'])])]))
+    crates = ('provider', 'user')
+    args = ['--steps', plan, client, '-o', work / 'user']
+
+    def buckets():
+        # The store can retain both generations. Select the current image
+        # by both public products, independently of report or file order.
+        pair = products(['user'])
+        found = []
+        for path in work.rglob('*.mlfgen'):
+            _, ci, co, _, _, stream = module_frames(path.read_bytes())
+            if (ci, co) != (pair['user.mlfci'], pair['user.mlfco']):
+                continue
+            rows = deps.parse_v2(stream)
+            reads = []
+            for owner, _, mode, _, members, _, _, _, queries in rows['groups']:
+                if mode & 3 == 2:
+                    continue
+                tools.require(not mode & 4 and len(members) == 1, 'inexact instance test group')
+                names = []
+                for entry in queries:
+                    consumer, symbol, pin = rows['class_insts'][entry]
+                    tools.require(consumer == owner, 'wrong class query owner')
+                    names.append((rows['symbols'][symbol][2], pin))
+                reads.append((members[0], names))
+            tools.require(sorted([n for n, _ in r] for _, r in reads) == [[], ['Alpha'], ['Alpha']],
+                          f'unexpected class reads: {reads}')
+            found.append(sorted(reads))
+        tools.require(found and all(r == found[0] for r in found), 'missing or inconsistent instance trace')
+        return found[0]
+
+    compare(MLF_DISK_AUDIT='1')
+    saved = buckets()
+    for instances in (other + first, first):
+        source('Api', declarations + instances)
+        _, same_reads = compare(MLF_DISK_AUDIT='1')
+        check(same_reads, 'resealed')
+        tools.require(same_reads['repinned'] and not any(same_reads['discarded'].values()) and
+                      same_reads['work'] == dict(inference_calls=1, accepted=0, reused=3, rejected_trials=1)
+                      and buckets() == saved, same_reads)
+    source('Api', declarations + first + same)
+    _, changed_reads = compare(MLF_DISK_AUDIT='1')
+    tools.require(changed_reads['checked_modules'] == 1 and changed_reads['work']['accepted'] > 0 and
+                  buckets() != saved, changed_reads)
+    # Make *both* classes active in the consumer. A suffix for Beta
+    # leaves Alpha's evidence alone. A prefix changes its XName even
+    # though its stable declaration, type and position within Alpha agree.
+    beta_int = 'instance Beta Int where {}\n'
+    active = first + beta_int
+    source('Api', declarations + active)
+    spec('user', dict(Client='import Api\nselected = alpha seed',
+                      UseBeta='import Api\napply = beta seed',
+                      Independent='import Api\nunused = seed'), [work / 'provider.mlfci'])
+    compare(MLF_DISK_AUDIT='1')
+    for instances, dirty in [(active + other, ['UseBeta']), (active, ['UseBeta']),
+                             (other + active, ['Client', 'UseBeta']), (active, ['Client', 'UseBeta']),
+                             (active + same, ['Client'])]:
+        source('Api', declarations + instances)
+        _, changed = compare(MLF_DISK_AUDIT='1')
+        check(changed, 'partial', dirty, len(dirty), 3 - len(dirty))
+    invoke(MLF_DISK_AUDIT='1')
+    for report in reports():
+        check(report, 'exact')
+
+    # The public fingerprint sorts the instances. Swapping just the last
+    # two still changes the position of the dictionary used by UseBeta.
+    # Compare *before* any warm read could repair a stale consumer.
+    initial = first + other + same + beta_int
+    swapped = first + other + beta_int + same
+    source('Api', declarations + initial)
+    compare()
+    for instances, options in [(swapped, {}), (initial, {'MLF_DISK_AUDIT': '1'})]:
+        before = products()['user.mlfco']
+        source('Api', declarations + instances)
+        _, changed = compare(**options)
+        tools.require(changed['checked_modules'] > 0 and products()['user.mlfco'] != before, changed)
+        for report in compare(MLF_DISK_AUDIT='1'):
+            check(report, 'exact')
+
+    # Without a recoverable provider generation the consumer cannot
+    # recover the old order from its dependency's semantic fingerprint.
+    (work / 'provider.mlfco').write_bytes(b'damaged')
+    source('Api', declarations + swapped)
+    upstream, downstream = compare()
+    tools.require(upstream['reason'] == 'damaged-generation' and
+                  downstream['reason'] == 'no-exact-generation', (upstream, downstream))
+    for report in compare(MLF_DISK_AUDIT='1'):
+        check(report, 'exact')
+    source('Api', declarations.replace('seed = 3', 'seed = 4') + swapped)
+    _, stable = compare()
+    check(stable, 'resealed')
+    return dict(comparisons=original, controls=controls, links=links, class_edits=comparisons,
                 ambiguity=actual.decode('utf-8'))
 
 

@@ -338,11 +338,30 @@ modules can reuse their original typed groups if the following checks pass.
   to one module. A group spanning modules requires a full check.
 * The checker follows its usual group and trial order. Reuse requires the
   same preparation and route, matching predecessor contracts and the full
-  parameter and evidence candidate lists, including unused entries.
+  ordered parameter list, including unused entries. Rejected trials bind
+  their complete candidate lists.
 * Reused roots retain their owners, roles and slots. A change to a
   public or private contract forces its readers to be checked again.
   Propagation stops when their results are unchanged. A module whose
   interface view changes counts as checked.
+
+The checker scans lowered members on each attempt and records the classes
+read by the final dictionary requests. It follows instance heads to their
+premises and given dictionaries to their superclasses. For each reached
+class the receipt pins the ordered instances returning that class and the
+selectors leaving it. An empty list matters because the first instance or
+selector can change the result. The receipt also records each selected
+candidate's position in the full list. Inserting another class's instance
+before it can change the evidence binder number in the object. Changes to
+parameters, layouts or trials can also force a check.
+
+The first matching direct given wins. The group proof binds their order,
+declaration identities, types and protection independently of the class
+lists. The original and lowered terms bind lexical scopes and priorities.
+Unresolved class identities, opaque heads, active functional dependencies
+and observed search limits require the complete ordered candidate list.
+The checker tests current candidates for opaque heads before it can reuse
+a previously precise group.
 
 For local edits the compiler rebuilds the package index and directory.
 It verifies the staged pair independently and checks each reused module
@@ -357,8 +376,12 @@ compiler reconstructs the saved input key using the recorded source
 stamps and the current paths and spec. It checks the ordered provider
 list, including transitive rows, against the admitted interfaces. A pin
 can change only for a non-builtin provider admitted at its current digest.
-With unchanged local sources the compiler can reseal the interface and
-keep the object.
+The public fingerprint sorts instances by name. The private input key
+also binds each provider's instance names in declaration order because a
+permutation can change evidence binder numbers. With unchanged local
+sources and instance order the compiler can reseal the interface and
+keep the object. An order change requires group checks against the old
+and current graphs, or a full check if the old graph is unavailable.
 
 If a provider's public contract changes, the compiler resolves current
 sources and imports, including open imports that can become ambiguous.

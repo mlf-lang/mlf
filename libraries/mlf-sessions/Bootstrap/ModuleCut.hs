@@ -221,18 +221,41 @@ joinSlots dirty imports encoded (object,roots,flags,fragments) traces views bodi
   let before = reverse (foldlStrict snapshot [] (zip parts (zip views bodies)))
   seq before (Right (Edit changed slots before repinned))
 
--- An incomplete observer must retain the complete ordered candidate
--- environment. A concrete root alone says nothing about recursive goals.
+-- Each reached name covers the instance bucket and selectors leaving that
+-- class. Include the leaves of both graphs even when their buckets are empty.
+noQueries = Queries Set.empty False
 unknownQueries = Queries Set.empty True
 
-observeGoal goal (Queries seen wildcard) = case goal of
-  XCon cls _ -> Queries (Set.insert compareString cls seen) wildcard
-  _ -> Queries seen True
+observed summary =
+  Queries (Evidence.classQueryNames summary) (Evidence.classQueryWildcard summary)
+
+combine (Queries a x) (Queries b y) = Queries (Set.union compareString a b) (x || y)
+
+-- Direct givens are not a set of class names. They always participate, in
+-- scope order, even for two dictionaries with exactly the same scheme.
+data Bucket = Given | Named !String | Opaque
+
+bucket role ty =
+  let named t = maybe Opaque Named (Evidence.classQueryHead t)
+   in case role of
+        GivenEvidence -> case Evidence.classQueryHead ty of
+          Nothing -> Opaque
+          Just _ -> Given
+        InstanceEvidence -> named (Evidence.instanceResultHead ty)
+        SuperclassEvidence -> case Evidence.arguments (snd (Evidence.quantifiers ty)) of
+          ([source],target) -> case Evidence.classQueryHead target of
+            Nothing -> Opaque
+            Just _ -> named source
+          _ -> Opaque
+
+selected names key = case key of
+  Named cls -> Set.member compareString cls names
+  _ -> True
 
 data Count = Count !Int !Int !Int !Int
-data Proof = Proof String String String [(String,String)]
+data Proof = Proof String String String [(Bucket,String)]
 data Accepted = Accepted !String !String !Bool !Queries [(O.Symbol,String)] !Bool !String
-data Progress = Progress [Accepted] Count [String] (Set (V.Index Declaration))
+data Progress = Progress [Accepted] Count [String] (Set (V.Index Declaration)) !Queries
 data CheckedSlot = CheckedSlot !String !String !XType ![String] !Bool !String !String
 data Hashes = Hashes AT.Budget (IntMap CheckedSlot)
 data Run = Run Plan (STArray IOWorld Progress) (STArray IOWorld Hashes) (Map String O.Symbol)
@@ -241,27 +264,33 @@ data Choice = Infer Proof | Forward [(V.Index Declaration,Source.SourceContract)
 empty = Count 0 0 0 0
 
 begin plan classes = do
-  state <- stToIO (newSTArray 1 (Progress [] empty [] Set.empty))
+  state <- stToIO (newSTArray 1 (Progress [] empty [] Set.empty noQueries))
   limit <- Pair.need (AT.start Binary.defaultLimits 268435456)
   hashes <- stToIO (newSTArray 1 (Hashes limit IM.empty))
   ioReturn (Run plan state hashes classes)
 
 count (Run _ state _ _) = do
-  Progress _ totals _ _ <- stToIO (readSTArray state 0)
+  Progress _ totals _ _ _ <- stToIO (readSTArray state 0)
   ioReturn totals
 
 update run change = case run of
   Nothing -> ioReturn ()
   Just (Run _ state _ _) -> do
-    Progress out totals path changed <- stToIO (readSTArray state 0)
-    let (next,events) = change totals path
-    seq next (stToIO (writeSTArray state 0 (Progress out next events changed)))
+    Progress out totals path changed pending <- stToIO (readSTArray state 0)
+    case change totals path pending of
+      (next,events,reads) ->
+        let progress = Progress out next events changed reads
+         in seq next (seq progress (stToIO (writeSTArray state 0 progress)))
 
-mark run event = update run (\n path -> (n,event : path))
+-- A trial is tentative. Its reads and its complete input digest stay on
+-- the path until we publish or forward an accepted group.
+observe run reads = update run (\n path prior -> (n,path,combine prior reads))
 
-called run = update run (\(Count calls checks kept trials) path -> (Count (calls + 1) checks kept trials,path))
+mark run event = update run (\n path reads -> (n,event : path,reads))
 
-rejected run = update run (\(Count calls checks kept trials) path -> (Count calls checks kept (trials + 1),path))
+called run = update run (\(Count calls checks kept trials) path reads -> (Count (calls + 1) checks kept trials,path,reads))
+
+rejected run = update run (\(Count calls checks kept trials) path reads -> (Count calls checks kept (trials + 1),path,reads))
 
 -- Share only the encoding. Check all fields against the current slot
 -- before reusing it, including protection and ordered class labels.
@@ -286,8 +315,8 @@ scheme (Run _ _ cache _) scope i contract = do
       seq slot (seq next (stToIO (writeSTArray cache 0 (Hashes left next))))
       ioReturn (digest,row)
 
--- Bind all inputs, including unused arguments and evidence that was
--- available but did not supply the final term. Keep order and duplicates.
+-- Validate the complete inventory, including unused arguments and
+-- candidates. Defer projection until the route and its reads are known.
 guardFields run deps slots prepared contracts = do
   let scope = Source.slotScope slots
       key i = Separate.pack [Source.declStable scope i,Source.declName scope i]
@@ -312,14 +341,14 @@ guardFields run deps slots prepared contracts = do
               rule (a,b) = Separate.pack [side a,side b]
            in Separate.pack (map (\(n,rules) -> Separate.pack [n,Separate.pack (map rule rules)]) (M.toList table))
       flags = Set.fromList compareString protected
-      candidate ((role,name,ty),row) =
-        let head = case Evidence.instanceResultHead ty of
-              XCon cls _ -> cls
-              _ -> ""
-         in (head,Separate.pack [Q.encodeRole role,row,Q.boolean (Set.member compareString name flags)])
+      -- Source.candidateParameters allocates a new evidence binder from
+      -- its position in the *complete* list. Moving an unchanged instance
+      -- can therefore change the XName written to the object.
+      candidate ordinal ((role,name,ty),row) =
+        (bucket role ty,Separate.pack [showInt ordinal,Q.encodeRole role,row,Q.boolean (Set.member compareString name flags)])
   params <- inventory (Source.parameterIds slots) (Source.groupBindings prepared)
   evidence <- inventory (Source.candidateIds slots) (Source.groupCandidateBindings prepared)
-  let rows = map candidate (zip candidates evidence)
+  let rows = mapIndexed candidate (zip candidates evidence)
       details = [Separate.pack (map key (Source.memberIds slots)),Separate.pack params,mutual,funDeps]
   ioReturn (details,rows)
 
@@ -336,36 +365,54 @@ syntaxInputs slots prepared =
         Source.SlotPrepared prior named mutual -> Source.SlotPrepared (without prior) (clear named) mutual
    in if null (Source.candidateIds slots) then (slots,prepared) else (without slots,clear prepared)
 
--- Only the accepted route supplies a set of class reads. Keep all
--- candidates, including their order, when observation was incomplete.
--- Every rejected route in the path always uses its full digest.
+-- Preserve order across all selected rows as well as within each bucket.
+-- The slot hash includes the stable reference, type, labels and protection.
+-- The two resolved trees bind lexical given frames and their binder order.
+-- A new unclassifiable row also invalidates a previously precise proof.
 sealQueries classes (Proof _ syntax allCandidates rows) (Queries names wildcard) = do
-  let observe acc cls = case M.lookup compareString cls classes of
+  let -- One pass over the ordered environment, even for a long chain of
+      -- class premises. Keep interleaving for the proof and per-class
+      -- encounter order for the DP rows.
+      add (table,visible,opaque) (key,row) = case key of
+        Opaque -> (table,visible,True)
+        Given -> (table,row : visible,opaque)
+        Named cls -> if Set.member compareString cls names
+          then let next = M.insertWith compareString append cls [row] table
+                in seq next (next,row : visible,opaque)
+          else (table,visible,opaque)
+      observeClass buckets acc cls = case M.lookup compareString cls classes of
         Nothing -> ioReturn acc
         Just symbol -> do
-          let relevant (n,_) = eqString n cls || eqString n ""
-          pin <- Q.sourceInputHash (Separate.pack (map snd (filter relevant rows)))
+          let relevant = reverse (M.findWithDefault compareString [] cls buckets)
+          pin <- Q.sourceInputHash (Separate.pack (cls : relevant))
           ioReturn ((cls,(symbol,pin)) : acc)
-  seen <- foldM observe [] (Set.toList names)
-  let unknown = wildcard || length seen /= Set.size names || any (\(n,_) -> eqString n "") rows
-      queries = Queries (Set.fromList compareString (map fst seen)) unknown
-  ioReturn (if unknown then allCandidates else syntax,queries,reverse (map snd seen))
+  case foldlStrict add (M.empty,[],False) rows of
+    (buckets,kept,opaque) -> do
+      seen <- foldM (observeClass buckets) [] (Set.toList names)
+      let unknown = wildcard || length seen /= Set.size names || opaque
+          queries = Queries (Set.fromList compareString (map fst seen)) unknown
+          proof = if unknown then allCandidates else syntax
+          visible = if unknown then "" else Separate.pack (reverse kept)
+      digest <- if eqString syntax "" || (not unknown && null seen && null kept)
+        then ioReturn syntax
+        else Q.sourceInputHash (Separate.pack [proof,Q.boolean unknown,Separate.pack (map fst seen),visible])
+      ioReturn (digest,queries,reverse (map snd seen))
 
 sameClass (s,x) (t,y) = O.compareSymbol s t == 0 && eqString x y
 
--- Rejected routes contribute their inputs to the route proof only.
--- Their observations and tentative contracts are never committed.
+-- A rejected route keeps its complete input digest, even when the
+-- accepted route subsequently needs fewer classes. Never commit its terms.
 choose run deps route newtypes slots prepared contracts declarations syntax = case run of
   Nothing -> ioReturn (Right (Infer (Proof "" "" "" [])))
   Just active@(Run plan state _ classes) -> do
-    Progress _ _ path changedTypes <- stToIO (readSTArray state 0)
+    Progress _ _ path changedTypes pending <- stToIO (readSTArray state 0)
     let scope = Source.slotScope slots
         group = groupKey (map (Source.declName scope) (Source.memberIds slots))
     result <- Pair.attempt (do
       Pair.need (ensure (not (any (eqString "") path)) invalid)
-      key <- resolvedSyntax slots prepared syntax >>= Pair.need
+      key <- resolvedSyntax slots (snd (syntaxInputs slots prepared)) syntax >>= Pair.need
       (details,rows) <- guardFields active deps slots prepared contracts
-      base <- Q.sourceInputHash (Separate.pack (route : Separate.pack path : key : Separate.pack (map D.datatypeName declarations) : Separate.pack (Set.toList newtypes) : details))
+      base <- Q.sourceInputHash (Separate.pack ("queries.1" : route : Separate.pack path : key : Separate.pack (map D.datatypeName declarations) : Separate.pack (Set.toList newtypes) : details))
       let (_,protected) = Source.groupEvidenceCandidates prepared
       full <- if null rows && null protected then ioReturn base
         else Q.sourceInputHash (Separate.pack [base,Separate.pack (map snd rows),Separate.pack protected])
@@ -394,13 +441,13 @@ choose run deps route newtypes slots prepared contracts declarations syntax = ca
               Right (Reuse attempt fragment delta ids queries raw)
         case plan of
           Fresh -> ioReturn infer
-          Relay cursor -> replayChoice active cursor scope slots contracts declarations group attempt infer
+          Relay cursor -> replayChoice active cursor scope slots contracts declarations group attempt pending infer
           Edit changed table _ _ -> case M.lookup compareString group table of
             Nothing -> ioReturn infer
             Just (Slot (Trace (O.Owner _ who) _ saved raw queries@(Queries names wildcard) _ previous) fragment flags) -> do
               let unchanged i = Set.notMember Source.compareDecl i changedTypes
-                  unaffected (i,(cls,_)) = unchanged i || (not wildcard && Set.notMember compareString cls names)
-              (digest,Queries _ uncertain,current) <- sealQueries classes attempt queries
+                  unaffected (i,(key,_)) = unchanged i || (not wildcard && not (selected names key))
+              (digest,Queries _ uncertain,current) <- sealQueries classes attempt (combine queries pending)
               let same = not (Set.member compareString who changed) && eqString digest saved &&
                          uncertain == wildcard && eqList sameClass previous current &&
                          all unchanged (Source.parameterIds slots) && all unaffected (zip (Source.candidateIds slots) rows) &&
@@ -413,8 +460,8 @@ choose run deps route newtypes slots prepared contracts declarations syntax = ca
 accept run proof@(Proof key _ _ _) scope delta restored queries raw = case run of
   Nothing -> ioReturn (Right ())
   Just (Run plan state _ classKeys) -> do
-    Progress out (Count calls checks reuses trials) _ changedTypes <- stToIO (readSTArray state 0)
-    (digest,observed,pins) <- sealQueries classKeys proof queries
+    Progress out (Count calls checks reuses trials) _ changedTypes pending <- stToIO (readSTArray state 0)
+    (digest,observed,pins) <- sealQueries classKeys proof (combine queries pending)
     let labels = Separate.pack (map (compose Separate.pack (compose Source.contractClasses snd)) delta)
         record = Accepted key digest restored observed pins raw labels
         compareOne seen ((i,c),((name,flag,classes,_),(_,ty))) =
@@ -428,7 +475,7 @@ accept run proof@(Proof key _ _ _) scope delta restored queries raw = case run o
             Just (Slot _ old flags) -> foldlStrict compareOne changedTypes (zip delta (zip flags (Open.bindings old)))
             Nothing -> foldlStrict (\seen (i,_) -> Set.insert Source.compareDecl i seen) changedTypes delta
         next = if restored then Count calls checks (reuses + 1) trials else Count calls (checks + 1) reuses trials
-    seq record (seq advance (seq next (stToIO (writeSTArray state 0 (Progress (record : out) next [] advance)))))
+    seq record (seq advance (seq next (stToIO (writeSTArray state 0 (Progress (record : out) next [] advance noQueries)))))
     ioReturn (case plan of
       Relay _ -> Left invalid
       _ -> Right ())
@@ -452,7 +499,7 @@ sameTrace (Trace a ns h raw (Queries qs w) uses cs) (Trace b ms k keep (Queries 
 -- Final.split already separated the actual first-use ports of each RHS
 -- from the much larger authorized environment checked by guardFields.
 finish run@(Run plan state _ _) inputs contracts (locate,groups) = do
-  Progress out _ _ _ <- stToIO (readSTArray state 0)
+  Progress out _ _ _ _ <- stToIO (readSTArray state 0)
   let scope = Source.checkedScope contracts
       advance (traces,checked) (Accepted key digest restored queries pins raw _,group) = do
         let rows = Final.members group
@@ -639,8 +686,7 @@ readTrace stream package epoch relay object inputs classKeys = do
             pin <- DP.bytes32ToHex raw
             seq pin (ioReturn ((cls,(symbol,pin)) : acc))
       group acc row = case row of
-        -- Until every class lookup is observed, require the full candidate list.
-        DP.GroupV2 oid 0 mode True (Just guard) members [] uses [] queried -> do
+        DP.GroupV2 oid 0 mode wildcard (Just guard) members [] uses [] queried -> do
           (owner,_) <- ownerOf oid
           raw <- case mode of
             DP.KeepRawV2 -> ioReturn True
@@ -649,9 +695,10 @@ readTrace stream package epoch relay object inputs classKeys = do
           digest <- DP.bytes32ToHex guard
           links <- foldM use [] uses
           entries <- foldM (query oid) [] queried
-          let qs = Set.fromList compareString (map fst entries)
-              event = Trace owner members digest raw (Queries qs True) (sortBy observationOrder links) (reverse (map snd entries))
-          require (length entries == Set.size qs)
+          let ordered = reverse entries
+              qs = Set.fromList compareString (map fst ordered)
+              event = Trace owner members digest raw (Queries qs wildcard) (sortBy observationOrder links) (map snd ordered)
+          require (eqList eqString (map fst ordered) (Set.toList qs))
           seq digest (seq event (ioReturn (event : acc)))
         _ -> Pair.need (Left invalid)
   require (eqString package name && flags == 0)
@@ -827,13 +874,13 @@ makeTickets layouts imports labels traces (Index.Index sites keys vectors remote
   ensure (total == count) invalid
   Right (reverse rev)
 
-replayChoice active@(Run _ _ _ classes) cursor scope slots contracts declarations group proof infer = do
+replayChoice active@(Run _ _ _ classes) cursor scope slots contracts declarations group proof pending infer = do
   ReplayState waiting done <- stToIO (readSTArray cursor 0)
   case waiting of
     [] -> ioReturn (Left invalid)
     ticket@(Ticket (Trace _ ns saved _ queries@(Queries _ wildcard) _ previous) ds members ports) : rest -> do
-      (digest,Queries _ uncertain,current) <- sealQueries classes proof queries
-      if not (eqString group (groupKey ns) && eqString digest saved && wildcard && uncertain &&
+      (digest,Queries _ uncertain,current) <- sealQueries classes proof (combine queries pending)
+      if not (eqString group (groupKey ns) && eqString digest saved && wildcard == uncertain &&
               eqList sameClass previous current && eqList Equality.eqDataDecl declarations ds)
         then ioReturn infer
         else do
@@ -862,7 +909,7 @@ replayChoice active@(Run _ _ _ classes) cursor scope slots contracts declaration
             Right (delta,params) -> do
               let result = Played ticket (map fst delta) params
               seq result (stToIO (writeSTArray cursor 0 (ReplayState rest (result : done))))
-              update (Just active) (\(Count calls checks kept trials) _ -> (Count calls checks (kept+1) trials,[]))
+              update (Just active) (\(Count calls checks kept trials) _ _ -> (Count calls checks (kept+1) trials,[],noQueries))
               ioReturn (Right (Forward delta))
 
 -- Check the original ports at their new declaration IDs. The old index is
