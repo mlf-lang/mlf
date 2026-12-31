@@ -298,6 +298,10 @@ static int execute(struct plan *p,const char *result) {
                 t->finished=now()-start; --running; --remaining;
                 t->state=t->exit_code ? FAILED : SUCCEEDED;
                 if(t->exit_code && !failure) failure=t->exit_code;
+#ifdef _WIN32
+            } else if(t->native.draining) {
+                if(!failure && t->native.exit_code) failure=t->native.exit_code;
+#endif
             } else if(!failure && now()-start-t->started>=(double)t->timeout) {
                 t->exit_code=124; t->state=FAILED; failure=124;
             }
@@ -309,13 +313,18 @@ static int execute(struct plan *p,const char *result) {
                 struct task *t=p->tasks+i;
 #ifdef _WIN32
                 int live=t->native.process!=NULL;
+                int observed=t->native.draining;
 #else
                 int live=t->native.guard>0 && t->native.result>=0;
 #endif
                 if(live) {
                     int timeout=t->state==FAILED && t->exit_code==124;
                     cancel_task(t); while(!poll_task(t)) mlf_ps_wait_ready(-1.0,&t->native);
-                    t->exit_code=timeout ? 124 : 125; t->state=timeout ? FAILED : CANCELLED;
+#ifdef _WIN32
+                    if(observed) t->state=t->exit_code ? FAILED : SUCCEEDED;
+                    else
+#endif
+                    { t->exit_code=timeout ? 124 : 125; t->state=timeout ? FAILED : CANCELLED; }
                     t->finished=now()-start; --remaining; --running;
                 }
             }
@@ -339,14 +348,24 @@ static int execute(struct plan *p,const char *result) {
             t->state=RUNNING; ++running; if(running>maximum) maximum=running;
         }
         if(remaining) {
+#ifdef _WIN32
+            if(failure) continue;
+#endif
             double deadline=sampled+0.05;
             for(size_t i=0;i<p->count;++i) {
                 struct task *t=p->tasks+i;
                 if(t->state!=RUNNING) continue;
+#ifdef _WIN32
+                if(t->native.draining) continue;
+#endif
                 double task_deadline=start+t->started+(double)t->timeout;
                 if(task_deadline<deadline) deadline=task_deadline;
             }
+#ifdef _WIN32
+            mlf_ps_wait_windows(deadline,NULL,owner);
+#else
             mlf_ps_wait_ready(deadline,NULL);
+#endif
         }
     }
 #ifdef _WIN32

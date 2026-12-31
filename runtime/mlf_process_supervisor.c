@@ -58,6 +58,7 @@ struct mlf_ps_process {
     int exit_code,launch_error,cleanup_error,timed_out;
 #ifdef _WIN32
     HANDLE process,job;
+    int draining;
 #else
     pid_t guard;
     int control,result,guard_pidfd;
@@ -91,7 +92,6 @@ double mlf_process_monotonic_seconds(void) {
     }
     return (double)GetTickCount64()/1000.0;
 }
-static void mlf_ps_pause_loop(void) { Sleep(5); }
 #else
 double mlf_process_monotonic_seconds(void) {
     struct timespec t;
@@ -709,35 +709,122 @@ cleanup:
     if(code && t->job) { CloseHandle(t->job); t->job=NULL; }
     free(line); free(cwd); free(application); free(environment); return code;
 }
+/* The main exit fixes the result. Keep the slot and the kill-on-close Job
+ * until accounting reaches zero, servicing other scopes between probes. */
+static int mlf_ps_job_active(struct mlf_ps_process *t) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting={0};
+    if(QueryInformationJobObject(t->job,JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),NULL))
+        return accounting.ActiveProcesses!=0;
+    t->cleanup_error=(int)GetLastError();
+    return 0;
+}
 static int mlf_ps_platform_poll(struct mlf_ps_process *t) {
-    DWORD wait=WaitForSingleObject(t->process,0);
-    if(wait==WAIT_TIMEOUT) return 0;
-    DWORD code=126;
-    if(wait!=WAIT_OBJECT_0 || !GetExitCodeProcess(t->process,&code)) t->cleanup_error=(int)GetLastError();
-    t->exit_code=(int)code;
-    FILETIME creation,exit,kernel,user;
-    if(GetProcessTimes(t->process,&creation,&exit,&kernel,&user)) {
-        ULARGE_INTEGER k,u; k.LowPart=kernel.dwLowDateTime; k.HighPart=kernel.dwHighDateTime; u.LowPart=user.dwLowDateTime; u.HighPart=user.dwHighDateTime;
-        t->cpu=(double)(k.QuadPart+u.QuadPart)/1e7;
+    if(!t->draining && !t->cleanup_error) {
+        DWORD wait=WaitForSingleObject(t->process,0);
+        if(wait==WAIT_TIMEOUT) return 0;
+        DWORD code=126;
+        if(wait!=WAIT_OBJECT_0 || !GetExitCodeProcess(t->process,&code)) t->cleanup_error=(int)GetLastError();
+        t->exit_code=(int)code;
+        FILETIME creation,exit,kernel,user;
+        if(GetProcessTimes(t->process,&creation,&exit,&kernel,&user)) {
+            ULARGE_INTEGER k,u; k.LowPart=kernel.dwLowDateTime; k.HighPart=kernel.dwHighDateTime; u.LowPart=user.dwLowDateTime; u.HighPart=user.dwHighDateTime;
+            t->cpu=(double)(k.QuadPart+u.QuadPart)/1e7;
+        }
+        PROCESS_MEMORY_COUNTERS memory={0}; memory.cb=sizeof(memory);
+        if(mlf_ps_memory_info(t->process,&memory)) t->rss=memory.PeakWorkingSetSize;
+        t->draining=1;
+        if(!TerminateJobObject(t->job,125)) t->cleanup_error=(int)GetLastError();
     }
-    PROCESS_MEMORY_COUNTERS memory={0}; memory.cb=sizeof(memory);
-    if(mlf_ps_memory_info(t->process,&memory)) t->rss=memory.PeakWorkingSetSize;
-    /* A main-process exit is not a completed lifetime until descendants have
-     * stopped. The job remains owned until accounting confirms that fact. */
-    if(!TerminateJobObject(t->job,125)) t->cleanup_error=(int)GetLastError();
-    for(;;) {
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting={0};
-        if(!QueryInformationJobObject(t->job,JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),NULL)) { t->cleanup_error=(int)GetLastError(); break; }
-        if(!accounting.ActiveProcesses) break;
-        mlf_ps_pause_loop();
-    }
+    if(!t->cleanup_error && mlf_ps_job_active(t)) return 0;
     if(!CloseHandle(t->job)) t->cleanup_error=(int)GetLastError();
     t->job=NULL;
     if(!CloseHandle(t->process)) t->cleanup_error=(int)GetLastError();
-    t->process=NULL; return 1;
+    t->process=NULL; t->draining=0; return 1;
 }
 static void mlf_ps_platform_cancel(struct mlf_ps_process *t) {
-    if(t->job && !TerminateJobObject(t->job,125)) t->cleanup_error=(int)GetLastError();
+    if(t->job && !t->draining && !TerminateJobObject(t->job,125)) t->cleanup_error=(int)GetLastError();
+}
+
+static JOBOBJECT_BASIC_PROCESS_ID_LIST *mlf_ps_job_members(HANDLE job) {
+    size_t header=offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST,ProcessIdList);
+    for(size_t capacity=64;capacity<=(MAXDWORD-header)/sizeof(ULONG_PTR);capacity*=2) {
+        DWORD bytes=(DWORD)(header+capacity*sizeof(ULONG_PTR));
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *list=malloc(bytes);
+        if(!list) return NULL;
+        if(QueryInformationJobObject(job,JobObjectBasicProcessIdList,list,bytes,NULL)) {
+            if(list->NumberOfProcessIdsInList<=capacity) return list;
+            free(list);
+            return NULL;
+        }
+        DWORD error=GetLastError();
+        free(list);
+        if(error!=ERROR_MORE_DATA || capacity>MLF_PS_MAX_SLOTS) break;
+    }
+    return NULL;
+}
+/* Any live member must exit before its Job can empty. The snapshot may
+ * already be stale. Use a verified handle only for wakeup, never to kill. */
+static HANDLE mlf_ps_job_witness(HANDLE job) {
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list=mlf_ps_job_members(job);
+    if(!list) return NULL;
+    HANDLE member=NULL;
+    for(DWORD i=0;i<list->NumberOfProcessIdsInList;++i) {
+        ULONG_PTR pid=list->ProcessIdList[i];
+        if(!pid || pid>MAXDWORD) continue;
+        HANDLE h=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,(DWORD)pid);
+        if(!h) continue;
+        BOOL in_job=FALSE;
+        if(IsProcessInJob(h,job,&in_job) && in_job && WaitForSingleObject(h,0)==WAIT_TIMEOUT) {
+            member=h;
+            break;
+        }
+        CloseHandle(h);
+    }
+    free(list);
+    return member;
+}
+static void mlf_ps_wait_windows(double until,struct mlf_ps_process *only,HANDLE owner) {
+    struct mlf_ps_process *first=only ? only : mlf_ps_active;
+    size_t count=owner ? 1 : 0;
+    for(struct mlf_ps_process *p=first;p;p=only ? NULL : p->next) {
+        if(p->cleanup_error) return;
+        ++count;
+    }
+    HANDLE stack[MAXIMUM_WAIT_OBJECTS];
+    HANDLE *hs=count<=MAXIMUM_WAIT_OBJECTS ? stack : mlf_ps_checked_alloc(count,sizeof(*hs));
+    size_t n=0,borrowed=0;
+    DWORD error=ERROR_SUCCESS,cap=INFINITE;
+    int retry=0;
+    if(hs) {
+        /* Each launch, owner and OpenProcess supplies a distinct handle.
+         * Only the suffix after the borrowed handles needs closing. */
+        if(owner) hs[n++]=owner;
+        for(struct mlf_ps_process *p=first;p;p=only ? NULL : p->next)
+            if(!p->draining) hs[n++]=p->process;
+        borrowed=n;
+        for(struct mlf_ps_process *p=first;p;p=only ? NULL : p->next) {
+            if(!p->draining) continue;
+            HANDLE member=mlf_ps_job_witness(p->job);
+            if(member) hs[n++]=member;
+            else if(!mlf_ps_job_active(p)) goto done;
+            else cap=5;
+        }
+    }
+    if(!n) retry=1;
+    else if(mlf_rx_wait_handles(hs,n,until,cap)==WAIT_FAILED) {
+        error=GetLastError();
+        retry=1;
+        for(size_t i=0;i<n;++i)
+            if(WaitForSingleObject(hs[i],0)!=WAIT_TIMEOUT) { retry=0; break; }
+    }
+done:
+    while(n>borrowed) CloseHandle(hs[--n]);
+    if(hs!=stack) free(hs);
+    if(retry) {
+        DWORD ms=mlf_rx_wait_ms(until,5);
+        if(ms) Sleep(ms);
+    }
+    if(error) SetLastError(error);
 }
 #ifdef MLF_PROCESS_STATIC_ADAPTER
 static HANDLE mlf_ps_owner_handle(void) {
@@ -789,16 +876,7 @@ static void mlf_ps_sample_processes(struct mlf_ps_process *const *procs,size_t c
         struct mlf_ps_process *process=procs[i];
         if(!process || !process->job) continue;
         uint64_t current=0;
-        SIZE_T capacity=64;
-        JOBOBJECT_BASIC_PROCESS_ID_LIST *list=NULL;
-        for(;;) {
-            size_t bytes=sizeof(*list)+(capacity-1)*sizeof(ULONG_PTR);
-            free(list); list=malloc(bytes);
-            if(!list) break;
-            if(QueryInformationJobObject(process->job,JobObjectBasicProcessIdList,list,(DWORD)bytes,NULL)) break;
-            if(GetLastError()!=ERROR_MORE_DATA || capacity>MLF_PS_MAX_SLOTS) { free(list); list=NULL; break; }
-            capacity*=2;
-        }
+        JOBOBJECT_BASIC_PROCESS_ID_LIST *list=mlf_ps_job_members(process->job);
         if(list) for(DWORD j=0;j<list->NumberOfProcessIdsInList;++j) {
             HANDLE p=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,FALSE,(DWORD)list->ProcessIdList[j]);
             if(p) {
@@ -856,6 +934,9 @@ static double mlf_ps_entry_launch_deadline(const struct mlf_ps_entry *entry,doub
     return mlf_ps_earliest_deadline(mlf_ps_entry_total_deadline(entry),run_dl);
 }
 static double mlf_ps_entry_active_deadline(const struct mlf_ps_entry *entry) {
+#ifdef _WIN32
+    if(entry->native.draining) return 0.0;
+#endif
     if(entry->state==MLF_PS_RUNNING) return mlf_ps_entry_launch_deadline(entry,entry->outcome.started_seconds);
     return mlf_ps_entry_total_deadline(entry);
 }
@@ -994,6 +1075,9 @@ static void mlf_ps_commit(struct mlf_ps_scope *scope,uint32_t slot) {
 static void mlf_ps_request_cancel(struct mlf_ps_scope *scope,uint32_t slot,mlf_process_outcome_kind kind,int reason) {
     struct mlf_ps_entry *entry=&scope->entries[slot];
     if(entry->state==MLF_PS_FINISHED || entry->state==MLF_PS_STOPPING) return;
+#ifdef _WIN32
+    if(entry->native.draining) return;
+#endif
     entry->outcome.kind=kind; entry->outcome.cancel_reason=reason;
     entry->outcome.exit_code=kind==MLF_PROCESS_TIMED_OUT ? 124 : 125;
     if(entry->state==MLF_PS_QUEUED) mlf_ps_commit(scope,slot);
@@ -1049,9 +1133,8 @@ static void mlf_ps_pump_all(void) {
  * just one task, so a different finished task cannot keep waking it. */
 static void mlf_ps_wait_ready(double until,struct mlf_ps_process *only) {
 #ifdef _WIN32
-    (void)until; (void)only;
-    mlf_ps_pause_loop();
-#else
+    if(only) { mlf_ps_wait_windows(until,only,NULL); return; }
+#endif
     for(struct mlf_ps_scope *scope=mlf_ps_scopes;scope;scope=scope->next) {
         for(uint32_t i=0;i<scope->used;++i) {
             struct mlf_ps_entry *entry=&scope->entries[i];
@@ -1061,6 +1144,9 @@ static void mlf_ps_wait_ready(double until,struct mlf_ps_process *only) {
         }
     }
     if(until>=0.0 && mlf_process_monotonic_seconds()>=until) return;
+#ifdef _WIN32
+    mlf_ps_wait_windows(until,NULL,NULL);
+#else
     if(!only) { mlf_ps_wait_all(until); return; }
     struct pollfd slot;
     struct mlf_rx rx=mlf_rx_begin(&slot);
@@ -1129,6 +1215,9 @@ mlf_process_status mlf_process_submit_if_clean_until(mlf_process_scope id,const 
     if(scope->event_head!=UINT32_MAX) return MLF_PROCESS_WOULD_BLOCK;
     for(uint32_t i=0;i<scope->used;++i) {
         if(scope->entries[i].state==MLF_PS_STOPPING) return MLF_PROCESS_WOULD_BLOCK;
+#ifdef _WIN32
+        if(scope->entries[i].native.draining) return MLF_PROCESS_WOULD_BLOCK;
+#endif
     }
     if(deadline_monotonic_seconds>0.0 && mlf_process_monotonic_seconds()>=deadline_monotonic_seconds)
         return MLF_PROCESS_WAIT_TIMEOUT;

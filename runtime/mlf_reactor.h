@@ -199,6 +199,71 @@ static inline void mlf_rx_end(struct mlf_rx *rx) {
     if(rx->queue>=0) close(rx->queue);
     if(rx->owned>=0) close(rx->owned);
 }
+#else
+#include <stdlib.h>
+#include <windows.h>
+
+/* Reserve INFINITE for the absence of a deadline. */
+static inline DWORD mlf_rx_timeout(double until,double now) {
+    if(until<0.0) return INFINITE;
+    double left=until-now;
+    if(!(left>0.0)) return 0;
+    if(left>=(double)(INFINITE-1)/1000.0) return INFINITE-1;
+    double ms=left*1000.0;
+    DWORD whole=(DWORD)ms;
+    return whole<INFINITE-1 && (double)whole<ms ? whole+1 : whole;
+}
+/* Apply the retry bound after rounding. A synthetic now + 0.005 can round up to 6 ms. */
+static inline DWORD mlf_rx_wait_ms(double until,DWORD cap) {
+    DWORD ms=mlf_rx_timeout(until,mlf_process_monotonic_seconds());
+    return ms>cap ? cap : ms;
+}
+static VOID CALLBACK mlf_rx_signal(PTP_CALLBACK_INSTANCE instance,PVOID event,PTP_WAIT wait,TP_WAIT_RESULT result) {
+    (void)instance; (void)wait; (void)result;
+    SetEvent((HANDLE)event);
+}
+/* Each handle is a distinct, borrowed process handle. The coordinator
+ * keeps every one open until the last callback has been drained. */
+static inline DWORD mlf_rx_wait_handles(const HANDLE *handles,size_t count,double until,DWORD cap) {
+    if(!count) { SetLastError(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
+    if(count<=MAXIMUM_WAIT_OBJECTS) {
+        DWORD ms=mlf_rx_wait_ms(until,cap);
+        return count==1 ? WaitForSingleObject(handles[0],ms)
+                        : WaitForMultipleObjects((DWORD)count,handles,FALSE,ms);
+    }
+    PTP_WAIT *waits=count<=SIZE_MAX/sizeof(*waits) ? calloc(count,sizeof(*waits)) : NULL;
+    if(!waits) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return WAIT_FAILED; }
+    HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);
+    size_t n=0;
+    DWORD status=WAIT_FAILED;
+    if(event) {
+        for(;n<count;++n) {
+            waits[n]=CreateThreadpoolWait(mlf_rx_signal,event,NULL);
+            if(!waits[n]) break;
+            SetThreadpoolWait(waits[n],handles[n],NULL);
+        }
+        if(n==count) {
+            /* Catch exits during registration without waiting for dispatch.
+             * The one-shot manual event also holds any wake after this scan. */
+            for(size_t i=0;i<count;++i) {
+                status=WaitForSingleObject(handles[i],0);
+                if(status!=WAIT_TIMEOUT) break;
+            }
+            if(status==WAIT_TIMEOUT)
+                status=WaitForSingleObject(event,mlf_rx_wait_ms(until,cap));
+        }
+    }
+    DWORD error=GetLastError();
+    for(size_t i=0;i<n;++i) SetThreadpoolWait(waits[i],NULL,NULL);
+    for(size_t i=0;i<n;++i) {
+        WaitForThreadpoolWaitCallbacks(waits[i],TRUE);
+        CloseThreadpoolWait(waits[i]);
+    }
+    if(event) CloseHandle(event);
+    free(waits);
+    if(status==WAIT_FAILED) SetLastError(error);
+    return status;
+}
 #endif
 
 /* Timer-only wait. No descriptor creation or process dispatch. Callers
