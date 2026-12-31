@@ -315,7 +315,8 @@ class SharedTransferFixture:
             'RUNNER_TEMP': str(self.runner_temp),
             'GITHUB_REPOSITORY': 'mlf-lang/mlf',
             'RUNNER_OS': 'Linux',
-            'RUNNER_ARCH': 'X64',
+            # ghc-snapshot selects the runner's GHC bindist when it is imported.
+            'RUNNER_ARCH': os.environ.get('RUNNER_ARCH', 'X64'),
             'ImageVersion': image,
             'GITHUB_RUN_ID': '46746202525',
             'GITHUB_RUN_ATTEMPT': '1',
@@ -835,9 +836,10 @@ class AsyncO2TransferTests(unittest.TestCase):
     def test_invalid_transfer_or_different_toolchain_never_runs_a_command(self):
         env = self.receive()
         f = self.fixture
+        other_arch = 'X64' if env['RUNNER_ARCH'] == 'ARM64' else 'ARM64'
         fixtures = [(dict(env, SHARED_DIGEST='f' * 64), f.cc_bin),
                     (dict(env, GITHUB_SHA='dead' * 10), f.cc_bin),
-                    (dict(env, RUNNER_ARCH='ARM64'), f.cc_bin),
+                    (dict(env, RUNNER_ARCH=other_arch), f.cc_bin),
                     (env, make_executable(f.base / 'other-clang', 'other compiler'))]
         for i, (context, cc) in enumerate(fixtures):
             out = self.output.with_name('reject-' + str(i))
