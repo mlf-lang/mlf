@@ -24,6 +24,480 @@ import Bootstrap.Types
 import qualified Bootstrap.X.Syntax as X
 import MLF.Primitive
 
+-- Private, non-recursive workers in an owned, uniquely renamed checked
+-- program. A shape says what a successful evaluation produces. It never
+-- says that evaluation succeeds.
+-- In particular, don't trust an erased binder's representation, a use site,
+-- or even the declared type of a field to prove a primitive total.
+data PrefixValue
+  = NoValue
+  | ValueDouble
+  | ValueBool
+  | ValueInt
+  | ValueProduct String [PrefixValue]
+
+data PrefixFunction = PrefixFunction ![XName] !PrefixValue
+
+data PrefixSites = Escapes | Calls [PrefixValue] !PrefixGuard
+
+-- At most one Boolean split, in the analysis only. A split survives only
+-- if every occurrence supplies a literal at this slot. Record parameters
+-- that already denote values on each side, not actual expression trees.
+data PrefixGuard = NoGuard | Guard XName IntSet IntSet
+
+observeGuard :: CF.ConstructorFieldFacts -> [XName] -> [IR.CoreExpr] -> Maybe PrefixGuard -> PrefixGuard
+observeGuard facts ps args prior =
+  let pairs = L.zip ps args
+      ready arg = valueKnown (prefixLiteral facts arg)
+      refine known = L.foldlStrict (\m (n, e) -> if ready e then m else IS.delete (IR.xNameId n) m) known pairs
+      add key yes no rows = case rows of
+        [] -> NoGuard
+        (p, arg) : rest ->
+          if IR.eqXName p key
+            then case arg of
+              IR.CBool True -> let next = refine yes in seq next (Guard p next no)
+              IR.CBool False -> let next = refine no in seq next (Guard p yes next)
+              _ -> NoGuard
+            else add key yes no rest
+      all = IS.fromList (L.map IR.xNameId ps)
+      start rows = case rows of
+        [] -> NoGuard
+        (p, IR.CBool _) : _ -> add p all all rows
+        _ : rest -> start rest
+   in case prior of
+        Just NoGuard -> NoGuard
+        Just (Guard key yes no) -> add key yes no pairs
+        Nothing -> start pairs
+
+-- Take the ordinary common prefix, also allowing a name whose actual
+-- is already a value at every site on the opposite side. Both walks
+-- stop on the first disagreement about a non-value; no body is copied.
+guardDemand :: IntSet -> IntSet -> EntryDemand -> EntryDemand -> EntryDemand
+guardDemand yes no a b =
+  let go seen xs ys = case (xs, ys) of
+        (x : xt, y : yt) ->
+          let advance p left right = p : go (IS.insert (IR.xNameId p) seen) left right
+           in if IS.member (IR.xNameId x) seen
+                then go seen xt ys
+                else
+                  if IS.member (IR.xNameId y) seen
+                    then go seen xs yt
+                    else
+                      if IR.eqXName x y
+                        then advance x xt yt
+                        else
+                          if IS.member (IR.xNameId x) no
+                            then advance x xt ys
+                            else
+                              if IS.member (IR.xNameId y) yes
+                                then advance y xs yt
+                                else []
+        _ -> []
+   in EntryDemand (go IS.empty (demandNames a) (demandNames b)) False
+
+valueKnown :: PrefixValue -> Bool
+valueKnown NoValue = False
+valueKnown _ = True
+
+sameValue :: PrefixValue -> PrefixValue -> Bool
+sameValue a b = case (a, b) of
+  (ValueDouble, ValueDouble) -> True
+  (ValueBool, ValueBool) -> True
+  (ValueInt, ValueInt) -> True
+  (ValueProduct c xs, ValueProduct d ys) -> eqString c d && O.sameListLength xs ys && L.all (\(x, y) -> sameValue x y) (L.zip xs ys)
+  _ -> False
+
+valueOf :: IntMap PrefixValue -> XName -> PrefixValue
+valueOf env n = IM.findWithDefault NoValue (IR.xNameId n) env
+
+-- Only strict products already built out of literals or explicitly forced
+-- scalars. Don't infer evaluated fields from constructor syntax alone. No
+-- nesting through variables: the entire shape is bounded by this RHS.
+manifestProduct :: CF.ConstructorFieldFacts -> IntMap PrefixValue -> IntSet -> String -> [IR.CoreExpr] -> PrefixValue
+manifestProduct facts env ready ctor args =
+  let bits = CF.declaredStrictBits facts ctor
+      field arg = case arg of
+        IR.CDouble _ -> ValueDouble
+        IR.CBool _ -> ValueBool
+        IR.CInt _ -> ValueInt
+        IR.CVar n ->
+          if IS.member (IR.xNameId n) ready
+            then case valueOf env n of
+              ValueProduct _ _ -> NoValue
+              v -> v
+            else NoValue
+        IR.CApp _ _ -> case IR.applications arg of
+          (IR.CCon c, xs) -> manifestProduct facts env ready c xs
+          _ -> NoValue
+        _ -> NoValue
+      values = L.map field args
+   in if O.sameListLength args bits && L.not (L.null bits) && L.all (\b -> b) bits && L.all valueKnown values
+        then ValueProduct ctor values
+        else NoValue
+
+-- Validated strict wrappers can leave a seq of literal constructor
+-- applications before an otherwise closed product. Require the entire
+-- discarded computation to be a closed value, too.
+prefixLiteral :: CF.ConstructorFieldFacts -> IR.CoreExpr -> PrefixValue
+prefixLiteral facts root =
+  let literal expr = case expr of
+        IR.CDouble _ -> ValueDouble
+        IR.CBool _ -> ValueBool
+        IR.CInt _ -> ValueInt
+        IR.CApp _ _ -> case IR.applications expr of
+          (IR.CCon c, args) -> manifestProduct facts IM.empty IS.empty c args
+          _ -> NoValue
+        IR.CCase e Nothing _ [IR.CoreAlt (XDefaultPattern Nothing) body] ->
+          if valueKnown (literal e) then literal body else NoValue
+        _ -> NoValue
+   in if IR.remainingSize 64 root >= 0 then literal root else NoValue
+
+-- The result tag of a fully applied primitive is known on success, even
+-- when its arguments aren't. Crossing the operation needs a separate proof.
+prefixResult :: CF.ConstructorFieldFacts -> IntMap PrefixFunction -> IntMap PrefixValue -> IR.CoreExpr -> PrefixValue
+prefixResult facts functions values expr =
+  let walk env ready term = case term of
+        IR.CDouble _ -> ValueDouble
+        IR.CBool _ -> ValueBool
+        IR.CInt _ -> ValueInt
+        IR.CVar n -> valueOf env n
+        IR.CLet n _ rhs body ->
+          let v = walk env ready rhs
+              next = IM.insert (IR.xNameId n) v env
+           in seq v (seq next (walk next ready body))
+        IR.CCase (IR.CVar n) Nothing _ [IR.CoreAlt _ body] ->
+          let next = IS.insert (IR.xNameId n) ready
+           in seq next (walk env next body)
+        IR.CApp _ _ -> case IR.applications term of
+          (IR.CCon c, xs) -> manifestProduct facts env ready c xs
+          (IR.CVar n, xs) -> case IM.lookup (IR.xNameId n) functions of
+            Just (PrefixFunction ps v) -> if O.sameListLength ps xs then v else NoValue
+            Nothing -> NoValue
+          (IR.CPrim PIfThenElse, [_, yes, no]) ->
+            let y = walk env ready yes
+                n = walk env ready no
+             in if sameValue y n then y else NoValue
+          (IR.CPrim p, xs) ->
+            if L.length xs == P.primitiveArity p
+              then case p of
+                PAddDouble -> ValueDouble
+                PSubDouble -> ValueDouble
+                PMulDouble -> ValueDouble
+                PDivDouble -> ValueDouble
+                PSqrtDouble -> ValueDouble
+                PIntToDouble -> ValueDouble
+                PLtDouble -> ValueBool
+                PQuotInt -> ValueInt
+                PRemInt -> ValueInt
+                _ -> NoValue
+              else NoValue
+          _ -> NoValue
+        _ -> NoValue
+   in walk values IS.empty expr
+
+boundedPrefix :: IR.CoreExpr -> Bool
+boundedPrefix rhs = IR.remainingSize 192 rhs >= 0 && O.productSlots 64 rhs >= 0
+
+argumentValue :: CF.ConstructorFieldFacts -> IntMap PrefixFunction -> IntMap PrefixValue -> IR.CoreExpr -> PrefixValue
+argumentValue facts functions env expr =
+  if boundedPrefix expr then prefixResult facts functions env expr else NoValue
+
+-- Both successors of a strict comparison follow successful integer
+-- checks. Never move the quotient or remainder across a previous force.
+integerSuccess :: IntMap PrefixValue -> IR.CoreExpr -> IntMap PrefixValue
+integerSuccess env cond =
+  let arg m expr = case expr of
+        IR.CVar n -> IM.insert (IR.xNameId n) ValueInt m
+        IR.CApp (IR.CApp (IR.CPrim p) x) y -> case p of
+          PAddInt -> arg (arg m x) y
+          PSubInt -> arg (arg m x) y
+          PMulInt -> arg (arg m x) y
+          _ -> m
+        _ -> m
+   in case cond of
+        IR.CApp (IR.CApp (IR.CPrim PEqInt) x) y ->
+          if IR.remainingSize 24 cond >= 0 then arg (arg env x) y else env
+        _ -> env
+
+-- Meet all direct calls, including those in code we cannot analyze. A
+-- bare, partial or over-applied occurrence vetoes the entire worker.
+prefixCalls :: CF.ConstructorFieldFacts -> IntMap PrefixFunction -> IntMap PrefixValue -> IntMap PrefixSites -> IR.CoreExpr -> IntMap PrefixSites
+prefixCalls facts functions values sites expr =
+  let record env seen n args =
+        let ident = IR.xNameId n
+            note entry = seq entry (IM.insert ident entry seen)
+            merge ps guard prior =
+              let one (arg, old) =
+                    let v = argumentValue facts functions env arg
+                     in case old of
+                          Nothing -> v
+                          Just expected -> if sameValue v expected then expected else NoValue
+                  vs = L.map one (L.zip args prior)
+               in seq (L.foldlStrict (\_ v -> seq v ()) () vs) (note (Calls vs (observeGuard facts ps args guard)))
+         in case IM.lookup ident functions of
+              Nothing -> seen
+              Just (PrefixFunction ps _) ->
+                if O.sameListLength ps args
+                  then case IM.lookup ident seen of
+                    Just Escapes -> seen
+                    Just (Calls earlier guard) -> merge ps (Just guard) (L.map Just earlier)
+                    Nothing -> merge ps Nothing (L.map (\_ -> Nothing) ps)
+                  else note Escapes
+      walk seen todo = case todo of
+        [] -> seen
+        (env, term) : rest ->
+          let push args = L.foldlStrict (\stack item -> (env, item) : stack) rest args
+              go next more = seq next (walk next more)
+           in case term of
+                IR.CVar n -> go (record env seen n []) rest
+                IR.CApp _ _ -> case IR.applications term of
+                  (IR.CPrim PIfThenElse, [test, yes, no]) ->
+                    let next = integerSuccess env test
+                     in seq next (walk seen ((env, test) : (next, yes) : (next, no) : rest))
+                  (IR.CVar n, args) -> go (record env seen n args) (push args)
+                  (f, args) -> walk seen ((env, f) : push args)
+                IR.CLet n _ rhs body ->
+                  let v = argumentValue facts functions env rhs
+                      next = if valueKnown v then IM.insert (IR.xNameId n) v env else env
+                   in seq next (walk seen ((env, rhs) : (next, body) : rest))
+                _ -> walk seen (push (IR.subterms term))
+   in walk sites [(values, expr)]
+
+-- Analyze a bounded worker twice. With shared RHS summaries its entry
+-- order is visible through aliases, even across a branch. With that order
+-- established, leave local binders open until their definition, so we can
+-- expose the exact prefix to the existing let/worker lowering.
+data PrivatePrefix = PrivatePrefix [XName] EntryDemand
+
+privateEntry ::
+  CF.ConstructorFieldFacts ->
+  IntMap PrefixFunction ->
+  IntMap PrivatePrefix ->
+  IntMap PrefixValue ->
+  Maybe (XName, Bool) ->
+  IntMap EntryDemand ->
+  Bool ->
+  IR.CoreExpr ->
+  (EntryDemand, IntMap [XName])
+privateEntry facts functions workers input choice initial expose root =
+  let pureValue = EntryDemand [] True
+      stop = EntryDemand [] False
+      force n = EntryDemand [n] True
+      walk env local expr =
+        let done d = (d, IM.empty)
+            demand e = L.fst (walk env local e)
+            value e = prefixResult facts functions env e
+            -- A bare operand is itself forced before its tag is checked.
+            -- Never pass that check without a proof of the result tag.
+            double e = case value e of
+              ValueDouble -> demand e
+              NoValue -> case e of IR.CVar n -> barrierAfter (var n); _ -> stop
+              _ -> stop
+            both x y = done (appendDemand (double x) (double y))
+            var n = IM.findWithDefault stop (IR.xNameId n) local
+            bind n v e = IM.insert (IR.xNameId n) v e
+            enter n body =
+              let after = bind n pureValue local
+               in case walk env after body of
+                    (d, out) -> (appendDemand (var n) d, out)
+         in case expr of
+              IR.CDouble _ -> done pureValue
+              IR.CInt _ -> done pureValue
+              IR.CBool _ -> done pureValue
+              IR.CVar n -> done (var n)
+              IR.CLet n _ rhs body ->
+                let d = sharedDemand (demand rhs)
+                    next = if expose then force n else d
+                 in case walk (bind n (value rhs) env) (bind n next local) body of
+                      (rest, out) ->
+                        if expose
+                          then
+                            let result = bindDemand n d rest
+                                forces = case L.break (IR.eqXName n) (demandNames rest) of
+                                  (before, _ : _) -> IM.insert (IR.xNameId n) before out
+                                  _ -> out
+                             in (result, forces)
+                          else done rest
+              IR.CCase (IR.CVar n) Nothing _ [IR.CoreAlt pat body] ->
+                let blocked = done (barrierAfter (var n))
+                 in case pat of
+                      XDefaultPattern Nothing -> case enter n body of
+                        (d, out) -> (d, out)
+                      XConstructorPattern ctor fields -> case valueOf env n of
+                        ValueProduct c vs ->
+                          if eqString ctor c && O.sameListLength fields vs
+                            then
+                              let field (values, demands) (opt, v) = case opt of
+                                    Nothing -> (values, demands)
+                                    Just p -> (bind p v values, bind p pureValue demands)
+                               in case L.foldlStrict field (env, bind n pureValue local) (L.zip fields vs) of
+                                    (values, demands) -> case walk values demands body of
+                                      (d, out) -> (appendDemand (var n) d, out)
+                            else blocked
+                        _ -> blocked
+                      _ -> blocked
+              IR.CCase test _ _ _ -> done (barrierAfter (demand test))
+              IR.CApp _ _ -> case IR.applications expr of
+                (IR.CPrim PIfThenElse, [cond, yes, no]) ->
+                  if sameValue ValueBool (value cond)
+                    then
+                      let bothBranches = branchDemand (demand cond) [demand yes, demand no]
+                       in case (cond, choice) of
+                            (IR.CVar n, Just (p, flag)) ->
+                              if IR.eqXName n p then done (appendDemand (demand cond) (demand (if flag then yes else no))) else done bothBranches
+                            _ -> done bothBranches
+                    else done (barrierAfter (demand cond))
+                (IR.CPrim PAddDouble, [x, y]) -> both x y
+                (IR.CPrim PSubDouble, [x, y]) -> both x y
+                (IR.CPrim PMulDouble, [x, y]) -> both x y
+                (IR.CPrim PLtDouble, [x, y]) -> both x y
+                (IR.CPrim PDivDouble, [x, y]) -> both x y
+                (IR.CPrim PIntToDouble, [x]) ->
+                  if sameValue ValueInt (value x) then done (demand x) else done stop
+                (IR.CCon c, args) ->
+                  let ready e = case e of
+                        IR.CVar p -> demandComplete (var p) && L.null (demandNames (var p))
+                        _ -> valueKnown (prefixLiteral facts e)
+                   in if O.sameListLength args (CF.declaredStrictBits facts c) && L.all ready args then done pureValue else done stop
+                (IR.CVar n, args) -> case IM.lookup (IR.xNameId n) workers of
+                  Just (PrivatePrefix ps entry) ->
+                    if O.sameListLength ps args
+                      then
+                        let actual = IM.fromList (L.zip (L.map IR.xNameId ps) args)
+                            step acc p = case IM.lookup (IR.xNameId p) actual of
+                              Just arg -> appendDemand acc (demand arg)
+                              Nothing -> barrierAfter acc
+                            result = L.foldlStrict step pureValue (demandNames entry)
+                         in done (if demandComplete entry then result else barrierAfter result)
+                      else done stop
+                  Nothing -> done stop
+                _ -> done stop
+              _ -> done stop
+   in walk input initial root
+
+-- A local can be made strict only after every preceding force has
+-- already been emitted. Missing rows (including barriers) block it.
+forceLocals :: [IntMap [XName]] -> IntSet -> IR.CoreExpr -> IR.CoreExpr
+forceLocals plans ready expr =
+  let descend = forceLocals plans
+   in case expr of
+        IR.CLet n rep rhs body ->
+          let clear m = case IM.lookup (IR.xNameId n) m of
+                Nothing -> False
+                Just before -> L.all (\p -> IS.member (IR.xNameId p) ready) before
+              out = if L.all clear plans then forceNames [n] (descend (IS.insert (IR.xNameId n) ready) body) else descend ready body
+           in IR.CLet n rep rhs out
+        IR.CCase (IR.CVar n) Nothing r [IR.CoreAlt pat body] ->
+          IR.CCase (IR.CVar n) Nothing r [IR.CoreAlt pat (descend (IS.insert (IR.xNameId n) ready) body)]
+        _ -> expr
+
+forceNames :: [XName] -> IR.CoreExpr -> IR.CoreExpr
+forceNames names body = case names of
+  [] -> body
+  n : rest ->
+    let insert = IR.mkSeqCore IR.RepPtr (IR.CVar n) (forceNames rest body)
+     in case body of
+          IR.CCase (IR.CVar p) Nothing rep [IR.CoreAlt pat arm] ->
+            if IR.eqXName n p then IR.CCase (IR.CVar p) Nothing rep [IR.CoreAlt pat (forceNames rest arm)] else insert
+          _ -> insert
+
+-- Frames keep the top-level spine off the native stack. Result tags flow
+-- forward, actual argument evidence flows backwards from every use, and
+-- finally each worker can use the closed summaries of its predecessors.
+-- No recursive definitions are candidates. A complete traversal of their
+-- uses is nevertheless required for the meet.
+data PrefixFrame
+  = PrefixLet XName IR.RuntimeRep IR.CoreExpr
+  | PrefixRec [(XName, IR.RuntimeRep, IR.CoreExpr)]
+
+privateProductPrefixes :: CF.ConstructorFieldFacts -> IR.CoreExpr -> IR.CoreExpr
+privateProductPrefixes facts root =
+  let pureValue = EntryDemand [] True
+      bindings values names vs = L.foldlStrict (\m (n, v) -> IM.insert (IR.xNameId n) v m) values (L.zip names vs)
+      -- A final case on a non-variable needs only its scrutinee. Do not
+      -- inspect its arms or allocate slots for the continuation.
+      spine left slots term =
+        if left <= 0 || slots < 0
+          then False
+          else case term of
+            IR.CLam _ _ body -> spine (left - 1) (slots - 1) body
+            IR.CLet _ _ rhs body ->
+              let budget = IR.remainingSize (left - 1) rhs
+               in if budget < 0 then False else spine budget (O.productSlots (slots - 1) rhs) body
+            IR.CCase (IR.CApp f arg) _ _ _ -> let test = IR.CApp f arg in IR.remainingSize left test >= 0 && O.productSlots slots test >= 0
+            _ -> IR.remainingSize left term >= 0 && O.productSlots slots term >= 0
+      register functions values stack expr = case expr of
+        IR.CLet n r rhs body ->
+          let more = PrefixLet n r rhs : stack
+              go fs vs = seq fs (seq vs (register fs vs more body))
+              ident = IR.xNameId n
+           in if spine 192 64 rhs
+                then case IR.lambdas rhs of
+                  ([], _) -> case prefixLiteral facts rhs of
+                    NoValue -> go functions values
+                    v -> go functions (IM.insert ident v values)
+                  (ps, inner) ->
+                    let result = prefixResult facts functions values inner
+                        fn = PrefixFunction ps result
+                     in seq fn (go (IM.insert ident fn functions) values)
+                else go functions values
+        IR.CLetRec defs body -> register functions values (PrefixRec defs : stack) body
+        _ ->
+          if IM.null functions
+            then root
+            else
+              let scan = prefixCalls facts functions
+                  inputs sites frame = case frame of
+                    PrefixRec defs -> L.foldlStrict (\m (_, _, rhs) -> scan values m rhs) sites defs
+                    PrefixLet n _ rhs ->
+                      let ident = IR.xNameId n
+                          env = case (IM.lookup ident functions, IM.lookup ident sites) of
+                            (Just (PrefixFunction ps _), Just (Calls vs _)) -> bindings values ps vs
+                            _ -> values
+                       in scan env sites rhs
+                  uses = L.foldlStrict inputs (scan values IM.empty expr) stack
+                  constants = IM.map (\_ -> pureValue) values
+                  specialize (workers, acc) frame = case frame of
+                    PrefixRec _ -> (workers, frame : acc)
+                    PrefixLet n r rhs ->
+                      let ident = IR.xNameId n
+                       in case (IM.lookup ident functions, IM.lookup ident uses) of
+                            (Just (PrefixFunction ps _), Just (Calls vs guard)) ->
+                              let env = bindings values ps vs
+                                  params = bindings constants ps (L.map (\p -> EntryDemand [p] True) ps)
+                                  inner = L.snd (IR.lambdas rhs)
+                                  proof = privateEntry facts functions workers env
+                                  summary choice = L.fst (proof choice params False inner)
+                                  entry =
+                                    sharedDemand
+                                      ( case guard of
+                                          NoGuard -> summary Nothing
+                                          Guard key yes no -> guardDemand yes no (summary (Just (key, True))) (summary (Just (key, False)))
+                                      )
+                                  order = demandNames entry
+                                  ready = L.foldlStrict (\m p -> IM.insert (IR.xNameId p) pureValue m) params order
+                                  plan choice = L.snd (proof choice ready True inner)
+                                  plans = case guard of
+                                    NoGuard -> [plan Nothing]
+                                    Guard key _ _ -> [plan (Just (key, True)), plan (Just (key, False))]
+                                  rewritten = forceLocals plans IS.empty inner
+                                  strict = forceNames order rewritten
+                                  output = IR.mkLam (L.fst (IR.lambdasWithRep rhs)) strict
+                                  eligible v = case v of ValueProduct _ _ -> True; _ -> False
+                                  consumes m e = case e of
+                                    IR.CLet p _ v b -> let u = prefixResult facts functions m v in eligible u || consumes (IM.insert (IR.xNameId p) u m) b
+                                    _ -> False
+                                  next = IM.insert ident (PrivatePrefix ps entry) workers
+                                  result = if L.any eligible vs || consumes env inner then PrefixLet n r output else frame
+                               in seq (L.length order) (seq (demandComplete entry) (seq next (seq result (next, result : acc))))
+                            _ -> (workers, frame : acc)
+                  build body frame = case frame of
+                    PrefixLet n r rhs -> IR.CLet n r rhs body
+                    PrefixRec defs -> IR.CLetRec defs body
+               in case L.foldlStrict specialize (IM.empty, []) (L.reverse stack) of
+                    (_, frames) -> L.foldlStrict build expr frames
+   in if M.null (CF.declaredFactMap facts) then root else register IM.empty IM.empty [] root
+
 -- Native worker information is computed by two monotone fixed points.
 data WorkerFunction = WorkerFunction [XName] IR.CoreExpr [XName] (Set XName) EntryDemand
 
@@ -435,8 +909,7 @@ demandFixedWithFacts ctorFacts staticWhnf families direct fs =
                             )
                      in if S.null dirty
                           then next
-                          else
-                            propagate next index pending (\updates -> M.union IR.compareXName updates next)
+                          else propagate next index pending (\updates -> M.union IR.compareXName updates next)
                   else previous
    in propagate fs M.empty (M.map (observe fs) fs) (\updates -> updates)
 
