@@ -411,7 +411,19 @@ data PrefixFrame
   | PrefixRec [(XName, IR.RuntimeRep, IR.CoreExpr)]
 
 privateProductPrefixes :: CF.ConstructorFieldFacts -> IR.CoreExpr -> IR.CoreExpr
-privateProductPrefixes facts root =
+privateProductPrefixes facts = privateProductSpine facts (\_ frames leaf -> L.foldlStrict buildPrefix leaf (L.reverse frames))
+
+buildPrefix :: IR.CoreExpr -> PrefixFrame -> IR.CoreExpr
+buildPrefix body frame = case frame of
+  PrefixLet n r rhs -> IR.CLet n r rhs body
+  PrefixRec defs -> IR.CLetRec defs body
+
+privateProductSpine ::
+  CF.ConstructorFieldFacts ->
+  (IntMap PrefixSites -> [PrefixFrame] -> IR.CoreExpr -> IR.CoreExpr) ->
+  IR.CoreExpr ->
+  IR.CoreExpr
+privateProductSpine facts finish root =
   let pureValue = EntryDemand [] True
       bindings values names vs = L.foldlStrict (\m (n, v) -> IM.insert (IR.xNameId n) v m) values (L.zip names vs)
       -- A final case on a non-variable needs only its scrutinee. Do not
@@ -491,12 +503,244 @@ privateProductPrefixes facts root =
                                   result = if L.any eligible vs || consumes env inner then PrefixLet n r output else frame
                                in seq (L.length order) (seq (demandComplete entry) (seq next (seq result (next, result : acc))))
                             _ -> (workers, frame : acc)
-                  build body frame = case frame of
-                    PrefixLet n r rhs -> IR.CLet n r rhs body
-                    PrefixRec defs -> IR.CLetRec defs body
                in case L.foldlStrict specialize (IM.empty, []) (L.reverse stack) of
-                    (_, frames) -> L.foldlStrict build expr frames
+                    (_, frames) -> finish uses (L.reverse frames) expr
    in if M.null (CF.declaredFactMap facts) then root else register IM.empty IM.empty [] root
+
+-- A checked, private composition keeps both original functions available.
+-- The consumer's first argument must be forced at entry, possibly after
+-- earlier unconditional forces of other parameters. Copy the producer into
+-- that hole, not into its caller. Thus even a non-atomic actual has exactly
+-- one binding, with the original representation and sharing.
+data ProductReturn = ProductReturn (IR.CoreExpr -> IR.CoreExpr) String [(XName, IR.RuntimeRep)]
+
+productReturn :: CF.ConstructorFieldFacts -> Map String (Int, Int) -> IR.CoreExpr -> Maybe ProductReturn
+productReturn facts families root =
+  let walk values ready wrap term = case term of
+        IR.CCase s@(IR.CVar n) Nothing _ [IR.CoreAlt pat body] ->
+          let next = IS.insert (IR.xNameId n) ready
+           in seq next (walk values next (\e -> wrap (IR.CCase s Nothing IR.RepPtr [IR.CoreAlt pat e])) body)
+        IR.CLet n r value body ->
+          if O.scalarTree value
+            then case IR.applications value of
+              (IR.CPrim p, _) ->
+                let next = IM.insert (IR.xNameId n) (X.primitiveReturnRep p) values
+                 in seq next (walk next ready (\e -> wrap (IR.CLet n r value e)) body)
+              _ -> Nothing
+            else Nothing
+        _ -> case IR.applications term of
+          (IR.CCon tag, args) -> case M.lookup compareString tag families of
+            Just (_, 1) ->
+              let strict = CF.declaredStrictBits facts tag
+                  field arg = case arg of
+                    IR.CVar n ->
+                      let key = IR.xNameId n
+                       in if IS.member key ready then fmap (\r -> (n, r)) (IM.lookup key values) else Nothing
+                    _ -> Nothing
+               in if L.not (L.null args) && O.sameListLength args strict && L.all (\b -> b) strict
+                    then case L.mapM field args of
+                      Just fields ->
+                        if IS.size (IS.fromList (L.map (\(n, _) -> IR.xNameId n) fields)) == L.length fields
+                          then Just (ProductReturn wrap tag fields)
+                          else Nothing
+                      Nothing -> Nothing
+                    else Nothing
+            _ -> Nothing
+          _ -> Nothing
+   in walk IM.empty IS.empty (\e -> e) root
+
+-- Eliminate only a case on the already forced value. In particular a
+-- default case on another variable is still a sequence point. A residual
+-- use (including a capture or a different tag) vetoes the entire plan.
+productProjection :: XName -> String -> [IR.CoreExpr] -> IR.CoreExpr -> IR.CoreExpr
+productProjection target tag args root =
+  let con = IR.mkApp (IR.CCon tag) args
+      walk term = case term of
+        IR.CLam _ _ _ -> term
+        IR.CCase (IR.CVar n) Nothing _ alts@[_] ->
+          if IR.eqXName target n
+            then case O.selectKnownConstructorCoreWithMbBlocked IS.empty con tag args Nothing alts of
+              Just (body, _) -> walk body
+              Nothing -> term
+            else IR.mapCoreChildren walk term
+        _ -> IR.mapCoreChildren walk term
+   in walk root
+
+-- Share one field-taking worker across repeated calls to the same
+-- first-argument projection. Count the calls, not arbitrary occurrences
+-- of the parameter. Never clone a callee into each call site.
+sharedProjection ::
+  IntMap IR.CoreExpr ->
+  Int ->
+  XName ->
+  String ->
+  [(XName, IR.RuntimeRep)] ->
+  IR.CoreExpr ->
+  Maybe (IR.CoreExpr, XName -> IR.CoreExpr)
+sharedProjection workers producerId target tag fields root =
+  let args = L.map (\(n, _) -> IR.CVar n) fields
+      projected = productProjection target tag args root
+      call t = case IR.applications t of
+        (IR.CVar f, IR.CVar x : more) -> if IR.eqXName x target then Just (f, more) else Nothing
+        _ -> Nothing
+      scan seen term = case term of
+        IR.CLam _ _ _ -> seen
+        IR.CApp _ _ -> case call term of
+          Just site@(_, more) -> L.foldlStrict scan (site : seen) more
+          Nothing -> case IR.applications term of
+            (h, xs) -> L.foldlStrict scan (scan seen h) xs
+        _ -> L.foldlStrict scan seen (IR.subterms term)
+      replace fresh term = case term of
+        IR.CLam _ _ _ -> term
+        IR.CApp _ _ -> case call term of
+          Just (_, more) -> IR.mkApp (IR.CVar fresh) (L.append (L.map (replace fresh) more) args)
+          Nothing -> case IR.applications term of
+            (h, xs) -> IR.mkApp (replace fresh h) (L.map (replace fresh) xs)
+        _ -> IR.mapCoreChildren (replace fresh) term
+   in case scan [] projected of
+        -- The field parameters reuse the producer's local names until
+        -- copyProduct. A copy of the producer would shadow them.
+        sites@((f, _) : _ : _) ->
+          if IR.xNameId f == producerId
+            then Nothing
+            else case IM.lookup (IR.xNameId f) workers of
+              Just rhs -> case IR.lambdasWithRep rhs of
+                ((param, _) : rest, body) ->
+                  -- Removing a case in function position can extend an
+                  -- application. Check every resulting spine before moving
+                  -- the fields past the remaining arguments.
+                  let matches (g, more) = IR.eqXName f g && O.sameListLength more rest
+                      used = productProjection param tag args body
+                      forced = L.foldr (IR.mkSeqCore IR.RepPtr) used args
+                   in if L.all matches sites && O.occurrences 1 param used == 0
+                        then Just (IR.mkLam (L.append rest fields) forced, \fresh -> replace fresh projected)
+                        else Nothing
+                _ -> Nothing
+              Nothing -> Nothing
+        _ -> Nothing
+
+-- The first case either dispatches directly to an existing product
+-- receiver or forces a shared value before any of its projections.
+data ProductUse = TailProduct IR.CoreExpr | SharedProduct IR.CoreExpr (XName -> IR.CoreExpr)
+
+productUse ::
+  IntMap IR.CoreExpr -> Int -> XName -> IR.CoreExpr -> [(XName, IR.RuntimeRep)] -> ProductReturn -> Maybe ProductUse
+productUse workers producerId consumer rhs inputs (ProductReturn wrap tag fields) =
+  let args = L.map (\(n, _) -> IR.CVar n) fields
+      inspect target rest before term = case term of
+        IR.CCase (IR.CVar n) Nothing r [IR.CoreAlt pat body] ->
+          let build e = IR.mkLam (L.append rest inputs) (before (wrap e))
+           in case pat of
+                XConstructorPattern ctor slots ->
+                  if L.null rest && IR.eqXName target n && eqString tag ctor && O.sameListLength slots fields && O.occurrences 1 n body == 0
+                    then Just (TailProduct (build (IR.CApp (IR.CVar consumer) (IR.mkApp (IR.CCon tag) args))))
+                    else Nothing
+                XDefaultPattern Nothing ->
+                  if IR.eqXName target n
+                    then case sharedProjection workers producerId n tag fields body of
+                      Just (helper, forward) ->
+                        let result fresh = build (forward fresh)
+                         in Just (SharedProduct helper result)
+                      Nothing -> Nothing
+                    else
+                      if L.any (\(p, _) -> IR.eqXName p n) rest
+                        then inspect target rest (\e -> before (IR.mkSeqCore r (IR.CVar n) e)) body
+                        else Nothing
+                _ -> Nothing
+        _ -> Nothing
+   in case IR.lambdasWithRep rhs of
+        ((target, _) : rest, body) -> inspect target rest (\e -> e) body
+        _ -> Nothing
+
+-- Supply is the continuation of static-recursion specialization. Charge
+-- all pattern slots (including wildcards) before each copy. New names
+-- have no source origins. A rejected plan commits neither copy nor seed.
+data Fusion = Fusion !Int !Int !(IntMap (IntMap (Maybe XName))) [PrefixFrame]
+
+copyProduct :: Int -> Int -> [PrefixFrame] -> IR.CoreExpr -> Maybe (XName, Int, Int, [PrefixFrame])
+copyProduct seed fuel stack rhs =
+  let left = IR.remainingSize (fuel - 1) rhs
+      slots = O.productSlots 64 rhs
+   in if left < 0 || IR.remainingSize 192 rhs < 0 || slots < 0 || seed > 9223372036854775807 - (65 - slots)
+        then Nothing
+        else case O.runFresh O.freshName seed of
+          (n, next) -> case O.copyIntAt IM.empty rhs next of
+            (value, end) -> Just (n, end, left, PrefixLet n IR.RepPtr value : stack)
+
+-- Only try actual edges, once per pair in lexical order. Both heads
+-- passed the all-uses saturation check in prefixCalls. No hint, raw
+-- identity order, erased representation or free-variable heuristic
+-- participates in the decision.
+fuseProducts :: CF.ConstructorFieldFacts -> Map String (Int, Int) -> Int -> IntMap PrefixSites -> [PrefixFrame] -> IR.CoreExpr -> IR.CoreExpr
+fuseProducts facts families start uses frames leaf =
+  let register env frame = case frame of
+        PrefixLet n _ rhs@(IR.CLam _ _ _) -> case IM.lookup (IR.xNameId n) uses of
+          Just (Calls _ _) -> if boundedPrefix rhs then IM.insert (IR.xNameId n) rhs env else env
+          _ -> env
+        _ -> env
+      workers = L.foldlStrict register IM.empty frames
+      attempt f g seed fuel stack = do
+        producer <- IM.lookup g workers
+        consumer <- IM.lookup (IR.xNameId f) workers
+        if IR.remainingSize 64 producer < 0
+          then Nothing
+          else case IR.lambdasWithRep producer of
+            (inputs, body) -> do
+              product <- productReturn facts families body
+              plan <- productUse workers g f consumer inputs product
+              case plan of
+                TailProduct value -> copyProduct seed fuel stack value
+                SharedProduct helper forward -> case copyProduct seed fuel stack helper of
+                  Nothing -> Nothing
+                  Just (name, next, left, more) ->
+                    let value = forward name
+                     in case IR.lambdas consumer of
+                          (target : _, _) -> if IR.remainingSize 192 value >= 0 && O.occurrences 1 target value == 0 then copyProduct next left more value else Nothing
+                          _ -> Nothing
+      propose state@(Fusion seed fuel plans stack) f g =
+        let key = IR.xNameId f
+            row = IM.findWithDefault IM.empty key plans
+            save name end left more =
+              let updated = IM.insert g name row
+               in seq updated (Fusion end left (IM.insert key updated plans) more)
+         in if fuel <= 0 || IM.member g row || L.not (IM.member key workers && IM.member g workers)
+              then state
+              else case attempt f g seed fuel stack of
+                Nothing -> save Nothing seed fuel stack
+                Just (n, after, remaining, acc) -> save (Just n) after remaining acc
+      scan state term = case term of
+        IR.CApp (IR.CVar f) a@(IR.CApp _ _) -> case IR.applications a of
+          (IR.CVar g, _) -> scan (propose state f (IR.xNameId g)) a
+          _ -> scan state a
+        _ -> L.foldlStrict scan state (IR.subterms term)
+      rewrite plans term = case term of
+        IR.CApp _ _ -> case IR.applications term of
+          (h, args) ->
+            let visit = rewrite plans
+                original = IR.mkApp (visit h) (L.map visit args)
+             in case (h, args) of
+                  (IR.CVar f, arg : more) -> case IM.lookup (IR.xNameId f) plans of
+                    Just row -> case IR.applications arg of
+                      (IR.CVar g, inputs) -> case IM.lookup (IR.xNameId g) row of
+                        Just (Just n) -> IR.mkApp (IR.CVar n) (L.map visit (L.append more inputs))
+                        _ -> original
+                      _ -> original
+                    _ -> original
+                  _ -> original
+        _ -> IR.mapCoreChildren (rewrite plans) term
+      visit state term =
+        if IR.remainingSize 256 term < 0
+          then (state, term)
+          else case scan state term of
+            result@(Fusion _ _ plans _) -> (result, if IM.null plans then term else rewrite plans term)
+      push (Fusion seed fuel plans stack) frame = Fusion seed fuel plans (frame : stack)
+      process state frame = case frame of
+        PrefixLet n r rhs -> case visit state rhs of
+          (next, value) -> push next (PrefixLet n r value)
+        _ -> push state frame
+      initial = Fusion start 512 IM.empty []
+   in case visit (L.foldlStrict process initial frames) leaf of
+        (Fusion _ _ _ stack, result) -> L.foldlStrict buildPrefix result stack
 
 -- Native worker information is computed by two monotone fixed points.
 data WorkerFunction = WorkerFunction [XName] IR.CoreExpr [XName] (Set XName) EntryDemand

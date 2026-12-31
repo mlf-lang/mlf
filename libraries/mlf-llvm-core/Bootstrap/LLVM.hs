@@ -375,9 +375,14 @@ prepareCheckedWithFacts strictRows newtypeRows requireIO checked =
                                                       Optimize.optimizeCheckedWithProtectedOrigins (IM.keysSet rawWrappers) erased
                                                     remapped = CF.remapWrapperIds origins rawWrappers
                                                  in seq remapped (opt, remapped)
-                                          owned = Optimize.compactStaticRecursion (Wrappers.optimizeOwned declarations constructors optimized)
-                                          -- Keep the proof private to the shared, checked whole program.
-                                          lowered = Analysis.privateProductPrefixes ctorFacts owned
+                                          -- The checked copy is dense. Reserve every original identity,
+                                          -- including protected wrappers that erasure may remove.
+                                          supply = L.advanceIdentity (Optimize.maxIdentity optimized) 1
+                                          owned = Wrappers.optimizeOwned declarations constructors optimized
+                                          lowered = case Optimize.runFresh (Optimize.specializeStaticRecursion owned) supply of
+                                            (term, next) ->
+                                              let fuse = Analysis.fuseProducts ctorFacts (Codegen.familyExhaustiveness families) next
+                                               in Analysis.privateProductSpine ctorFacts fuse term
                                           -- Re-verify surviving wrappers against `lowered` so unary `!` constructors
                                           -- erased by Wrappers.optimizeOwned or dead wrappers are never specialized.
                                           finalWrappers = CF.verifyStrictWrappersSpine remappedWrappers lowered
