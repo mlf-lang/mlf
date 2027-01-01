@@ -51,6 +51,7 @@ data Exit
   | StateResult StateDepth Exit
   | DirectResult Exit
   | DirectWorker
+  | BoxedLoop XName Int [IR.RuntimeRep]
   | IOAction (Maybe Int) Exit
 
 data StateDepth = StateEntry | StateFrame Int LowValue
@@ -69,6 +70,7 @@ finish dest value = case dest of
   StateResult _ outer -> finish outer value
   DirectResult outer -> finish outer value
   DirectWorker -> finish Return value
+  BoxedLoop _ _ _ -> finish Return value
   IOAction _ outer -> finish outer value
 
 finishDouble :: Exit -> LowValue -> Build Supply ()
@@ -1852,9 +1854,374 @@ callIO ctx@(Context _ _ _ _ _ entry _ _) scope next n f mode args = do
       enter values =
         lower ctx (localScope names values (W.order f)) dest (A.functionBody f)
       job = Job target (L.replicate count LGc) enter
-  shareEntry target job []
-  values <- workerArgs ctx scope f args
-  invoke next target values
+  case next of
+    -- Only a fully proven recurrence can supply this destination. Retain
+    -- the original boxed argument producers and demand order, then finish
+    -- the total scalar thunks here, before a lazy accumulator can grow.
+    BoxedLoop self header reps ->
+      if nameId n == nameId self && L.length args == L.length reps && L.null (A.captures f)
+        then do
+          vs <- workerArgs ctx scope f args
+          let readySlot (rep, v) = case rep of
+                IR.RepPtr -> result v
+                _ -> force v
+          L.mapM readySlot (L.zip reps vs) >>= jump header
+        else failure "invalid boxed loop edge"
+    _ -> do
+      shareEntry target job []
+      values <- workerArgs ctx scope f args
+      invoke next target values
+
+-- One private entry per closed, saturated IO loop. The call into it is
+-- always non-tail. Its self edges use block arguments, so even a loop with
+-- more floating arguments than registers needs no tail-call padding.
+loopSymbol :: XName -> String
+loopSymbol n = "mlf.io.loop." ++ showInt (nameId n)
+
+loopType :: IR.RuntimeRep -> LowType
+loopType rep = case rep of
+  IR.RepDouble -> LF64
+  _ -> LGc
+
+loopReps :: Context -> A.WorkerFunction -> [IR.RuntimeRep]
+loopReps (Context _ _ _ _ _ _ _ (UnitInfo _ _ _ _ _ _ reps)) f =
+  L.map (\p -> IM.findWithDefault IR.RepPtr (nameId p) reps) (A.parameters f)
+
+-- A representation is not a demand. Only use variables in the ready
+-- environment. A private result convention alone does not imply totality:
+-- inspect one closed, nonrecursive arithmetic leaf, never its callees.
+loopScalar :: Context -> Bool -> IntMap IR.RuntimeRep -> IR.RuntimeRep -> IR.CoreExpr -> Bool
+loopScalar ctx calls env want expr =
+  let is rep = IR.eqRuntimeRep want rep
+      check = loopScalar ctx calls env
+      both rep x y = check rep x && check rep y
+      ints = is IR.RepInt
+      doubles = is IR.RepDouble
+      bools = is IR.RepBool
+   in case expr of
+        IR.CVar n -> case IM.lookup (nameId n) env of
+          Just actual -> is actual
+          Nothing -> False
+        IR.CInt _ -> ints
+        IR.CBool _ -> bools
+        IR.CDouble d -> doubles && eqDouble d d
+        IR.CLet n IR.RepDouble rhs rest ->
+          declaredRep ctx n IR.RepDouble && L.not (IM.member (nameId n) env || skipLet ctx n) && check IR.RepDouble rhs && loopScalar ctx calls (IM.insert (nameId n) IR.RepDouble env) want rest
+        _ -> case IR.applications expr of
+          (IR.CPrim PIntToDouble, [x]) -> doubles && check IR.RepInt x
+          (IR.CPrim PSqrtDouble, [x]) -> doubles && check IR.RepDouble x
+          (IR.CPrim PIfThenElse, [c, x, y]) -> check IR.RepBool c && both want x y
+          (IR.CPrim op, [x, y]) -> case op of
+            PEqDouble -> bools && both IR.RepDouble x y
+            PLtDouble -> bools && both IR.RepDouble x y
+            _ ->
+              if doubles
+                then L.isJust (doubleBinOp op) && both IR.RepDouble x y
+                else ((ints && L.isJust (wordBinOp op y)) || (bools && L.isJust (wordCmpOp op))) && both IR.RepInt x y
+          (IR.CVar n, args) ->
+            calls && doubles && case directDoubleWorker ctx n args of
+              Just (f, _) ->
+                let params = A.parameters f
+                    inputs = IM.fromList (L.map (\p -> (nameId p, IR.RepInt)) params)
+                 in L.null (A.captures f)
+                      && L.all (\p -> declaredRep ctx p IR.RepInt) params
+                      && L.all (check IR.RepInt) args
+                      && Core.remainingCoreSize 128 (A.functionBody f)
+                      >= 0
+                      && loopScalar ctx False inputs IR.RepDouble (A.functionBody f)
+              Nothing -> False
+          _ -> False
+
+-- The caller and all back edges use the very same strict prefix. Pointers
+-- retain their original laziness. Only total, ready scalar slots can bypass
+-- delay. Do not use this proof outside the loop.
+loopArgs :: Context -> Scope -> A.WorkerFunction -> [IR.RuntimeRep] -> [IR.CoreExpr] -> Build Supply [LowValue]
+loopArgs ctx scope f reps args =
+  let one strict rep expr = case rep of
+        IR.RepDouble -> evaluateDouble ctx scope expr
+        IR.RepPtr -> if strict then evaluate ctx scope expr else delay ctx scope expr
+        _ -> evaluate ctx scope expr
+      actions strict = L.zipWith (one strict) reps args
+   in schedule (W.order f) (actions True) (actions False)
+
+-- In a direct IO destination lowerLets cannot forward or use CPR.
+-- For a fresh local outside the demand prefix, forcePrefix always
+-- returns Nothing, so bindLet preserves the ordinary scope exactly.
+-- Even Just [] would eagerly evaluate the binder.
+undemandedLet :: (IR.CoreExpr -> A.LetDemands) -> XName -> IR.CoreExpr -> Bool
+undemandedLet analyze n body = case analyze body of
+  A.LetDemands demand _ -> L.not (L.any (IR.eqXName n) (A.demandNames demand))
+
+-- Build the proof and its emitter together. The only accepted effects are
+-- checked array operations. An unordered read resumes the boxed suffix at
+-- the current iteration, never replaying an action or a bounds check.
+doubleLoop :: Context -> XName -> A.WorkerFunction -> [IR.RuntimeRep] -> Maybe Job
+doubleLoop ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots analyze _ _ _ _ _)) name f reps =
+  let params = A.parameters f
+      types = L.map loopType reps
+      root = A.functionBody f
+      initial = IM.fromList (L.zip (L.map nameId params) reps)
+      valid env n = L.not (IM.member (nameId n) roots || IM.member (nameId n) env || IS.member (nameId n) excluded || skipLet ctx n)
+      checkedSlot env rep arg = case rep of
+        IR.RepPtr -> case arg of
+          IR.CVar _ -> loopScalar ctx False env IR.RepPtr arg
+          _ -> False
+        _ -> loopScalar ctx True env rep arg
+      -- A spill across force can decide which NaN payload SSE2 keeps.
+      -- In a loop with reads, keep potentially mixed arithmetic inside
+      -- the original lazy callbacks. Decline strict Double accumulators.
+      order = W.order f
+      strict = IS.fromList order
+      strictDouble (j, rep) = IS.member j strict && IR.eqRuntimeRep rep IR.RepDouble
+      indexed = L.zip (L.range 0 (L.length params - 1)) reps
+      -- Keep intervening lets pending across independent reads. On a
+      -- miss bindLet must be exactly the ordinary lowering choice. Do not
+      -- move a binding across a branch or a demand for its value.
+      bindRaw sc (n, kind, rhs, _) = do
+        place <- case kind of
+          IR.RepDouble -> evaluateDouble ctx sc rhs >>= (\d -> result (UnboxedDouble d))
+          _ -> do
+            v <- evaluate ctx sc rhs
+            result (Bound v True)
+        result (addBinding sc n place)
+      plan env pending term =
+        let proof = loopScalar ctx True env
+            flush sc = L.foldM bindRaw sc (L.reverse pending)
+            at sc a i = do
+              base <- evaluate ctx sc a
+              ix <- evaluate ctx sc i
+              k <- E.indexValue base ix
+              result (base, k)
+         in case term of
+              IR.CLet n rep rhs rest -> do
+                let kind = case rep of
+                      IR.RepDouble -> IR.RepDouble
+                      _ -> IR.RepBool
+                if valid env n && (IR.eqRuntimeRep rep IR.RepPtr || IR.eqRuntimeRep kind rep) && proof kind rhs then Just () else Nothing
+                plan (IM.insert (nameId n) kind env) ((n, kind, rhs, rest) : pending) rest
+              _ -> case IR.applications term of
+                (IR.CPrim PIfThenElse, [c, y, n]) -> do
+                  if proof IR.RepBool c then Just () else Nothing
+                  (left, yes) <- plan env [] y
+                  (right, no) <- plan env [] n
+                  if (left || right) && L.not (L.null pending) then Nothing else Just ()
+                  Just
+                    ( left || right,
+                      \loop cold sc -> do
+                        local <- flush sc
+                        t <- label
+                        e <- label
+                        (passed, failed) <- testBranches ctx local t e c
+                        begin t []
+                        yes loop cold passed
+                        begin e []
+                        no loop cold failed
+                    )
+                (IR.CPrim PIOBind, [IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) a) i, IR.CLam n IR.RepDouble rest]) -> do
+                  if valid env n && declaredRep ctx n IR.RepDouble && checkedSlot env IR.RepPtr a && proof IR.RepInt i then Just () else Nothing
+                  let used = Core.freeCoreIds IS.empty IS.empty i
+                      independent (v, _, _, body) = L.not (IS.member (nameId v) used) && undemandedLet analyze v body
+                  if L.all independent pending && IS.member (nameId name) (Core.freeCoreIds IS.empty IS.empty rest) then Just () else Nothing
+                  (_, next) <- plan (IM.insert (nameId n) IR.RepDouble env) pending rest
+                  Just
+                    ( True,
+                      \loop cold sc -> do
+                        (base, k) <- at sc a i
+                        addr <- E.cell base k False
+                        d <- load LF64 addr 0
+                        ok <- compareValue LF64 LFOEq d d
+                        fast <- label
+                        slow <- label
+                        branch ok fast slow
+                        begin slow []
+                        v <- boxDouble d
+                        boxed <- rebox sc
+                        restored <- L.foldM (\local (key, _, rhs, _) -> bindLet ctx local key rhs) boxed (L.reverse pending)
+                        lower ctx (addLocal restored n v True) (DirectResult cold) rest
+                        begin fast []
+                        next loop cold (addBinding sc n (UnboxedDouble d))
+                    )
+                (IR.CPrim PWriteDoubleArray, [a, i, rhs]) ->
+                  if checkedSlot env IR.RepPtr a && proof IR.RepInt i && proof IR.RepDouble rhs
+                    then
+                      Just
+                        ( False,
+                          \_ _ sc -> do
+                            local <- flush sc
+                            (base, k) <- at local a i
+                            d <- evaluateDouble ctx local rhs
+                            addr <- E.cell base k False
+                            emit (LStore LF64 d addr 0)
+                            finish Return (LImm 12)
+                        )
+                    else Nothing
+                (IR.CPrim PIOReturn, [v]) ->
+                  if proof IR.RepInt v || proof IR.RepBool v
+                    then Just (False, \_ _ sc -> flush sc >>= (\local -> evaluate ctx local v >>= finish Return))
+                    else Nothing
+                (IR.CVar self, args) ->
+                  if nameId self == nameId name && L.length args == L.length reps && L.and (L.zipWith (checkedSlot env) reps args)
+                    then Just (False, \loop _ sc -> flush sc >>= (\local -> loopArgs ctx local f reps args >>= jump loop))
+                    else Nothing
+                _ -> Nothing
+      -- Only Double parameters and prior reads can be raw here. Restore
+      -- the parameter proofs from the ordinary worker, not from the fact
+      -- that we now hold a value. Reads alone add fresh WHNF proofs.
+      rebox (Scope values targets) = do
+        let one (k, binding) = case binding of
+              UnboxedDouble d -> do
+                v <- boxDouble d
+                result (k, Bound v (L.not (IM.member k initial)))
+              _ -> result (k, binding)
+        bound <- L.mapM one (IM.toList values)
+        result (Scope (IM.fromList bound) targets)
+      header k ts = do
+        rs <- L.mapM (\_ -> fresh) ts
+        begin k (L.zip rs ts)
+        result (L.map LReg rs)
+      enter (reads, body) args = do
+        loop <- label
+        jump loop args
+        vs <- header loop types
+        let bind sc (p, (rep, v)) = case rep of
+              IR.RepDouble -> addBinding sc p (UnboxedDouble v)
+              IR.RepPtr -> sc
+              _ -> if reads then sc else addLocal sc p v True
+            local = L.foldlStrict bind (localScope params vs order) (L.zip params (L.zip reps vs))
+        if reads
+          then do
+            slow <- label
+            let cold = BoxedLoop name slow reps
+            body loop cold local
+            boxed <- header slow (L.replicate (L.length params) LGc)
+            lower ctx (localScope params boxed order) (DirectResult cold) root
+          else body loop Return local
+   in if L.null (A.captures f)
+        && IM.size initial
+        == L.length params
+        && L.any (IR.eqRuntimeRep IR.RepDouble) reps
+        && Core.remainingCoreSize 384 root
+        >= 0
+        && IS.member (nameId name) (Core.freeCoreIds IS.empty IS.empty root)
+        then do
+          body <- plan initial [] root
+          if L.fst body && L.any strictDouble indexed
+            then Nothing
+            else Just (Job (loopSymbol name) types (enter body))
+        else Nothing
+
+-- Enter only from an executing worker, at an IO bind (never an escaping
+-- action or a tail call). A small ANF producer may supply shared arithmetic
+-- across the bind spine. Every other use, including implicit captures,
+-- disqualifies the run. The guard is before the first effect.
+loopProducer :: Context -> Scope -> IR.CoreExpr -> Maybe (Build Supply ())
+loopProducer ctx@(Context _ excluded _ _ _ entry _ (UnitInfo roots analyze _ _ _ _ reps)) outer@(Scope locals _) root =
+  let ids = Core.freeCoreIds IS.empty IS.empty root
+      external k place = case place of
+        Bound _ _ -> IS.member k ids && IR.eqRuntimeRep (IM.findWithDefault IR.RepPtr k reps) IR.RepInt
+        _ -> False
+      inputs = IM.filterWithKey external locals
+      clean env expr = L.all (\n -> L.not (IM.member (nameId n) env)) (captureNames ctx expr)
+      freshLocal env n = L.not (IM.member (nameId n) roots || IM.member (nameId n) env || IM.member (nameId n) locals || IS.member (nameId n) excluded || skipLet ctx n)
+      solve env term =
+        let proof = loopScalar ctx True (IM.union env (IM.map (\_ -> IR.RepInt) inputs))
+            slot rep arg = case rep of
+              IR.RepPtr -> case arg of
+                IR.CVar n -> IM.member (nameId n) locals && L.not (IM.member (nameId n) env)
+                _ -> False
+              _ -> proof rep arg
+            launch n args v body = do
+              (arity, mode) <- IM.lookup (nameId n) (ioModes ctx)
+              f <- worker ctx n
+              let layout = loopReps ctx f
+              case mode of
+                Core.DirectIOVal -> if freshLocal env v && arity == L.length args && arity == L.length layout && L.and (L.zipWith slot layout args) && clean env body then Just () else Nothing
+                _ -> Nothing
+              job <- doubleLoop ctx n f layout
+              Just
+                ( \scalarScope sc -> do
+                    let target = loopSymbol n
+                    shareEntry target job []
+                    vs <- loopArgs ctx (scalarScope sc) f layout args
+                    value <- call LGc (LSymbol target) (L.zip (L.map loopType layout) vs)
+                    lower ctx (addLocal sc v value False) (DirectResult Return) body
+                )
+         in case term of
+              IR.CLet n IR.RepDouble rhs rest -> do
+                if freshLocal env n && declaredRep ctx n IR.RepDouble && proof IR.RepDouble rhs && undemandedLet analyze n rest then Just () else Nothing
+                next <- solve (IM.insert (nameId n) IR.RepDouble env) rest
+                Just
+                  ( \scalarScope sc -> do
+                      arg <- doubleOperandWith True ctx (scalarScope sc) rhs
+                      case arg of
+                        ScalarDouble d _ -> next scalarScope (addBinding sc n (UnboxedDouble d))
+                        BoxedOperand v -> unboxDouble v >>= (\d -> next scalarScope (addBinding sc n (UnboxedDouble d)))
+                  )
+              IR.CLet n _ rhs rest -> do
+                if freshLocal env n && clean env rhs && undemandedLet analyze n rest then Just () else Nothing
+                next <- solve env rest
+                Just (\scalarScope sc -> bindLet ctx sc n rhs >>= next scalarScope)
+              _ -> case IR.applications term of
+                (IR.CPrim PIfThenElse, [c, y, n]) -> do
+                  if clean env c then Just () else Nothing
+                  yes <- solve env y
+                  no <- solve env n
+                  Just
+                    ( \scalarScope sc -> do
+                        t <- label
+                        e <- label
+                        (passed, failed) <- testBranches ctx sc t e c
+                        begin t []
+                        yes scalarScope passed
+                        begin e []
+                        no scalarScope failed
+                    )
+                (IR.CPrim PIOBind, [act, IR.CLam v _ body]) -> case IR.applications act of
+                  (IR.CVar n, args) -> launch n args v body
+                  _ -> do
+                    if directIO ctx act && clean env act && freshLocal env v then Just () else Nothing
+                    next <- solve env body
+                    Just
+                      ( \scalarScope sc -> do
+                          x <- valueIn DirectResult ctx sc act
+                          next scalarScope (addLocal sc v x (CG.ioActionProducesWhnf act))
+                      )
+                _ -> Nothing
+      guard slow seen (k, place) = do
+        raw <- operand place
+        v <- runtime "mlf_peek" [raw]
+        bits <- cast LGc LI64 v
+        -- Low bit one proves a small Int. Null, thunks, other WHNFs and
+        -- boxed wide Ints all take the original path without a payload load.
+        small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+        ok <- label
+        branch small ok slow
+        begin ok []
+        result (IM.insert k (Bound v True) seen)
+      -- Peek proves scalar inputs only. Publishing that fact to an
+      -- ordinary let, condition or continuation can eliminate a force
+      -- in a later callback and change the selected NaN payload.
+      guarded run = case IM.toList inputs of
+        [] -> run (\sc -> sc) outer
+        xs -> do
+          slow <- label
+          seen <- L.foldM (guard slow) IM.empty xs
+          let scalarScope (Scope values targets) = Scope (IM.union seen values) targets
+          run scalarScope outer
+          begin slow []
+          lower ctx outer (DirectResult Return) root
+      consider =
+        if Core.remainingCoreSize 384 root >= 0
+          then do
+            run <- solve IM.empty root
+            Just (guarded run)
+          else Nothing
+   in case entry of
+        FusedEntry _ -> case root of
+          IR.CLet _ IR.RepDouble _ _ -> consider
+          IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp _ _)) _ -> consider
+          _ -> Nothing
+        _ -> Nothing
 
 -- Only the executing entry may consume a straight-line run. All array
 -- operands and the final transfer come from outside the run. The only
@@ -2049,7 +2416,16 @@ ioDescriptor ctx scope term returns = do
       enter args = case args of
         [env, _] -> do
           saved <- readEnv True (L.length names) env
-          lower ctx (localScope names saved strict) mode term
+          -- This callback is fresh and only runs when the action executes.
+          -- The first invocation of a loop can arrive here before the
+          -- recursive caller reaches its direct worker.
+          let local = localScope names saved strict
+              ordinary = lower ctx local mode term
+          if returns
+            then case loopProducer ctx local term of
+              Just emitLoop -> emitLoop
+              Nothing -> ordinary
+            else ordinary
         _ -> failure "invalid IO callback signature"
   code <- freshName "mlf.io.entry."
   enqueue (Job code [LPtr, LGc] enter)
@@ -2623,7 +2999,10 @@ data DoubleFrame
   | DoubleFromBits
 
 doubleOperand :: Context -> Scope -> IR.CoreExpr -> Build Supply DoubleOperand
-doubleOperand ctx scope@(Scope locals _) term =
+doubleOperand = doubleOperandWith False
+
+doubleOperandWith :: Bool -> Context -> Scope -> IR.CoreExpr -> Build Supply DoubleOperand
+doubleOperandWith readyInts ctx scope@(Scope locals _) term =
   let integer arg = case arg of
         IR.CInt _ -> True
         IR.CVar n -> isUnboxedLocalInt scope arg || declaredRep ctx n IR.RepInt
@@ -2665,7 +3044,7 @@ doubleOperand ctx scope@(Scope locals _) term =
                   Nothing -> ordinary
                 (IR.CPrim PSqrtDouble, [a]) -> enter (DoubleSqrt : stack) a
                 (IR.CPrim PIntToDouble, [IR.CApp (IR.CPrim PDoubleToBits) a]) -> enter (DoubleFromBits : stack) a
-                (IR.CPrim PIntToDouble, [a]) -> evaluate ctx scope a >>= fromInt stack (integer a)
+                (IR.CPrim PIntToDouble, [a]) -> evaluate ctx scope a >>= fromInt stack (readyInts || integer a)
                 (IR.CVar callee, args) -> case directDoubleWorker ctx callee args of
                   Just (f, entry) -> do
                     actual <- preparePrivateArgs ctx scope f entry args
@@ -2767,6 +3146,15 @@ testBranches ctx scope yes no expr =
 
 lower :: Context -> Scope -> Exit -> IR.CoreExpr -> Build Supply ()
 lower ctx scope dest term =
+  let ordinary = lowerOrdinary ctx scope dest term
+   in case dest of
+        DirectWorker -> case loopProducer ctx scope term of
+          Just emitLoop -> emitLoop
+          Nothing -> ordinary
+        _ -> ordinary
+
+lowerOrdinary :: Context -> Scope -> Exit -> IR.CoreExpr -> Build Supply ()
+lowerOrdinary ctx scope dest term =
   let wantDouble = case dest of
         ReturnDouble -> True
         ContinueDouble _ -> True
@@ -3029,7 +3417,14 @@ declarationsWithPromoted promoted ctx@(Context fs _ _ _ (NativeBindings _ factor
                   else ordinary
               Nothing -> ordinary
             ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withPrivate else withPrivate
-            stEntry = M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) ioEntry
+            loopEntry = case (entry, IM.lookup (nameId n) modes) of
+              (FusedEntry _, Just (_, Core.DirectIOVal)) ->
+                let reps = loopReps ctx f
+                 in if L.null (A.captures f) && L.any (IR.eqRuntimeRep IR.RepDouble) reps
+                      then M.insert compareString (loopSymbol n) (R.Signature (L.map loopType reps) [LGc]) ioEntry
+                      else ioEntry
+              _ -> ioEntry
+            stEntry = M.insert compareString (stateSymbol n) (R.Signature (LI64 : args) [LGc]) loopEntry
          in case stateProduct ctx f of
               Nothing -> stEntry
               Just shape -> M.insert compareString (statePartsSymbol n) (R.Signature (LI64 : args) (W.returnTypesOf shape)) stEntry
