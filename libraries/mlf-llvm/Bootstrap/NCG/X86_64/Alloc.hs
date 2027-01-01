@@ -49,6 +49,8 @@ module Bootstrap.NCG.X86_64.Alloc
     SiteGraph (..),
     SiteBack (..),
     callSiteLiveThrough,
+    fpBlock,
+    loopBlock,
     preserved,
     general,
     simd,
@@ -71,6 +73,7 @@ where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.Defer (FPBlock (..), LoopBlock (..))
 import Bootstrap.NCG.LinearScan
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
@@ -269,7 +272,7 @@ touch position uses (Checked intervals valid) reg = case virtualId reg of
      in case IM.lookup v intervals of
           Nothing -> add (Interval position position (floating reg) uses 0) valid
           Just (Interval start _ fp count hints) ->
-            add (Interval start position fp (count + uses) hints) (valid && fp == floating reg)
+            add (Interval start position fp (L.min 1073741823 (count + uses)) hints) (valid && fp == floating reg)
 
 expose :: IntSet -> IntSet -> X64Reg -> IntSet
 expose defined live r = case virtualId r of
@@ -403,6 +406,33 @@ analyze cc (MachineFunction _ _ params _ body) =
 ranges :: CallingConv -> MachineFunction -> Ranges
 ranges cc fn = case analyze cc fn of
   Analysis live _ _ _ _ -> live
+
+fpBlock :: MachineBlock -> FPBlock
+fpBlock (MachineBlock b body edges) =
+  let exits i = case i of
+        Return _ -> True
+        Tail _ _ -> True
+        _ -> False
+      self i = case i of
+        FCmp True _ (VFloat x) (VFloat y) -> x == y
+        _ -> False
+      name i = case i of
+        Call _ (Symbol sym) _ -> Just sym
+        Call _ _ _ -> Just ""
+        _ -> Nothing
+      reads i = L.mapMaybe virtualId (L.fst (operands i))
+   in FPBlock b edges (L.any exits body) (L.any self body) (L.mapMaybe name body) (L.concatMap reads body)
+
+loopBlock :: MachineBlock -> LoopBlock
+loopBlock (MachineBlock b body edges) =
+  let ids = L.mapMaybe (\r -> if floating r then virtualId r else Nothing)
+      refs ins = case operands ins of
+        (reads, writes) -> (ids reads, ids writes)
+      copies = case (body, edges) of
+        ([op@(Parallel _), Native (XJmp target)], [dest]) ->
+          if target == dest then Just (IS.fromList (L.snd (refs op))) else Nothing
+        _ -> Nothing
+   in LoopBlock b edges copies (L.map refs body)
 
 -- Per-call-site live-through sets derived directly from true CFG live-out.
 -- Walks each call-containing block backwards, killing writes before adding
@@ -613,7 +643,7 @@ assignHomeHinted cc (Crossings acrossCall acrossDiv acrossRcx) copyHint state pa
                   let gp = general cc
                       noDiv = if IS.member v acrossDiv then without gp divMask else gp
                    in if IS.member v acrossRcx then without noDiv rcxMask else noDiv
-     in assignIntervalHinted pres allowed copyHint state pair
+     in assignIntervalHinted pres 0 allowed copyHint state pair
 
 assignHome :: CallingConv -> Crossings -> Assignment -> Entry -> Assignment
 assignHome cc crossings state pair = assignHomeHinted cc crossings 0 state pair
@@ -625,12 +655,12 @@ allocateRanges :: CallingConv -> Ranges -> Allocation
 allocateRanges cc live@(Ranges _ crossings) = allocateOrdered cc (orderIntervals live) crossings
 
 initialAssignment :: CallingConv -> Assignment
-initialAssignment cc = Assignment [] NoSpills 0 (Bank (general cc) []) (Bank (simd cc) [])
+initialAssignment cc = Assignment [] NoSpills 0 0 (Bank (general cc) []) (Bank (simd cc) [])
 
 allocateOrdered :: CallingConv -> Ordered -> Crossings -> Allocation
 allocateOrdered cc (Ordered low high sorted) crossings =
   case L.foldlStrict (assignHome cc crossings) (initialAssignment cc) sorted of
-    Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+    Assignment changes spills saved savedFP _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved savedFP
 
 data DenseAllocCtx s = DenseAllocCtx !CallingConv !Crossings !Int !Int !(Int -> Int) (STArray s Int)
 
@@ -686,7 +716,7 @@ denseAllocLoop ctx@(DenseAllocCtx cc crossings low high getPeer assigned) state 
           let packed = if v >= low && v < high then getPeer (v - low) else 0
               bankOffset = if fp then 17 else 1
               step copyHint =
-                let next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                let next@(Assignment changes _ _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
                  in seq
                       next
                       ( if v >= low && v < high
@@ -703,13 +733,13 @@ denseVolatileLoop ctx@(DenseAllocCtx cc crossings low high getPeer assigned) sta
   seq
     state
     ( case state of
-        Assignment _ NoSpills 0 _ _ -> case entries of
+        Assignment _ NoSpills 0 0 _ _ -> case entries of
           [] -> stReturn (Just state)
           entry@(Entry v (Interval _ _ fp _ _)) : more ->
             let packed = if v >= low && v < high then getPeer (v - low) else 0
                 bankOffset = if fp then 17 else 1
                 step copyHint =
-                  let next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                  let next@(Assignment changes _ _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
                    in seq
                         next
                         ( if v >= low && v < high
@@ -760,7 +790,7 @@ allocateOrderedWithPeers cc ordered@(Ordered low high sorted) crossings peers = 
               ( \assigned ->
                   stBind
                     (denseAllocLoop (DenseAllocCtx cc crossings low high getPeer assigned) (initialAssignment cc) sorted)
-                    (\(Assignment changes spills saved _ _) -> stReturn (Allocation (homeTable low high changes) (spillCount spills) saved))
+                    (\(Assignment changes spills saved savedFP _ _) -> stReturn (Allocation (homeTable low high changes) (spillCount spills) saved savedFP))
               )
           )
       else allocateOrdered cc ordered crossings
@@ -772,12 +802,12 @@ allocateOrderedWithPeers cc ordered@(Ordered low high sorted) crossings peers = 
                 assigned
                 ( case entries of
                     [] -> case state of
-                      Assignment changes spills saved _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved
+                      Assignment changes spills saved savedFP _ _ -> Allocation (homeTable low high changes) (spillCount spills) saved savedFP
                     entry@(Entry v (Interval _ _ fp _ _)) : more ->
                       let copyHint = case IM.lookup v peerMap of
                             Nothing -> 0
                             Just ps -> sparseCopyHint (if fp then 17 else 1) assigned ps
-                          next@(Assignment changes _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
+                          next@(Assignment changes _ _ _ _ _) = assignHomeHinted cc crossings copyHint state entry
                           assigned1 = recordSparseHome v changes assigned
                        in seq next (seq assigned1 (go next assigned1 more))
                 )
@@ -791,8 +821,8 @@ tryVolatile :: CallingConv -> Ordered -> Crossings -> Maybe Allocation
 tryVolatile cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
   let relaxed = Crossings IS.empty acrossDiv acrossRcx
       go state entries = case state of
-        Assignment changes NoSpills 0 _ _ -> case entries of
-          [] -> Just (Allocation (homeTable low high changes) 0 0)
+        Assignment changes NoSpills 0 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0 0)
           item : more -> go (assignHome cc relaxed state item) more
         _ -> Nothing
    in go (initialAssignment cc) sorted
@@ -813,7 +843,7 @@ tryVolatileWithPeers cc ordered@(Ordered low high sorted) crossings@(Crossings _
                           (denseVolatileLoop (DenseAllocCtx cc relaxed low high getPeer assigned) (initialAssignment cc) sorted)
                           ( \res -> case res of
                               Nothing -> stReturn Nothing
-                              Just (Assignment changes _ _ _ _) -> stReturn (Just (Allocation (homeTable low high changes) 0 0))
+                              Just (Assignment changes _ _ _ _ _) -> stReturn (Just (Allocation (homeTable low high changes) 0 0 0))
                           )
                     )
                 )
@@ -825,13 +855,13 @@ tryVolatileWithPeers cc ordered@(Ordered low high sorted) crossings@(Crossings _
                   ( seq
                       assigned
                       ( case state of
-                          Assignment changes NoSpills 0 _ _ -> case entries of
-                            [] -> Just (Allocation (homeTable low high changes) 0 0)
+                          Assignment changes NoSpills 0 0 _ _ -> case entries of
+                            [] -> Just (Allocation (homeTable low high changes) 0 0 0)
                             entry@(Entry v (Interval _ _ fp _ _)) : more ->
                               let copyHint = case IM.lookup v peerMap of
                                     Nothing -> 0
                                     Just ps -> sparseCopyHint (if fp then 17 else 1) assigned ps
-                                  next@(Assignment ch _ _ _ _) = assignHomeHinted cc relaxed copyHint state entry
+                                  next@(Assignment ch _ _ _ _ _) = assignHomeHinted cc relaxed copyHint state entry
                                   assigned1 = recordSparseHome v ch assigned
                                in seq next (seq assigned1 (go next assigned1 more))
                           _ -> Nothing
@@ -843,8 +873,8 @@ tryVolatileUnbiased :: CallingConv -> Ordered -> Crossings -> Maybe Allocation
 tryVolatileUnbiased cc (Ordered low high sorted) (Crossings _ acrossDiv acrossRcx) =
   let relaxed = Crossings IS.empty acrossDiv acrossRcx
       go state entries = case state of
-        Assignment changes NoSpills 0 _ _ -> case entries of
-          [] -> Just (Allocation (homeTable low high changes) 0 0)
+        Assignment changes NoSpills 0 0 _ _ -> case entries of
+          [] -> Just (Allocation (homeTable low high changes) 0 0 0)
           Entry v (Interval s e fp c _) : more ->
             go (assignHome cc relaxed state (Entry v (Interval s e fp c 0))) more
         _ -> Nothing

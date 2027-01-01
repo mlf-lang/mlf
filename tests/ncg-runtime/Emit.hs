@@ -411,7 +411,7 @@ verifySysVRbpGcAssigned :: String -> X86.Assigned -> Either String ()
 verifySysVRbpGcAssigned name assigned =
   if eqString name "fixture_rbp_gc_normal"
     then case assigned of
-      X86.Assigned _ (X86.Plan (X86Alloc.Allocation normHomes normSlots normSaved) (X86Frame.Frame _ _ _ _ _ _ hasFP) _ normTrans) ->
+      X86.Assigned _ (X86.Plan (X86Alloc.Allocation normHomes normSlots normSaved _) (X86Frame.Frame _ _ _ _ _ _ hasFP _) _ normTrans) ->
         let normOk = case X86Alloc.lookupReg 2 normHomes of
               Just (X86Alloc.GP 5) ->
                 normSlots
@@ -427,9 +427,9 @@ verifySysVRbpGcAssigned name assigned =
     else
       if eqString name "fixture_rbp_gc_cold_frame"
         then case assigned of
-          X86.Assigned _ (X86.Plan (X86Alloc.Allocation _ coldSlots coldSaved) coldNorm _ coldTrans) ->
+          X86.Assigned _ (X86.Plan (X86Alloc.Allocation _ coldSlots coldSaved _) coldNorm _ coldTrans) ->
             let coldOk = case IM.lookup 1 coldTrans of
-                  Just [X86Frame.Frame _ regs _ _ _ _ hasFP] ->
+                  Just [X86Frame.Frame _ regs _ _ _ _ hasFP _] ->
                     coldSlots
                       == 0
                       && coldSaved

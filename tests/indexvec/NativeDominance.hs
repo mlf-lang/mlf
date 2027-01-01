@@ -814,7 +814,7 @@ prB3e1Checks = do
         -- Arm64 Darwin & Linux AAPCS64
         am <- expectRight (lbl ++ " arm64 select") (ASelect.selectFunction fn)
         forM_ [("DarwinArm64", AFrame.DarwinArm64ABI), ("LinuxAAPCS64", AFrame.LinuxAAPCS64)] $ \(abiLbl, abi) -> do
-          Arm64.Assigned _ (Arm64.Plan (AAlloc.Allocation _ aSlots aSaved) aFrame _ aTrans) <-
+          Arm64.Assigned _ (Arm64.Plan (AAlloc.Allocation _ aSlots aSaved _) aFrame _ aTrans) <-
             expectRight (lbl ++ " " ++ abiLbl ++ " assign") (Arm64.assignMachineWith abi (AVerify.StrictReturns (const T.Nothing)) am)
           checkCond (lbl ++ " " ++ abiLbl ++ " slots==0") (aSlots == 0)
           checkCond (lbl ++ " " ++ abiLbl ++ " saved==0") (aSaved == 0)
@@ -822,7 +822,7 @@ prB3e1Checks = do
           checkCond (lbl ++ " " ++ abiLbl ++ " no deferred frames") (M.null aTrans)
         -- Linux SysV64
         xm <- expectRight (lbl ++ " x64 select") (XSelect.selectFunction fn)
-        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ xSlots xSaved) xFrame _ xTrans) <-
+        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ xSlots xSaved _) xFrame _ xTrans) <-
           expectRight (lbl ++ " SysV64 assign") (X86.assignMachineWith X64.ABISysV64 (XVerify.StrictReturns (const T.Nothing)) xm)
         checkCond (lbl ++ " SysV64 slots==0") (xSlots == 0)
         checkCond (lbl ++ " SysV64 saved==0") (xSaved == 0)
@@ -832,7 +832,7 @@ prB3e1Checks = do
         checkCond (lbl ++ " SysV64 0 XPush") (not (any (\i -> case i of X64.XPush _ -> True; _ -> False) xCode))
         checkCond (lbl ++ " SysV64 0 XPop") (not (any (\i -> case i of X64.XPop _ -> True; _ -> False) xCode))
         -- Win64 honest check: mlf.apply.2 is 0-frame/0-saved; string helpers have 0 stack spill slots
-        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved) wFrame _ wTrans) <-
+        X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved _) wFrame _ wTrans) <-
           expectRight (lbl ++ " Win64 assign") (X86.assignMachineWith X64.ABIWin64 (XVerify.StrictReturns (const T.Nothing)) xm)
         checkCond (lbl ++ " Win64 slots==0") (wSlots == 0)
         checkCond (lbl ++ " Win64 no deferred frames") (M.null wTrans)
@@ -1744,7 +1744,7 @@ prB3e3CaseAndHelperChecks = do
     checkCond "mlf.compare.string emits LI32 4B tail load" (hasLoad32 cmpFn)
     forM_ [("mlf.compare.string", cmpFn, 72 :: Int64, 24 :: Int64), ("mlf.eq.string", eqFn, 8, 8)] $ \(nm, fn, expSaved, expFrame) -> do
       xm <- expectRight (nm ++ " Win64 select") (XSelect.selectFunction fn)
-      X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved) wFrame _ wTrans) <-
+      X86.Assigned _ (X86.Plan (XAlloc.Allocation _ wSlots wSaved _) wFrame _ wTrans) <-
         expectRight (nm ++ " Win64 assign") (X86.assignMachineWith X64.ABIWin64 (XVerify.StrictReturns (const T.Nothing)) xm)
       checkCond (nm ++ " Win64 0 spill slots") (wSlots == 0)
       checkCond (nm ++ " Win64 exact baseline savedMask") (wSaved == expSaved)

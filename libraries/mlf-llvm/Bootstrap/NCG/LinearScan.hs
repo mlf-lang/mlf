@@ -14,6 +14,15 @@ module Bootstrap.NCG.LinearScan
     lookupReg,
     foldRegs,
     Allocation (..),
+    FPSaves (..),
+    emptyFP,
+    callBase,
+    fpLimit,
+    callMasks,
+    fpMask,
+    fpCrossings,
+    hotCrossings,
+    coldFPMasks,
     Interval (..),
     bit,
     without,
@@ -93,8 +102,64 @@ foldRegs step initial regs = case regs of
               Just x -> let next = step state v x in seq next (loop (v + 1) next)
      in loop low initial
 
--- (homes, spillSlots, calleeSavedGPMask)
-data Allocation = Allocation !(Registers Home) !Int !Int
+-- (homes, spillSlots, calleeSavedGPMask, calleeSavedFPMask)
+data Allocation = Allocation !(Registers Home) !Int !Int !Int
+
+-- The first mask lives for the whole frame (callee saves, or one
+-- transient call). Normal calls reuse the space immediately above it.
+-- Store masks in machine call order, independent of final block layout.
+data FPSaves = FPSaves !Int !Int !(IntMap [Int])
+
+emptyFP :: FPSaves
+emptyFP = FPSaves 0 0 IM.empty
+
+callBase :: FPSaves -> Int
+callBase (FPSaves off saved _) = off + 8 * popCountInt saved
+
+callMasks :: FPSaves -> Int -> [Int]
+callMasks (FPSaves _ _ sites) label = IM.findWithDefault [] label sites
+
+fpLimit :: FPSaves -> Int
+fpLimit fp@(FPSaves _ _ sites) =
+  let peak n (_, masks) = L.foldlStrict (\m mask -> L.max m (popCountInt mask)) n masks
+   in callBase fp + 8 * L.foldlStrict peak 0 (IM.toList sites)
+
+fpMask :: Registers Home -> Int -> IntSet -> Int
+fpMask homes pres live =
+  let add mask v = case lookupReg v homes of
+        Just (FP r) -> orInt mask (bit r)
+        _ -> mask
+   in without (L.foldlStrict add 0 (IS.toList live)) pres
+
+-- Preserve full CFG liveness for GC, deferred calls and GP allocation.
+-- Project out only FP values that never cross a hot site.
+fpCrossings :: Ordered -> IntSet -> IntSet
+fpCrossings (Ordered _ _ entries) across =
+  let collect acc (Entry v (Interval _ _ fp _ _)) =
+        if fp && IS.member v across then IS.insert v acc else acc
+   in if IS.null across then IS.empty else L.foldlStrict collect IS.empty entries
+
+hotCrossings :: IntSet -> IntSet -> IntMap [IntSet] -> IntMap [Bool] -> IntSet
+hotCrossings across fp sites cold =
+  let visit hot (label, lives) =
+        let go acc xs flags = case (xs, flags) of
+              ([], _) -> acc
+              (through : rest, True : more) -> go acc rest more
+              (through : rest, False : more) ->
+                let next = IS.union through acc
+                 in seq next (go next rest more)
+              _ -> across
+         in go hot lives (IM.findWithDefault [] label cold)
+   in L.foldlStrict visit (IS.difference across fp) (IM.toList sites)
+
+-- Omit all-zero blocks. Inside each retained block keep even zero masks
+-- to bind the remaining saves to exact Call ordinals.
+coldFPMasks :: Int -> Allocation -> IntMap [IntSet] -> IntMap [Int]
+coldFPMasks pres (Allocation homes _ _ _) sites =
+  let block acc (b, lives) =
+        let masks = L.map (fpMask homes pres) lives
+         in if L.any (\m -> m /= 0) masks then IM.insert b masks acc else acc
+   in L.foldlStrict block IM.empty (IM.toList sites)
 
 -- Closed interval [start, end], floating flag, use count, soft ABI hint mask.
 data Interval = Interval !Int !Int !Bool !Int !Int
@@ -119,7 +184,7 @@ stretch pos intervals v =
 data Active = Active !Int !Int !Int !Int !Int
 
 -- Active entries are ordered by increasing end point. A bank has at most
--- 24 entries and is usually very small.
+-- 28 entries and is usually very small.
 data Bank = Bank !Int [Active]
 
 expire :: Int -> Bank -> Bank
@@ -250,19 +315,21 @@ acquireSpill scanStart targetStart targetEnd spills = case spills of
 
 data Entry = Entry !Int !Interval
 
-data Assignment = Assignment [(Int, Home)] !Spills !Int !Bank !Bank
+data Assignment = Assignment [(Int, Home)] !Spills !Int !Int !Bank !Bank
 
 -- Monomorphic linear-scan assignment step shared across Arm64 and X86_64.
--- Prefers volatile GP registers before callee-saved registers when available.
-assignInterval :: Int -> Int -> Assignment -> Entry -> Assignment
-assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pair of
+-- Prefers volatile registers in each bank before callee-saved registers when available.
+assignInterval :: Int -> Int -> Int -> Assignment -> Entry -> Assignment
+assignInterval presGP presFP allowed (Assignment homes spills savedGP savedFP gp fp) pair = case pair of
   Entry v (Interval start end floatingPoint count hints) ->
-    let bank = expire start (if floatingPoint then fp else gp)
+    let pres = if floatingPoint then presFP else presGP
+        saved = if floatingPoint then savedFP else savedGP
+        bank = expire start (if floatingPoint then fp else gp)
         update allocated sp mask next =
-          if floatingPoint then Assignment allocated sp mask gp next else Assignment allocated sp mask next fp
+          if floatingPoint then Assignment allocated sp savedGP mask gp next else Assignment allocated sp mask savedFP next fp
         place allocated sp free active r =
           let home = if floatingPoint then FP r else GP r
-              isSaved = L.not floatingPoint && andInt (bit r) pres /= 0
+              isSaved = andInt (bit r) pres /= 0
               mask = if isSaved then orInt saved (bit r) else saved
               next = Bank (without free (bit r)) (activate (Active start end v r count) active)
            in update ((v, home) : allocated) sp mask next
@@ -270,7 +337,7 @@ assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pa
           Bank free active ->
             let available = andInt allowed free
                 volatileAvail = without available pres
-                pool = if L.not floatingPoint && volatileAvail /= 0 then volatileAvail else available
+                pool = if volatileAvail /= 0 then volatileAvail else available
                 preferred = andInt pool hints
              in if available /= 0
                   then place homes spills free active (countTrailingZerosInt (if preferred == 0 then pool else preferred))
@@ -290,17 +357,19 @@ assignInterval pres allowed (Assignment homes spills saved gp fp) pair = case pa
 --   hints bits 16..31 : secondary ABI hints (call/tail args, return values)
 --   copyHint          : dynamic bitmask of already-assigned copy/2-addr peer registers
 -- Prefers volatile matches in `pool` first; when no volatile hint hits and a
--- GP copy peer sits in an already-saved free callee-saved register, reuses it
+-- copy peer sits in an already-saved free callee-saved register, reuses it
 -- at zero extra prologue/epilogue cost (and leaves `saved == 0` scans unchanged).
-assignIntervalHinted :: Int -> Int -> Int -> Assignment -> Entry -> Assignment
-assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp) pair = case pair of
+assignIntervalHinted :: Int -> Int -> Int -> Int -> Assignment -> Entry -> Assignment
+assignIntervalHinted presGP presFP allowed copyHint (Assignment homes spills savedGP savedFP gp fp) pair = case pair of
   Entry v (Interval start end floatingPoint count hints) ->
-    let bank = expire start (if floatingPoint then fp else gp)
+    let pres = if floatingPoint then presFP else presGP
+        saved = if floatingPoint then savedFP else savedGP
+        bank = expire start (if floatingPoint then fp else gp)
         update allocated sp mask next =
-          if floatingPoint then Assignment allocated sp mask gp next else Assignment allocated sp mask next fp
+          if floatingPoint then Assignment allocated sp savedGP mask gp next else Assignment allocated sp mask savedFP next fp
         place allocated sp free active r =
           let home = if floatingPoint then FP r else GP r
-              isSaved = L.not floatingPoint && andInt (bit r) pres /= 0
+              isSaved = andInt (bit r) pres /= 0
               mask = if isSaved then orInt saved (bit r) else saved
               next = Bank (without free (bit r)) (activate (Active start end v r count) active)
            in update ((v, home) : allocated) sp mask next
@@ -308,13 +377,13 @@ assignIntervalHinted pres allowed copyHint (Assignment homes spills saved gp fp)
           Bank free active ->
             let available = andInt allowed free
                 volatileAvail = without available pres
-                pool = if L.not floatingPoint && volatileAvail /= 0 then volatileAvail else available
+                pool = if volatileAvail /= 0 then volatileAvail else available
                 primary = andInt pool (andInt hints 65535)
                 secondary = andInt pool (unsignedShiftRInt hints 16)
                 copy = andInt pool copyHint
                 both = andInt copy secondary
                 savedCopy =
-                  if L.not floatingPoint && saved /= 0
+                  if saved /= 0
                     then andInt (andInt available saved) copyHint
                     else 0
                 chosen =
@@ -805,11 +874,10 @@ touchTable (Table low high cells) pos use preferred v isFP =
                                               stBind
                                                 (readSTArray cells (slot + 1))
                                                 ( \word1 ->
-                                                    if use /= 0 && unsignedShiftRInt word1 32 > 1073741823 - use
-                                                      then stReturn False
-                                                      else
-                                                        let nextW1 = orInt (word1 + shiftLInt use 32) preferred
-                                                         in seq nextW1 (stBind (writeSTArray cells (slot + 1) nextW1) (\_ -> stReturn True))
+                                                    let count = unsignedShiftRInt word1 32
+                                                        add = L.min use (1073741823 - count)
+                                                        nextW1 = orInt (word1 + shiftLInt add 32) preferred
+                                                     in seq nextW1 (stBind (writeSTArray cells (slot + 1) nextW1) (\_ -> stReturn True))
                                                 )
                                       )
                                   )

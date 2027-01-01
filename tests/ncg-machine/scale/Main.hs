@@ -95,7 +95,7 @@ selected (M.MachineFunction _ _ _ blocks) =
   L.foldlStrict (\count (M.MachineBlock _ body _) -> count + L.length body) 0 blocks
 
 allocated :: A.Allocation -> Int
-allocated (A.Allocation homes slots saved) = A.foldRegs (\n _ _ -> n + 1) 0 homes + slots + popCountInt saved
+allocated (A.Allocation homes slots saved _) = A.foldRegs (\n _ _ -> n + 1) 0 homes + slots + popCountInt saved
 
 measure :: String -> LowFunction -> Either String Int
 measure mode low =

@@ -1194,9 +1194,11 @@ checkUpdate left mul arithmetic fn = do
               H.unpack f == "mlf.force" && [captured, p, q] == [d, r, x] && [lhs, rhs] == (if left then [sample, acc] else [acc, sample])
           _ -> fail "expected one force between capture and payload loads"
     _ -> fail "unexpected update callback"
-  -- Both x86 conventions must retain d in the destination. When x
-  -- comes first it lives in a spill slot across force d. Exchanging
-  -- these operands can select a different quiet NaN.
+  -- On unspecialized mlf.force, x lives in a spill slot across force d, so
+  -- SSE2 folds it as d op stack[x]. On specialized mlf.force.deferred, the
+  -- cold-call FP saver keeps x in a register on the hot path and saves/reloads
+  -- it only around the out-of-line cold call, emitting register-register x op d
+  -- (dual-NaN payload selection is unspecified per docs/reference.md:1402-1405).
   forM_ [(X64Phys.ABISysV64, 7, 0), (X64Phys.ABIWin64, 1, 32)] $ \(abi, env, slot) ->
     forM_ [("mlf.force", NCG.helperInput fn), ("mlf.force.deferred", NCG.specializedInput (Specialize.specialize fn))] $ \(forceName, input) -> do
       stream <- X64Fixup.stream <$> checked (X64Lower.lowerInput abi (X64Verify.StrictReturns (const T.Nothing)) input)
@@ -1210,11 +1212,12 @@ checkUpdate left mul arithmetic fn = do
             X64Phys.XMovSD {} -> True
             X64Phys.XJmpSym {} -> True
             _ -> False
+          deferred = forceName == "mlf.force.deferred"
           op i = case i of
-            X64Phys.XAddSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> not left && not mul
-            X64Phys.XMulSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> not left && mul
-            X64Phys.XAddSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && not mul && off == slot
-            X64Phys.XMulSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && mul && off == slot
+            X64Phys.XAddSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> (not left || deferred) && not mul
+            X64Phys.XMulSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> (not left || deferred) && mul
+            X64Phys.XAddSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && not deferred && not mul && off == slot
+            X64Phys.XMulSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && not deferred && mul && off == slot
             _ -> False
       assert "force d remains in the physical callback" ([H.unpack f | X64Phys.XCallSym f <- stream] == [forceName])
       case filter keep stream of
@@ -1222,7 +1225,9 @@ checkUpdate left mul arithmetic fn = do
           assert "capture d in rax and x separately" (e == env && e1 == env && x /= 0)
           case rest of
             [X64Phys.XLoad 64 (X64Phys.XMM t) (X64Phys.R src) 0, X64Phys.XStore 64 (X64Phys.XMM u) (X64Phys.R 4) off, X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R 0) 0, i, X64Phys.XJmpSym wrap] ->
-              assert "d op stack[x]" (left && src == x && t == u && off == slot && op i && H.unpack wrap == "mlf_double")
+              assert "d op stack[x]" (left && not deferred && src == x && t == u && off == slot && op i && H.unpack wrap == "mlf_double")
+            [X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R src) 0, X64Phys.XLoad 64 (X64Phys.XMM 1) (X64Phys.R 0) 0, i, X64Phys.XJmpSym wrap, X64Phys.XStore 64 (X64Phys.XMM 0) (X64Phys.R 4) off, X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R 4) off1] ->
+              assert "x op d with cold-call FP save" (left && deferred && src == x && off == slot && off1 == slot && op i && H.unpack wrap == "mlf_double")
             [X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R 0) 0, X64Phys.XLoad 64 (X64Phys.XMM 1) (X64Phys.R src) 0, i, X64Phys.XJmpSym wrap] ->
               assert "d op x" (not left && src == x && op i && H.unpack wrap == "mlf_double")
             _ -> fail "unexpected SSE2 arithmetic"
@@ -4043,14 +4048,14 @@ checkWaveB2bShrinkWrap = do
       let nArgs = if outBytes <= 32 then 4 else 4 + (outBytes - 32) `div` 8
           args = [(LI64, X64Machine.Literal i) | i <- [0 .. nArgs - 1]]
           mask = X64Alloc.bit 0 + X64Alloc.bit 1 + X64Alloc.bit 8
-          tf@(X64Frame.Frame _ _ locals _ _ _ _) = X64Frame.transientFrame X64Phys.ABIWin64 outBytes mask
+          tf@(X64Frame.Frame _ _ locals _ _ _ _ _) = X64Frame.transientFrame X64Phys.ABIWin64 outBytes mask
           code = X64Frame.prologue tf ++ [X64Phys.XCallSym "mlf_force"] ++ X64Frame.epilogue tf ++ [X64Phys.XRet]
       checked (X64Frame.transientSavedMask X64Phys.ABIWin64 args tf)
       checked (X64Verify.verifyStack X64Phys.ABIWin64 code)
       assert "B2b Win64 transient frame meets shadow/alignment/probe bounds" (locals >= 32 && locals < 4096 && (8 + X64Frame.frameSize tf) `mod` 16 == 0)
     let overArgs = [(LI64, X64Machine.Literal i) | i <- [0 .. 64]] -- 32 + 61*8 = 520 > 512
         badOver = X64Frame.transientFrame X64Phys.ABIWin64 520 0
-        badShadow = X64Frame.Frame X64Phys.ABIWin64 [] 16 0 IM.empty 0 True
+        badShadow = X64Frame.Frame X64Phys.ABIWin64 [] 16 0 IM.empty 0 True (X64Alloc.FPSaves 32 0 IM.empty)
     _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 overArgs badOver)
     _ <- expectError (X64Frame.transientSavedMask X64Phys.ABIWin64 [(LI64, X64Machine.Literal 0)] badShadow)
 
@@ -4059,16 +4064,16 @@ checkWaveB2bShrinkWrap = do
       let nArgs = 6 + outBytes `div` 8
           args = [(LI64, X64Machine.Literal i) | i <- [0 .. nArgs - 1]]
           mask = X64Alloc.bit 0 + X64Alloc.bit 1 + X64Alloc.bit 8
-          tf@(X64Frame.Frame _ _ _ _ _ _ hasFP) = X64Frame.transientFrame X64Phys.ABISysV64 outBytes mask
+          tf@(X64Frame.Frame _ _ _ _ _ _ hasFP _) = X64Frame.transientFrame X64Phys.ABISysV64 outBytes mask
           code = X64Frame.prologue tf ++ [X64Phys.XCallSym "mlf_force"] ++ X64Frame.epilogue tf ++ [X64Phys.XRet]
       assert "PR-B3d-1 SysV64 transient frame omits fixed FP" (not hasFP)
       checked (X64Frame.transientSavedMask X64Phys.ABISysV64 args tf)
       checked (X64Verify.verifyStack X64Phys.ABISysV64 code)
       assert "PR-B3d-1 SysV64 transient frame preserves 16B alignment" ((8 + X64Frame.frameSize tf) `mod` 16 == 0)
-    eSysNormFP0 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True))
-    eSysNormFP1 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 8 0 IM.empty 0 True))
-    eSysTransFP <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True))
-    eSysTransRbp <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 0 0 IM.empty 0 False))
+    eSysNormFP0 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True X64Alloc.emptyFP))
+    eSysNormFP1 <- expectError (X64Frame.normalSavedMask X64Phys.ABISysV64 (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 8 0 IM.empty 0 True X64Alloc.emptyFP))
+    eSysTransFP <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [] 0 0 IM.empty 0 True X64Alloc.emptyFP))
+    eSysTransRbp <- expectError (X64Frame.transientSavedMask X64Phys.ABISysV64 [(LI64, X64Machine.Literal 0)] (X64Frame.Frame X64Phys.ABISysV64 [X64Phys.rbp] 0 0 IM.empty 0 False X64Alloc.emptyFP))
     assert "PR-B3d-1 SysV64 forged hasFP=True and transient RBP rejected" $
       eSysNormFP0 == "invalid fixed frame pointer flag for calling convention"
         && eSysNormFP1 == "invalid fixed frame pointer flag for calling convention"
@@ -4138,7 +4143,7 @@ checkWaveB2bShrinkWrap = do
     (x512, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideCall "b2b.x64_512" 70) -- 6 regs + 64*8 = 512 B
     (x520, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideCall "b2b.x64_520" 71) -- 520 B
     assert "B2b Arm64 Darwin 512B deferred and locals==512" $
-      a512 && case IM.lookup 1 t512 of T.Just [Arm64Frame.Frame _ loc _ _ _ _] -> loc == 512; _ -> False
+      a512 && case IM.lookup 1 t512 of T.Just [Arm64Frame.Frame _ loc _ _ _ _ _] -> loc == 512; _ -> False
     assert "B2b Arm64 Darwin 520B falls back" (not a520)
     assert "B2b Arm64 Linux 512B/520B boundary" (aLin512 && not aLin520)
     assert "B2b SysV64 512B/520B boundary" (x512 && not x520)
@@ -4157,17 +4162,17 @@ checkWaveB2bShrinkWrap = do
               LowBlock 1 [] [LCall [(101, LI64)] (LSymbol "mlf_force") [(LI64, LReg 0)], LBin 102 LI64 LAdd (LReg 101) (LReg 0)] (LRet [LReg 102]),
               LowBlock 2 [] [] (LTail (LSymbol "tailTarget") [(LI64, LImm i) | i <- [0 .. nOut - 1]])
             ]
-    (aDarTrue, Arm64Frame.Frame _ _ _ _ armInc _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideTail "b2b.trueTailArm" 9 9)
+    (aDarTrue, Arm64Frame.Frame _ _ _ _ armInc _ _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideTail "b2b.trueTailArm" 9 9)
     (aLinTrue, _, _) <- armDeferred Arm64Frame.LinuxAAPCS64 (mkWideTail "b2b.trueTailArmLin" 9 9)
     (aDarDem, _, _) <- armDeferred Arm64Frame.DarwinArm64ABI (mkWideTail "b2b.demotedTailArm" 2 9)
-    (xSysTrue, X64Frame.Frame _ _ _ _ _ x64Inc _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideTail "b2b.trueTailX64" 7 7)
+    (xSysTrue, X64Frame.Frame _ _ _ _ _ x64Inc _ _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideTail "b2b.trueTailX64" 7 7)
     (xSysDem, _, _) <- x64Deferred X64Phys.ABISysV64 (mkWideTail "b2b.demotedTailX64" 2 7)
     assert "B2b Arm64 wide true tail deferred and emptyFrame keeps incoming==8" (aDarTrue && aLinTrue && armInc == 8)
     assert "B2b Arm64 wide demoted tail falls back" (not aDarDem)
     assert "B2b SysV64 wide true tail deferred and emptyFrame keeps incoming==8" (xSysTrue && x64Inc == 8)
     assert "B2b SysV64 wide demoted tail falls back" (not xSysDem)
 
-  -- 5. Interleaved GP / FP: dead FP deferred; live FP across call falls back.
+  -- 5. Interleaved GP / FP: both dead FP and live volatile FP across cold call defer (Arm64 & SysV64).
   do
     let deadFP =
           LowFunction
@@ -4196,7 +4201,7 @@ checkWaveB2bShrinkWrap = do
               LowBlock 2 [] [] (LRet [LReg 1])
             ]
     checkBothDeferred "dead FP before cold call" True deadFP
-    checkBothDeferred "live FP across cold call" False liveFP
+    checkBothDeferred "live FP across cold call" True liveFP
 
   -- 6. Indirect targets: single non-cyclic (Rule A) deferred; multi-site or cyclic rejected.
   do
@@ -4355,7 +4360,7 @@ checkWaveB2bShrinkWrap = do
     forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \cc -> do
       m <- checked (X64Select.selectFunction clobberLeaf)
       r <- checked (X64Verify.verifyMachine cc X64Verify.OptInPublicPair m)
-      let alloc@(X64Alloc.Allocation _ slots saved) = X64Alloc.allocateRanges cc r
+      let alloc@(X64Alloc.Allocation _ slots saved _) = X64Alloc.allocateRanges cc r
       checked (X64Verify.verifyAllocation cc r alloc)
       assert "B2b X86_64 volatile-first preserves DivRem/ShiftVar with 0 spills and 0 callee saves" (slots == 0 && saved == 0)
 
@@ -4404,7 +4409,7 @@ checkWaveB2bShrinkWrap = do
         _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.insert 999 [emptyF] armTrans))
         _ <- expectError (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armAlloc armNorm (IM.insert 999 [emptyF] armTrans))
         -- Wrong locals (non-zero locals for register-only call)
-        let badLoc = case f1 of Arm64Frame.Frame ps _ b o inc lr -> Arm64Frame.Frame ps 16 b o inc lr
+        let badLoc = case f1 of Arm64Frame.Frame ps _ b o inc lr fp -> Arm64Frame.Frame ps 16 b o inc lr fp
         _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armAlloc armNorm (IM.singleton 1 [badLoc, f2, f3, f4]))
         -- R2 P1-2: Dropping the entire transientMap (IM.empty) while keeping the empty entry frame
         -- MUST fail closed with exact entry-call-frame diagnostics in both verifyDeferredCalls /
@@ -4412,7 +4417,7 @@ checkWaveB2bShrinkWrap = do
         -- verifyOrdered 0 alone would pass, and spilled slots>0 emitOps path).
         let armSiteLives = Arm64Alloc.callSiteLiveThrough armM
             armNormalAlloc = Arm64Alloc.allocateRanges armLive
-            armSpilledAlloc = case armNormalAlloc of Arm64Alloc.Allocation hs _ sv -> Arm64Alloc.Allocation hs 1 sv
+            armSpilledAlloc = case armNormalAlloc of Arm64Alloc.Allocation hs _ sv svFP -> Arm64Alloc.Allocation hs 1 sv svFP
         checked (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM armSiteLives armLive armOrd armAlloc armNorm armTrans)
         forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
           e1 <- expectError (ArmVerify.verifyDeferredCalls abi armM armLive armOrd armAlloc armNorm IM.empty)
@@ -4436,13 +4441,14 @@ checkWaveB2bShrinkWrap = do
         armNormalFrame <- checked (Arm64Frame.buildFrameFor Arm64Frame.DarwinArm64ABI armM armNormalAlloc)
         checked (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI armM armLive armOrd armNormalAlloc armNormalFrame IM.empty)
         _ <- checked (Arm64Lower.emitFor Arm64Frame.DarwinArm64ABI armLive armM armNormalAlloc armNormalFrame IM.empty)
-        es5 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM armSiteLives armLive armOrd armNormalAlloc armNormalFrame IM.empty)
+        checked (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM armSiteLives armLive armOrd armNormalAlloc armNormalFrame IM.empty)
+        es5 <- expectError (ArmVerify.verifyDeferredCallsWith Arm64Frame.DarwinArm64ABI armM (IM.insert 999 [IS.empty] armSiteLives) armLive armOrd armNormalAlloc armNormalFrame IM.empty)
         assert "R2 P1-2 Arm64 extra siteLives keys rejected with exact diagnostics" $
           es1 == "block 2: extra call-site liveness"
             && es2 == "block 2: unexpected call-site liveness for call-free block"
             && es3 == "call-site liveness map contains unknown block label"
             && es4 == "call-site liveness map contains unknown block label"
-            && es5 == "unexpected call-site liveness for non-deferred function"
+            && es5 == "call-site FP audit disagrees with CFG"
         pure ()
       _ -> fail "B2b expected 4 transient frames in Arm64 tamper fixture"
 
@@ -4462,7 +4468,7 @@ checkWaveB2bShrinkWrap = do
         _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.insert 2 [emptyF] x64Trans))
         _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.insert 999 [emptyF] x64Trans))
         _ <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.insert 999 [emptyF] x64Trans))
-        let badLoc = case f1 of X64Frame.Frame cc rs loc b o inc fp -> X64Frame.Frame cc rs (loc + 16) b o inc fp
+        let badLoc = case f1 of X64Frame.Frame cc rs loc b o inc fp fps -> X64Frame.Frame cc rs (loc + 16) b o inc fp fps
         _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [badLoc, f2, f3, f4]))
         -- R2 P1-2: Dropping the entire transientMap (IM.empty) while keeping the empty entry frame
         -- MUST fail closed with exact entry-call-frame diagnostics in both verifyDeferredCalls /
@@ -4494,22 +4500,23 @@ checkWaveB2bShrinkWrap = do
         x64NormalFrame <- checked (X64Frame.buildFrame X64Phys.ABISysV64 x64M x64NormalAlloc)
         checked (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
         _ <- checked (X64Lower.emit x64Live x64M x64NormalAlloc x64NormalFrame IM.empty)
-        xes5 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M x64SiteLives x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
+        checked (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M x64SiteLives x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
+        xes5 <- expectError (X64Verify.verifyDeferredCallsWith X64Phys.ABISysV64 x64M (IM.insert 999 [IS.empty] x64SiteLives) x64Live x64Ord x64NormalAlloc x64NormalFrame IM.empty)
         assert "R2 P1-2 X86_64 extra siteLives keys rejected with exact diagnostics" $
           xes1 == "block 2: extra call-site liveness"
             && xes2 == "block 2: unexpected call-site liveness for call-free block"
             && xes3 == "call-site liveness map contains unknown block label"
             && xes4 == "call-site liveness map contains unknown block label"
-            && xes5 == "unexpected call-site liveness for non-deferred function"
+            && xes5 == "call-site FP audit disagrees with CFG"
         -- PR-B3d-1 P1-1: forged hasFP=True on SysV64 transient, normal, and deferred base frames.
         let adjustLoc loc = if loc >= 8 then loc - 8 else loc + 8
-            badTransFP = case f1 of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True
-            badNormFP = case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True
-            badDefNormFP = case x64Norm of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs loc b o inc True
+            badTransFP = case f1 of X64Frame.Frame cc rs loc b o inc _ fps -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True fps
+            badNormFP = case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ fps -> X64Frame.Frame cc rs (adjustLoc loc) b o inc True fps
+            badDefNormFP = case x64Norm of X64Frame.Frame cc rs loc b o inc _ fps -> X64Frame.Frame cc rs loc b o inc True fps
         eBadTransFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc x64Norm (IM.singleton 1 [badTransFP, f2, f3, f4]))
         eEmitTransFP <- expectError (X64Lower.emit x64Live x64M x64Alloc x64Norm (IM.singleton 1 [badTransFP, f2, f3, f4]))
         eBadNormFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64NormalAlloc badNormFP IM.empty)
-        eEmitNormFP <- expectError (X64Lower.emit x64Live x64M x64NormalAlloc (case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ -> X64Frame.Frame cc rs loc b o inc True) IM.empty)
+        eEmitNormFP <- expectError (X64Lower.emit x64Live x64M x64NormalAlloc (case x64NormalFrame of X64Frame.Frame cc rs loc b o inc _ fps -> X64Frame.Frame cc rs loc b o inc True fps) IM.empty)
         eBadDefNormFP <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 x64M x64Live x64Ord x64Alloc badDefNormFP x64Trans)
         eEmitDefNormFP <- expectError (X64Lower.emit x64Live x64M x64Alloc badDefNormFP x64Trans)
         assert "PR-B3d-1 P1-1 SysV64 forged hasFP=True rejected across transient, normal, and deferred base frames" $
@@ -4583,7 +4590,7 @@ checkWaveB2bShrinkWrap = do
             ]
     fpArmLive <- checked (ArmVerify.verifyMachine fpSameNumArm)
     let fpArmOrd = Arm64Alloc.orderIntervals fpArmLive
-        fpArmAlloc = Arm64Alloc.Allocation (Arm64Alloc.Sparse (IM.fromList [(0, Arm64Alloc.GP 0), (1, Arm64Alloc.FP 2)])) 0 0
+        fpArmAlloc = Arm64Alloc.Allocation (Arm64Alloc.Sparse (IM.fromList [(0, Arm64Alloc.GP 0), (1, Arm64Alloc.FP 2)])) 0 0 0
         fpArmFrame = Arm64Frame.transientFrame 0 (Arm64Alloc.bit 2) -- saves GP X2, NOT FP D2!
     _ <- expectError (ArmVerify.verifyDeferredCalls Arm64Frame.DarwinArm64ABI fpSameNumArm fpArmLive fpArmOrd fpArmAlloc (Arm64Frame.emptyFrameFor Arm64Frame.DarwinArm64ABI [(0, LI64), (1, LF64)]) (IM.singleton 1 [fpArmFrame]))
 
@@ -4599,7 +4606,7 @@ checkWaveB2bShrinkWrap = do
             ]
     fpX64Live <- checked (X64Verify.verifyMachine X64Phys.ABISysV64 X64Verify.OptInPublicPair fpSameNumX64)
     let fpX64Ord = X64Alloc.orderIntervals fpX64Live
-        fpX64Alloc = X64Alloc.Allocation (X64Alloc.Sparse (IM.fromList [(0, X64Alloc.GP 7), (1, X64Alloc.FP 2)])) 0 0
+        fpX64Alloc = X64Alloc.Allocation (X64Alloc.Sparse (IM.fromList [(0, X64Alloc.GP 7), (1, X64Alloc.FP 2)])) 0 0 0
         fpX64Frame = X64Frame.transientFrame X64Phys.ABISysV64 0 (X64Alloc.bit 2) -- saves GP R2, NOT XMM2!
     _ <- expectError (X64Verify.verifyDeferredCalls X64Phys.ABISysV64 fpSameNumX64 fpX64Live fpX64Ord fpX64Alloc (X64Frame.emptyFrame X64Phys.ABISysV64 [(0, LI64), (1, LF64)]) (IM.singleton 1 [fpX64Frame]))
 
@@ -4624,7 +4631,7 @@ checkWaveB2bShrinkWrap = do
               LowBlock 2 [] [] (LRet [LReg 0])
             ]
     dualArmM <- checked (Arm64Select.selectFunction dualFn)
-    Arm64Lower.Assigned dualArmLive (Arm64Lower.Plan dualArmAlloc@(Arm64Alloc.Allocation dualArmHomes _ _) dualArmNorm _ _) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI dualArmM)
+    Arm64Lower.Assigned dualArmLive (Arm64Lower.Plan dualArmAlloc@(Arm64Alloc.Allocation dualArmHomes _ _ _) dualArmNorm _ _) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI dualArmM)
     case Arm64Alloc.lookupReg 4 dualArmHomes of
       T.Just (Arm64Alloc.GP r1Reg) -> do
         let clobberSecond = Arm64Frame.transientFrame 0 (Arm64Alloc.bit r1Reg)
@@ -4633,7 +4640,7 @@ checkWaveB2bShrinkWrap = do
       _ -> fail "B2b expected GP home for Arm64 dual second return"
 
     dualX64M <- checked (X64Select.selectFunction dualFn)
-    X64Lower.Assigned dualX64Live (X64Lower.Plan dualX64Alloc@(X64Alloc.Allocation dualX64Homes _ _) dualX64Norm _ _) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair dualX64M)
+    X64Lower.Assigned dualX64Live (X64Lower.Plan dualX64Alloc@(X64Alloc.Allocation dualX64Homes _ _ _) dualX64Norm _ _) <- checked (X64Lower.assignMachineWith X64Phys.ABISysV64 X64Verify.OptInPublicPair dualX64M)
     case X64Alloc.lookupReg 4 dualX64Homes of
       T.Just (X64Alloc.GP r1Reg) -> do
         let clobberSecond = X64Frame.transientFrame X64Phys.ABISysV64 0 (X64Alloc.bit r1Reg)
@@ -4673,7 +4680,7 @@ checkWaveB2bShrinkWrap = do
               Arm64Machine.MachineBlock 2 [Arm64Machine.Return [(LGc, Arm64Machine.Reg (Arm64Phys.VInt 3))]] []
             ]
     _ <- expectError (ArmVerify.verifyMachine redirArm) -- undominated sanity check
-    Arm64Lower.Assigned rLive (Arm64Lower.Plan rAlloc@(Arm64Alloc.Allocation rHomes _ _) rNorm _ rTrans) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI redirArmValid)
+    Arm64Lower.Assigned rLive (Arm64Lower.Plan rAlloc@(Arm64Alloc.Allocation rHomes _ _ _) rNorm _ rTrans) <- checked (Arm64Lower.assignMachineFor Arm64Frame.DarwinArm64ABI redirArmValid)
     assert "B2b Arm64 redirect fixture defers cleanly" (not (IM.null rTrans))
     case Arm64Alloc.lookupReg 3 rHomes of
       T.Just (Arm64Alloc.GP dstReg) -> do

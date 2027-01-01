@@ -13,6 +13,14 @@ module Bootstrap.NCG.Defer
     bumpFallbackCallees,
     isColdRuntimeCallee,
     isBumpFallbackCallee,
+    FPBlock (..),
+    guardedBoxes,
+    coldFPSite,
+    fpPriorities,
+    LoopBlock (..),
+    loopFPOrder,
+    checkFPSite,
+    checkNormalFP,
     DeferKind (..),
     DeferEdge (..),
     DeferBlock (..),
@@ -42,6 +50,7 @@ where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.LinearScan (Entry (..), FPSaves (..), Home (..), Interval (..), Ordered (..), Registers, addPredEdge, bit, lookupReg, without)
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
@@ -110,6 +119,194 @@ isColdRuntimeCallee name = S.member compareString name coldRuntimeCallees
 
 isBumpFallbackCallee :: String -> Bool
 isBumpFallbackCallee name = S.member compareString name bumpFallbackCallees
+
+-- Label, successors, ordinary exit, FP self-test, direct call names
+-- (empty for indirect calls), and virtual reads. Only the priority
+-- pass demands the reads, and then only for cold blocks.
+data FPBlock = FPBlock !Int [Int] Bool Bool [String] [Int]
+
+coldFPSite :: IntSet -> Int -> String -> Bool
+coldFPSite guarded label name =
+  isColdRuntimeCallee name || isBumpFallbackCallee name || (eqString name "mlf_double" && IS.member label guarded)
+
+reachable :: IntMap [Int] -> [Int] -> IntSet
+reachable edges = go IS.empty
+  where
+    go seen todo = case todo of
+      [] -> seen
+      v : more ->
+        if IS.member v seen
+          then go seen more
+          else
+            let next = IS.insert v seen
+                work = L.foldlStrict (\xs x -> x : xs) more (IM.findWithDefault [] v edges)
+             in seq next (seq work (go next work))
+
+-- A bounds trap on the other edge is not a bypass. Delete every boxing
+-- block, then mark vertices that can still return, tail-call, or cycle.
+-- Each incoming edge must have a distinct, viable sibling at an FP guard.
+-- One SCC walk and two worklists, never a reachability query per site.
+data Guards = Guards !IntSet !IntSet
+
+guardedBoxes :: [FPBlock] -> IntSet
+guardedBoxes blocks = case blocks of
+  [] -> IS.empty
+  FPBlock first _ _ _ _ _ : _ ->
+    let boxes = IS.fromList (L.mapMaybe (\(FPBlock b _ _ _ calls _) -> if L.any (eqString "mlf_double") calls then Just b else Nothing) blocks)
+        keep v = L.not (IS.member v boxes)
+        fast = IM.fromList (L.map (\(FPBlock b edges _ _ _ _) -> (b, if keep b then L.filter keep edges else [])) blocks)
+        exits = L.mapMaybe (\(FPBlock b _ done _ _ _) -> if done && keep b then Just b else Nothing) blocks
+        reverseEdge acc (b, edges) = L.foldlStrict (addPredEdge b) acc edges
+        preds = L.foldlStrict reverseEdge IM.empty (IM.toList fast)
+        reached = reachable fast [first]
+        viable = case tarjanCyclic first fast of
+          TarjanResult _ loops -> reachable preds (L.append exits (IS.toList loops))
+        edge (Guards ok bad) (FPBlock b edges _ test _ _) =
+          let deny = Guards ok (insertAllInt bad edges)
+           in case edges of
+                [l, r] ->
+                  if l /= r && test && IS.member b reached && keep b
+                    then
+                      let mark acc v sibling = case acc of
+                            Guards yes no -> if IS.member sibling viable then Guards (IS.insert v yes) no else Guards yes (IS.insert v no)
+                       in mark (mark (Guards ok bad) l r) r l
+                    else deny
+                _ -> deny
+     in if IS.null boxes
+          then IS.empty
+          else case L.foldlStrict edge (Guards IS.empty (IS.singleton first)) blocks of
+            (Guards ok bad) -> IS.intersection boxes (IS.difference ok bad)
+
+-- Dense and sparse scans keep exact use counts for single-use rewrites.
+-- Only rescore the allocation order. A block reached exclusively through
+-- a cold site stays cold, while a hot rejoin is reached without that site.
+fpPriorities :: IntSet -> [FPBlock] -> Ordered -> Ordered
+fpPriorities guarded blocks order@(Ordered lo hi entries) = case blocks of
+  [] -> order
+  FPBlock first _ _ _ _ _ : _ ->
+    let cold (FPBlock b _ _ _ calls _) = L.any (coldFPSite guarded b) calls
+        graph = IM.fromList (L.map (\blk@(FPBlock b edges _ _ _ _) -> (b, if cold blk then [] else edges)) blocks)
+        hot = reachable graph [first]
+        readOne counts v =
+          let next = IM.findWithDefault 0 v counts + 1
+           in seq next (IM.insert v next counts)
+        tally counts blk@(FPBlock b _ _ _ _ reads) =
+          if cold blk || L.not (IS.member b hot) then L.foldlStrict readOne counts reads else counts
+        uses = L.foldlStrict tally IM.empty blocks
+        weight (Entry v (Interval start end fp count hints)) =
+          let warm = L.max 0 (count - IM.findWithDefault 0 v uses)
+              score = L.min 1073741823 (count + warm * 7)
+           in Entry v (Interval start end fp score hints)
+     in if IM.null uses then order else Ordered lo hi (L.map weight entries)
+
+-- A copy summary is present only for [Parallel, unconditional jump].
+data LoopBlock = LoopBlock !Int [Int] (Maybe IntSet) [([Int], [Int])]
+
+-- A single backedge ending in a parallel copy writes the *next*
+-- iteration's parameters. Do not keep the old FP values live up to
+-- that write. All other edges must go forward. Every FP destination
+-- is also defined by the entry copy, so they already conflict with
+-- one another and with everything live into the header. Copy sources
+-- die before the writes (including cycles, resolved by LowerMoves).
+-- Keep the original ranges for liveness, stack maps and single uses.
+loopFPOrder :: [LoopBlock] -> Ordered -> Ordered
+loopFPOrder blocks original@(Ordered lo hi entries) = case blocks of
+  LoopBlock entry [dest] (Just inputs) _ : LoopBlock header _ _ _ : _ ->
+    let find seen found rest = case rest of
+          [] -> found
+          LoopBlock b edges copies _ : more ->
+            let reached = IS.insert b seen
+             in seq
+                  reached
+                  ( if L.any (\e -> IS.member e reached) edges
+                      then case (found, copies, edges) of
+                        (Nothing, Just ds, [e]) ->
+                          if e == header && L.not (IS.null ds) && IS.isSubsetOf ds inputs
+                            then find reached (Just (b, ds)) more
+                            else Nothing
+                        _ -> Nothing
+                      else find reached found more
+                  )
+        shorten latch ds =
+          let mark pos acc v = if IS.member v ds then IM.insert v pos acc else acc
+              step skip (LoopEnds pos ends) (reads, writes) =
+                let a = L.foldlStrict (mark pos) ends reads
+                 in LoopEnds (pos + 2) (if skip then a else L.foldlStrict (mark (pos + 1)) a writes)
+              block (LoopEnds pos ends) (LoopBlock b _ _ body) = L.foldlStrict (step (b == latch)) (LoopEnds (pos + 1) ends) body
+              LoopEnds _ lastUse = L.foldlStrict block (LoopEnds 0 IM.empty) blocks
+              trim e@(Entry v (Interval start end fp count hints)) =
+                if fp && start == 2
+                  then case IM.lookup v lastUse of
+                    Just final -> if final > start && final < end then Entry v (Interval start final fp count hints) else e
+                    _ -> e
+                  else e
+           in Ordered lo hi (L.map trim entries)
+     in if entry == header || dest /= header || IS.null inputs
+          then original
+          else case find IS.empty Nothing blocks of
+            Just (b, ds) -> shorten b ds
+            _ -> original
+  _ -> original
+
+data LoopEnds = LoopEnds !Int !(IntMap Int)
+
+-- Independent verifier shared by the two machine checkers. Consume
+-- each saved bit exactly once, and check *all* receive destinations,
+-- including dead results and destinations of redirected parallel copies.
+checkFPSite :: Registers Home -> Int -> Int -> IntSet -> [Int] -> Either String ()
+checkFPSite homes saved mask through outputs =
+  let live bits v = case lookupReg v homes of
+        Just (FP n) ->
+          if andInt saved (bit n) /= 0
+            then Right bits
+            else
+              if andInt bits (bit n) == 0
+                then Left "call would destroy live FP value"
+                else Right (without bits (bit n))
+        _ -> Right bits
+      clash v = case lookupReg v homes of
+        Just (FP n) -> andInt mask (bit n) /= 0
+        _ -> False
+   in case L.foldEither live mask (IS.toList through) of
+        Left err -> Left err
+        Right leftover ->
+          if leftover /= 0
+            then Left "extra FP register in call save mask"
+            else
+              if L.any clash outputs
+                then Left "FP restore would clobber call result"
+                else Right ()
+
+-- The input pairs each original call with its actual receive destinations.
+-- A missing block in the sparse mask table means zero for *every* site.
+data FPSeen = FPSeen !Int !Int !IntSet
+
+checkNormalFP :: Registers Home -> FPSaves -> IntSet -> IntMap [IntSet] -> IntSet -> [(Int, [(String, [Int])])] -> Either String ()
+checkNormalFP homes (FPSaves _ saved masks) across lives guarded blocks =
+  let check (FPSeen n k seen) (b, calls) =
+        let present = IM.member b masks
+            go xs sets ms visited = case (xs, sets) of
+              ([], []) -> if L.null ms then Right (FPSeen (if present then n + 1 else n) (if L.null calls then k else k + 1) visited) else Left "extra FP call mask"
+              ((name, results) : rest, through : more) ->
+                let next m tailMasks =
+                      if m /= 0 && L.not (coldFPSite guarded b name)
+                        then Left "volatile FP save at hot call"
+                        else case checkFPSite homes saved m through results of
+                          Left err -> Left err
+                          Right () -> let nextSeen = IS.union through visited in seq nextSeen (go rest more tailMasks nextSeen)
+                 in case ms of
+                      [] -> if present then Left "missing FP call mask" else next 0 []
+                      m : rem -> next m rem
+              _ -> Left "call-site liveness mismatch"
+         in if present && L.null calls
+              then Left "FP saves in call-free block"
+              else go calls (IM.findWithDefault [] b lives) (IM.findWithDefault [] b masks) seen
+   in case L.foldEither check (FPSeen 0 0 IS.empty) blocks of
+        Left err -> Left err
+        Right (FPSeen n k seen) ->
+          if n /= IM.size masks || k /= IM.size lives || L.not (IS.isSubsetOf across seen && IS.isSubsetOf seen across)
+            then Left "call-site FP audit disagrees with CFG"
+            else Right ()
 
 data DeferKind = NoDefer | DeferSingle !Int | DeferMulti
 

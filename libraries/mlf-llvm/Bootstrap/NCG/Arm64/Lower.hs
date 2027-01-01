@@ -450,7 +450,7 @@ findArm64PairOffset target off pairs =
     )
 
 buildArm64CallSite :: ArmSiteBuildCtx -> Env -> Maybe Frame -> IntSet -> Either String SM.CallSiteDesc
-buildArm64CallSite (ArmSiteBuildCtx (SM.RootKinds gcRegs ptrRegs scalarRegs) normFrameBytes normSavedMask allocaRange) (Env _ (Allocation homes _ _) normFrame _) maybeTmp liveThrough =
+buildArm64CallSite (ArmSiteBuildCtx (SM.RootKinds gcRegs ptrRegs scalarRegs) normFrameBytes normSavedMask allocaRange) (Env _ (Allocation homes _ _ _) normFrame _) maybeTmp liveThrough =
   let step acc@(ArmSiteAccum gcMask ptrMask gcSlots ptrSlots) v =
         if v < 0
           then Left ("arm64 stackmap encountered synthetic negative virtual " ++ showInt v)
@@ -482,7 +482,7 @@ buildArm64CallSite (ArmSiteBuildCtx (SM.RootKinds gcRegs ptrRegs scalarRegs) nor
                                  in if isGc
                                       then Right (ArmSiteAccum (orInt gcMask m) ptrMask gcSlots ptrSlots)
                                       else Right (ArmSiteAccum gcMask (orInt ptrMask m) gcSlots ptrSlots)
-                      Just (Frame pairs locals _ _ _ _) ->
+                      Just (Frame pairs locals _ _ _ _ _) ->
                         let off = findArm64PairOffset phys locals pairs
                          in if off < 0
                               then Left ("arm64 stackmap live pointer GP " ++ showInt phys ++ " missing from transient frame")
@@ -548,20 +548,20 @@ taggedBranch env ranges ops acc = case ranges of
 
 data ArmEmitCtx = ArmEmitCtx !Env !(Maybe (Registers Home)) !Bool !Int !(Maybe ArmSiteBuildCtx) !(Maybe Ranges)
 
-data ArmEmitLoop = ArmEmitLoop [Frame] [IntSet] !Bool [SM.CallSiteDesc] [A64Inst]
+data ArmEmitLoop = ArmEmitLoop [Frame] [Int] [IntSet] !Bool [SM.CallSiteDesc] [A64Inst]
 
 -- 3-argument tail-recursive Arm64 block emitter (handles both spill-free
 -- resident fast path and spilling path cleanly, Win64 musttail safe).
 emitOpsFast :: ArmEmitCtx -> ArmEmitLoop -> [MachineInst] -> Either String ([A64Inst], Bool, [SM.CallSiteDesc])
-emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (ArmEmitLoop frames lives sawCall revSites acc) body =
+emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (ArmEmitLoop frames masks lives sawCall revSites acc) body =
   seq
     acc
     ( seq
         revSites
         ( case body of
             [] ->
-              if L.not (L.null frames)
-                then Left ("block " ++ showInt label ++ ": unused transient frame")
+              if L.not (L.null frames) || L.not (L.null masks)
+                then Left ("block " ++ showInt label ++ ": unused call frame or FP mask")
                 else case maybeSm of
                   Just _ ->
                     if L.null lives
@@ -569,32 +569,38 @@ emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (Ar
                       else Left ("block " ++ showInt label ++ ": unused call-site live-through set")
                   Nothing -> Right (acc, sawCall, revSites)
             first@(Native (ALSLI _ _ _)) : rest@(Native (AAdd _ _ _) : _ : more) -> case scaledAccess env ranges body of
-              Just op -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites (op : acc)) more
+              Just op -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites (op : acc)) more
               Nothing -> case emitInst env acc first of
                 Left msg -> Left msg
-                Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) rest
+                Right next -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites next) rest
             first@(Native (AUBFX _ _ 0 1)) : rest@(Native (ACmp _ _) : _) -> case taggedBranch env ranges body acc of
-              Just next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) []
+              Just next -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites next) []
               Nothing -> case emitInst env acc first of
                 Left msg -> Left msg
-                Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) rest
+                Right next -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites next) rest
             Native i : more -> case maybeHomes of
               Just homes -> case physicalInst homes (shape i) of
                 Left msg -> Left msg
-                Right op -> seq op (emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites (op : acc)) more)
+                Right op -> seq op (emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites (op : acc)) more)
               Nothing -> case emitInst env acc (Native i) of
                 Left msg -> Left msg
-                Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) more
+                Right next -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites next) more
             Call results target args : more ->
-              let recordSite maybeTmp restFrames nextAcc = case maybeSm of
-                    Nothing -> emitOpsFast ctx (ArmEmitLoop restFrames lives True revSites nextAcc) more
+              let mask = case masks of
+                    [] -> 0
+                    m : _ -> m
+                  remaining = case masks of
+                    [] -> []
+                    _ : ms -> ms
+                  recordSite maybeTmp restFrames nextAcc = case maybeSm of
+                    Nothing -> emitOpsFast ctx (ArmEmitLoop restFrames remaining lives True revSites nextAcc) more
                     Just smCtx -> case lives of
                       [] -> Left ("block " ++ showInt label ++ ": missing call-site live-through set")
                       through : moreLives -> case buildArm64CallSite smCtx env maybeTmp through of
                         Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
                         Right desc ->
                           let nextSites = seq desc (desc : revSites)
-                           in seq nextSites (emitOpsFast ctx (ArmEmitLoop restFrames moreLives True nextSites nextAcc) more)
+                           in seq nextSites (emitOpsFast ctx (ArmEmitLoop restFrames remaining moreLives True nextSites nextAcc) more)
                in if hasDeferred
                     then case frames of
                       [] -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
@@ -609,7 +615,9 @@ emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (Ar
                         if L.not (Verify.hasEntryCallFrame frame)
                           then Left ("block " ++ showInt label ++ ": non-deferred call requires an entry call frame")
                           else
-                            let code = invoke env False target args results
+                            let call = invoke env False target args results
+                                off = callBase (frameFP frame)
+                                code = if mask == 0 then call else L.append (fpAccess False off mask) (L.append call (fpAccess True off mask))
                                 nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
                              in seq nextAcc (recordSite Nothing frames nextAcc)
             Tail target args : more -> case env of
@@ -629,26 +637,26 @@ emitOpsFast ctx@(ArmEmitCtx env maybeHomes hasDeferred label maybeSm ranges) (Ar
                                   Just smCtx ->
                                     let desc = buildArm64DemotedTailSite smCtx
                                      in seq desc (desc : revSites)
-                             in seq nextAcc (seq nextSites (emitOpsFast ctx (ArmEmitLoop frames lives sawCall nextSites nextAcc) more))
+                             in seq nextAcc (seq nextSites (emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall nextSites nextAcc) more))
                   else
                     let code = invoke env True target args []
                         nextAcc = L.foldlStrict (\xs x -> x : xs) acc code
-                     in seq nextAcc (emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites nextAcc) more)
+                     in seq nextAcc (emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites nextAcc) more)
             inst : more -> case emitInst env acc inst of
               Left msg -> Left msg
-              Right next -> emitOpsFast ctx (ArmEmitLoop frames lives sawCall revSites next) more
+              Right next -> emitOpsFast ctx (ArmEmitLoop frames masks lives sawCall revSites next) more
         )
     )
 
 resident :: Env -> Registers Home -> Bool -> Int -> [Frame] -> Bool -> [A64Inst] -> [MachineInst] -> Either String ([A64Inst], Bool)
 resident env homes hasDeferred label frames sawCall acc body =
-  case emitOpsFast (ArmEmitCtx env (Just homes) hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
+  case emitOpsFast (ArmEmitCtx env (Just homes) hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] [] sawCall [] acc) body of
     Left err -> Left err
     Right (rev, saw, _) -> Right (rev, saw)
 
 emitOps :: Env -> Bool -> Int -> [Frame] -> Bool -> [A64Inst] -> [MachineInst] -> Either String ([A64Inst], Bool)
 emitOps env hasDeferred label frames sawCall acc body =
-  case emitOpsFast (ArmEmitCtx env Nothing hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] sawCall [] acc) body of
+  case emitOpsFast (ArmEmitCtx env Nothing hasDeferred label Nothing Nothing) (ArmEmitLoop frames [] [] sawCall [] acc) body of
     Left err -> Left err
     Right (rev, saw, _) -> Right (rev, saw)
 
@@ -659,13 +667,15 @@ emitBlockWith live env hasDeferred transientMap maybeSmMap (EmitState (Layout.Bl
   let start = ALabel label : acc
       ops = foldTests live body
       siteFrames = IM.findWithDefault [] label transientMap
+      masks = case env of
+        Env _ _ frame _ -> callMasks (frameFP frame) label
       maybeHomes = case env of
-        Env _ (Allocation homes 0 _) _ _ -> Just homes
+        Env _ (Allocation homes 0 _ _) _ _ -> Just homes
         _ -> Nothing
       (maybeSm, siteLives) = case maybeSmMap of
         Nothing -> (Nothing, [])
         Just (smCtx, livesMap) -> (Just smCtx, IM.findWithDefault [] label livesMap)
-   in case emitOpsFast (ArmEmitCtx env maybeHomes hasDeferred label maybeSm (Just live)) (ArmEmitLoop siteFrames siteLives False revSites start) ops of
+   in case emitOpsFast (ArmEmitCtx env maybeHomes hasDeferred label maybeSm (Just live)) (ArmEmitLoop siteFrames masks siteLives False revSites start) ops of
         Left err -> Left err
         Right (rev, sawCall, nextSites) ->
           if hasDeferred && L.not sawCall && IM.member label transientMap
@@ -929,7 +939,7 @@ hasArmCallSiteInBlocks variant frame blocks = case blocks of
       _ : rest -> hasCallInInsts rest
 
 emitCore :: Maybe SM.Input -> Arm64ABI -> Ranges -> MachineFunction -> Allocation -> Frame -> IntMap [Frame] -> Either String F.Positioned
-emitCore maybeLow variant live@(Ranges _ across) fn@(MachineFunction _ params _ blocks) alloc@(Allocation _ _ saved) frame@(Frame _ _ base offsets _ _) transientMap =
+emitCore maybeLow variant live@(Ranges _ across) fn@(MachineFunction _ params _ blocks) alloc@(Allocation _ _ saved _) frame@(Frame _ _ base offsets _ _ _) transientMap =
   let hasDeferred = L.not (IM.null transientMap)
       env = Env variant alloc frame Nothing
       start = L.reverse (L.append (prologue frame) (receive env params))
@@ -1159,31 +1169,44 @@ emptySiteLives blocks =
 planFunctionWithPeersFor :: Arm64ABI -> MachineFunction -> IntMap [Int] -> Ordered -> IntSet -> Peers -> Either String (Plan, IntMap [IntSet])
 planFunctionWithPeersFor variant fn@(MachineFunction _ params _ blocks) _ sorted across peers =
   let calls = callsIn fn
-      alloc = allocateOrderedWithPeers sorted across peers
-      normal = case buildPlannedFor variant calls fn alloc of
+      sites = callSiteLiveThrough fn
+      acrossFP = fpCrossings sorted across
+      summaries = L.map fpBlock blocks
+      guarded = guardedBoxes summaries
+      flags (FPBlock b _ _ _ names _) = (b, L.map (coldFPSite guarded b) names)
+      -- Apply block weights to both dense and graph orders, without
+      -- perturbing the raw counts used by single-use rewrites.
+      ranked = if IS.null across then sorted else fpPriorities guarded summaries sorted
+      allowed = if IS.null acrossFP then across else hotCrossings across acrossFP sites (IM.fromList (L.map flags summaries))
+      alloc = allocateOrderedWithPeers ranked allowed peers
+      lives = if IS.null acrossFP then IM.empty else sites
+      masks = coldFPMasks preservedFP alloc lives
+      normal = case buildPlannedFP masks variant calls fn alloc of
         Left err -> Left err
-        Right frame -> Right (Plan alloc frame 0 IM.empty, IM.empty)
+        Right frame -> Right (Plan alloc frame 0 IM.empty, lives)
+      volatile = if IS.null acrossFP then ranked else loopFPOrder (L.map loopBlock blocks) ranked
       attempt =
         if IS.null across
           then Just alloc
-          else case tryVolatileWithPeers sorted peers of
+          else case tryVolatileWithPeers volatile peers of
             Just ok -> Just ok
-            Nothing -> tryVolatileUnbiased sorted
+            Nothing -> tryVolatileUnbiased volatile
    in case deferKindFor variant fn of
         NoDefer -> normal
         kind -> case attempt of
-          Just candidate@(Allocation homes 0 0) ->
+          Just candidate@(Allocation homes 0 0 0) ->
             let siteLives =
                   if IS.null across
                     then emptySiteLives blocks
                     else case kind of
                       DeferSingle singleSite -> IM.singleton singleSite [across]
-                      _ -> callSiteLiveThrough fn
+                      _ -> sites
                 record mask v =
                   if mask < 0
                     then mask
                     else case lookupReg v homes of
                       Just (GP n) -> orInt mask (bit n)
+                      Just (FP _) -> mask
                       _ -> 0 - 1
                 buildBlock acc@(BuildPlanAcc fMap uMask ok) (MachineBlock label body _) =
                   if L.not ok
@@ -1206,7 +1229,7 @@ planFunctionWithPeersFor variant fn@(MachineFunction _ params _ blocks) _ sorted
                                            in if siteMask < 0
                                                 then BuildBlockFrames [] 0 False
                                                 else
-                                                  let tmp = transientFrame (argumentBytesFor variant args) siteMask
+                                                  let tmp = transientFrameFP (fpMask homes 0 through) (argumentBytesFor variant args) siteMask
                                                    in seq tmp (walk rest moreLives (tmp : revFrames) (orInt bMask siteMask))
                                       _ : rest -> walk rest lives revFrames bMask
                                   )

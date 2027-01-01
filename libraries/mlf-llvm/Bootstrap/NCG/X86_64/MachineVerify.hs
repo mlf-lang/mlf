@@ -12,6 +12,7 @@ module Bootstrap.NCG.X86_64.MachineVerify where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.Defer (checkFPSite, checkNormalFP, guardedBoxes, loopFPOrder)
 import Bootstrap.NCG.X86_64.Alloc
 import qualified Bootstrap.NCG.X86_64.Fixup as F
 import Bootstrap.NCG.X86_64.Frame
@@ -477,7 +478,7 @@ verifyAnalysis cc policy fn = case fn of
 -- R10/R11/XMM5 and non-volatile XMM6..15 on Win64), and fixed-register
 -- clobber avoidance (RAX:RDX for DivRem, RCX for ShiftVar/Bump).
 allocationKey :: CallingConv -> Int -> Allocation -> Crossings -> Int -> Bool -> Either String Int
-allocationKey cc savedAtCall (Allocation homes slots saved) (Crossings acrossCall acrossDiv acrossRcx) v fp =
+allocationKey cc savedAtCall (Allocation homes slots saved _) (Crossings acrossCall acrossDiv acrossRcx) v fp =
   let regBit n = if n >= 0 && n < 16 then bit n else 0
    in case lookupReg v homes of
         Nothing -> Left "missing register assignment"
@@ -513,20 +514,23 @@ verifyWithSaves cc savedAtCall live@(Ranges _ crossings) allocation =
   verifyOrdered cc savedAtCall (orderIntervals live) crossings allocation
 
 verifyOrdered :: CallingConv -> Int -> Ordered -> Crossings -> Allocation -> Either String ()
-verifyOrdered cc savedAtCall (Ordered _ _ ordered) crossings allocation@(Allocation _ slots _) =
-  if slots < 0 || slots > 8388608
-    then Left "invalid spill slot count"
+verifyOrdered cc savedAtCall (Ordered _ _ ordered) crossings allocation@(Allocation _ slots _ savedFP) =
+  if savedFP /= 0
+    then Left "X86_64 has no allocatable callee-saved FP registers"
     else
-      runST
-        ( stBind
-            (newSTArray (32 + slots) (0 - 1))
-            (\ends -> auditFast (AuditCtx cc ends savedAtCall crossings allocation) ordered)
-        )
+      if slots < 0 || slots > 8388608
+        then Left "invalid spill slot count"
+        else
+          runST
+            ( stBind
+                (newSTArray (32 + slots) (0 - 1))
+                (\ends -> auditFast (AuditCtx cc ends savedAtCall crossings allocation) ordered)
+            )
 
 data DeferredCheck = DeferredCheck !Int !IntSet !Int
 
 hasEntryCallFrame :: CallingConv -> Frame -> Bool
-hasEntryCallFrame cc frame@(Frame frameCC _ locals _ _ _ hasFP) =
+hasEntryCallFrame cc frame@(Frame frameCC _ locals _ _ _ hasFP _) =
   sameCallingConv frameCC cc
     && frameSize frame
     > 0
@@ -552,36 +556,92 @@ requiresEntryCallFrame frame =
 -- Independently audit per-call-site transient frames against true CFG liveness,
 -- actual saved GP registers inside each emitted Frame, call results (both
 -- single and dual return), tail calls, and full interval/clobber invariants.
+-- Match the copy chain that foldTests may redirect into the call.
+-- The result itself must also be safe when no redirection takes place.
+receiveIds :: Ranges -> [(Int, LowType)] -> [MachineInst] -> [Int]
+receiveIds (Ranges intervals _) results rest =
+  let follow ids v code = case code of
+        Parallel [(dst, Reg src)] : more -> case (virtualId dst, virtualId src) of
+          (Just d, Just s) ->
+            if v == s && floating dst && floating src
+              then case lookupReg v intervals of
+                Just (Interval _ _ True 1 _) -> follow (d : ids) d more
+                _ -> ids
+              else ids
+          _ -> ids
+        _ -> ids
+   in case results of
+        [(v, LF64)] -> follow [v] v rest
+        _ -> L.map L.fst results
+
+fpCalls :: Ranges -> MachineBlock -> (Int, [(String, [Int])])
+fpCalls live (MachineBlock b body _) =
+  let go acc code = case code of
+        [] -> L.reverse acc
+        Call results target _ : rest ->
+          let name = case target of
+                Symbol sym -> sym
+                _ -> ""
+           in go ((name, receiveIds live results rest) : acc) rest
+        _ : rest -> go acc rest
+   in (b, go [] body)
+
 verifyDeferredCalls :: CallingConv -> MachineFunction -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
 verifyDeferredCalls cc fn live sorted alloc normalFrame transientMap =
-  if IM.null transientMap
+  if IM.null transientMap && IM.null (case frameFP normalFrame of FPSaves _ _ masks -> masks) && IS.null (fpCrossings sorted (case live of Ranges _ (Crossings crossed _ _) -> crossed))
     then verifyDeferredCallsWith cc fn IM.empty live sorted alloc normalFrame transientMap
     else verifyDeferredCallsWith cc fn (callSiteLiveThrough fn) live sorted alloc normalFrame transientMap
 
 verifyDeferredCallsWith :: CallingConv -> MachineFunction -> IntMap [IntSet] -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
-verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Ranges _ crossings@(Crossings acrossCall _ _)) sorted alloc@(Allocation homes slots saved) normalFrame transientMap =
+verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives live@(Ranges _ crossings@(Crossings acrossCall divs shifts)) sorted alloc@(Allocation homes slots saved savedFP) normalFrame transientMap =
   if IM.null transientMap
     then
-      if L.not (IM.null siteLives)
-        then Left "unexpected call-site liveness for non-deferred function"
-        else
-          if L.not (hasEntryCallFrame cc normalFrame) && requiresEntryCallFrame normalFrame blocks
+      let fp@(FPSaves off savedOnEntry masks) = frameFP normalFrame
+          throughFP = fpCrossings sorted acrossCall
+          ordinary = IS.difference acrossCall throughFP
+          covered =
+            if IS.null throughFP && IM.null siteLives && IM.null masks
+              then Right ()
+              else checkNormalFP homes fp acrossCall siteLives (guardedBoxes (L.map fpBlock blocks)) (L.map (fpCalls live) blocks)
+          base = spillOffset normalFrame 0
+          object i = case i of
+            FrameIndex r bytes alignment -> case virtualId r of
+              Nothing -> False
+              Just v -> case frameOffset normalFrame v of
+                Nothing -> False
+                Just pos -> pos >= 0 && pos < base && alignment > 0 && remInt pos alignment == 0 && bytes >= 0 && L.max 1 bytes <= base - pos
+            _ -> True
+          checked i = case i of
+            Call _ _ args -> argumentBytes cc args <= base
+            Tail _ args -> canTail normalFrame args || argumentBytes cc args <= base
+            _ -> object i
+          objects = (savedFP == 0 && IM.null masks) || L.all (\(MachineBlock _ body _) -> L.all checked body) blocks
+          locals = frameSize normalFrame - savedBytes normalFrame
+          limit = L.foldlStrict (\best (_, ms) -> L.foldlStrict (\m mask -> L.max m (popCountInt mask)) best ms) 0 (IM.toList masks)
+          end = off + 8 * (popCountInt savedFP + limit)
+          layout = savedOnEntry == savedFP && base >= 0 && base <= locals && remInt base 8 == 0 && off == base + 8 * slots && end <= locals && locals <= 67108864 && objects && (frameSize normalFrame == 0 || remInt (8 + frameSize normalFrame) 16 == 0)
+       in if L.not (hasEntryCallFrame cc normalFrame) && requiresEntryCallFrame normalFrame blocks
             then Left "non-deferred call requires an entry call frame"
-            else case normalSavedMask cc normalFrame of
-              Left err -> Left err
-              Right frameMask ->
-                if frameMask /= saved
-                  then Left "normal frame saved registers disagree with allocation"
-                  else verifyOrdered cc 0 sorted crossings alloc
+            else
+              if L.not layout
+                then Left "invalid X86_64 FP save area"
+                else case normalSavedMask cc normalFrame of
+                  Left err -> Left err
+                  Right frameMask ->
+                    if frameMask /= saved
+                      then Left "normal frame saved registers disagree with allocation"
+                      else case covered of
+                        Left err -> Left err
+                        Right () -> verifyOrdered cc 0 sorted (Crossings ordinary divs shifts) alloc
     else
       let normalOk = case normalFrame of
-            Frame frameCC [] 0 0 offsets incoming False ->
-              sameCallingConv frameCC cc && IM.null offsets && incoming == incomingBytes cc params
+            Frame frameCC [] 0 0 offsets incoming False (FPSaves 0 0 masks) ->
+              IM.null masks && sameCallingConv frameCC cc && IM.null offsets && incoming == incomingBytes cc params
             _ -> False
           checkLive frameMask () v = case lookupReg v homes of
             Nothing -> Left "missing register assignment"
             Just (Spill _) -> Left "deferred function cannot have spill slots"
-            Just (FP _) -> Left "transient frame cannot preserve floating-point value across call"
+            Just (FP _) -> Right ()
             Just (GP n) ->
               if andInt (bit n) frameMask /= 0
                 then Right ()
@@ -594,7 +654,7 @@ verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Rang
               if andInt (bit n) frameMask /= 0
                 then Left "transient frame epilogue would clobber call result"
                 else Right ()
-       in if slots /= 0 || saved /= 0
+       in if slots /= 0 || saved /= 0 || savedFP /= 0
             then Left "deferred function must have zero spills and zero entry callee saves"
             else
               if L.not normalOk
@@ -639,19 +699,21 @@ verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Rang
                                                     case transientSavedMask cc args tmp of
                                                       Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
                                                       Right frameMask ->
-                                                        case L.foldEither (checkLive frameMask) () (IS.toList through) of
-                                                          Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
-                                                          Right () ->
-                                                            case L.foldEither (\() (r, _) -> checkResult frameMask () r) () results of
+                                                        let audit = case frameFP tmp of
+                                                              FPSaves _ mask _ -> checkFPSite homes 0 mask through (L.map L.fst results)
+                                                         in case L.bindEither audit (\() -> L.foldEither (checkLive frameMask) () (IS.toList through)) of
                                                               Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
                                                               Right () ->
-                                                                walk
-                                                                  rest
-                                                                  moreFrames
-                                                                  moreLives
-                                                                  True
-                                                                  (IS.union uThrough through)
-                                                                  (orInt uMask frameMask)
+                                                                case L.foldEither (\() (r, _) -> checkResult frameMask () r) () results of
+                                                                  Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                                  Right () ->
+                                                                    walk
+                                                                      rest
+                                                                      moreFrames
+                                                                      moreLives
+                                                                      True
+                                                                      (IS.union uThrough through)
+                                                                      (orInt uMask frameMask)
                                                   ([], _) -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
                                                   (_, []) -> Left ("block " ++ showInt label ++ ": missing call-site liveness")
                                             _ -> walk rest frames lives sawCall uThrough uMask
@@ -669,14 +731,17 @@ verifyDeferredCallsWith cc (MachineFunction _ _ params _ blocks) siteLives (Rang
                                   else
                                     if L.not (IS.isSubsetOf acrossCall unionThrough && IS.isSubsetOf unionThrough acrossCall)
                                       then Left "call-site liveness disagrees with interval crossings"
-                                      else verifyOrdered cc unionMask sorted crossings alloc
+                                      else
+                                        let throughFP = fpCrossings sorted acrossCall
+                                            auditOrder = if IS.null throughFP then sorted else loopFPOrder (L.map loopBlock blocks) sorted
+                                         in verifyOrdered cc unionMask auditOrder (Crossings (IS.difference acrossCall throughFP) divs shifts) alloc
 
 data AuditCtx s = AuditCtx !CallingConv (STArray s Int) !Int !Crossings !Allocation
 
 -- Unboxed key-or-error-code helper avoids allocating a `Right key` cell on
 -- every audited virtual register while keeping identical validation rules.
 allocationKeyCode :: CallingConv -> Int -> Allocation -> Crossings -> Int -> Bool -> Int
-allocationKeyCode cc savedAtCall (Allocation homes slots saved) (Crossings acrossCall acrossDiv acrossRcx) v fp =
+allocationKeyCode cc savedAtCall (Allocation homes slots saved _) (Crossings acrossCall acrossDiv acrossRcx) v fp =
   let regBit n = if n >= 0 && n < 16 then bit n else 0
    in case lookupReg v homes of
         Nothing -> 0 - 1

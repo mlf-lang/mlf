@@ -822,7 +822,7 @@ checkVolatileAllocation cc =
             ordered = Alloc.Ordered 0 count (L.map item ids)
          in case Alloc.tryVolatile cc ordered crossings of
               Nothing -> L.not expected
-              Just alloc@(Alloc.Allocation _ 0 0) ->
+              Just alloc@(Alloc.Allocation _ 0 0 0) ->
                 expected
                   && L.not (isLeft (Verify.verifyOrdered cc 0 ordered (Alloc.Crossings IS.empty clobbered clobbered) alloc))
               Just _ -> False
@@ -981,8 +981,8 @@ checkVerifyContracts =
       rangesCall = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) (Alloc.Crossings (IS.fromList [0]) IS.empty IS.empty)
       rangesPlain = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, iv)])) Alloc.emptyCrossings
       rangesFP = Alloc.Ranges (Alloc.Sparse (IM.fromList [(0, Alloc.Interval 0 10 True 2 0)])) Alloc.emptyCrossings
-      allocGP r saved = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP r)])) 0 saved
-      allocFP r = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.FP r)])) 0 0
+      allocGP r saved = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP r)])) 0 saved 0
+      allocFP r = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.FP r)])) 0 0 0
       clobberChecks =
         L.all
           isLeft
@@ -1043,7 +1043,7 @@ checkVerifyContracts =
             isLeft
             [ Frame.transientSavedMask ABISysV64 [] (Frame.transientFrame ABISysV64 0 (Alloc.bit 5)),
               Frame.transientSavedMask ABISysV64 [] (Frame.transientFrame ABISysV64 0 (Alloc.bit 3)),
-              Frame.transientSavedMask ABISysV64 [] (Frame.Frame ABISysV64 [] 8 0 IM.empty 0 True)
+              Frame.transientSavedMask ABISysV64 [] (Frame.Frame ABISysV64 [] 8 0 IM.empty 0 True Alloc.emptyFP)
             ]
           && L.not (isLeft (Verify.verifyStackSaved ABISysV64 (Alloc.bit 5) False [XPush rbp, XPop rbp, XRet]))
           && stackStream ABISysV64
@@ -1178,8 +1178,8 @@ checkVerifyContracts =
                       (5, Alloc.Spill 1)
                     ]
                 )
-            alloc = Alloc.Allocation homes 2 0
-            frame = Frame.Frame cc [] 48 32 IM.empty 0 True
+            alloc = Alloc.Allocation homes 2 0 0
+            frame = Frame.Frame cc [] 48 32 IM.empty 0 True Alloc.emptyFP
             env = Moves.Env cc alloc frame Nothing
             -- Simultaneous GP swap (0<->1), FP swap (2<->3), and Stack swap (4<->5).
             cycInsts =
@@ -1661,9 +1661,9 @@ checkPrB3d2Contracts =
         _ -> False
       mkEnv cc slots entries =
         let homes = Alloc.Sparse (IM.fromList entries)
-            alloc = Alloc.Allocation homes slots 0
+            alloc = Alloc.Allocation homes slots 0 0
             frameBytes = slots * 8 + (if remInt (slots * 8) 16 == 0 then 0 else 8)
-            frame = Frame.Frame cc [] frameBytes 0 IM.empty 0 False
+            frame = Frame.Frame cc [] frameBytes 0 IM.empty 0 False Alloc.emptyFP
          in (frame, Moves.Env cc alloc frame Nothing)
       validLower cc frame insts =
         L.not (isLeft (Verify.verifyPhysical cc (L.concat [Frame.prologue frame, insts, Frame.epilogue frame, [XRet]])))
@@ -1916,7 +1916,7 @@ checkPrB3d2Contracts =
               let denseMatch = isNothing (Dense.prepare cc strictPol mfn) == L.not expectDense
                in denseMatch && case Lower.assignMachineWith cc strictPol mfn of
                     Left _ -> False
-                    Right assigned@(Lower.Assigned live (Lower.Plan _ (Frame.Frame _ _ _ _ offsets _ _) _ _)) ->
+                    Right assigned@(Lower.Assigned live (Lower.Plan _ (Frame.Frame _ _ _ _ offsets _ _ _) _ _)) ->
                       let preservedOrigKey = IM.member 0 offsets && L.not (IM.member dstId offsets)
                           foldedPreserves = case Lower.foldTests live False body0 of
                             FrameIndex (VInt 0) 8 8 : Parallel [(VInt d, Reg (VInt 0))] : _ -> d == dstId
@@ -1928,7 +1928,7 @@ checkPrB3d2Contracts =
           && checkAllocaEdge ABIWin64 True 1 fnPrB3d2AllocaEdgeDense
           && checkAllocaEdge ABISysV64 False 1000000 fnPrB3d2AllocaEdgeSparse
           && checkAllocaEdge ABIWin64 False 1000000 fnPrB3d2AllocaEdgeSparse
-      frameExcludesResult resultHome (Frame.Frame _ savedRegs _ _ _ _ _) = case resultHome of
+      frameExcludesResult resultHome (Frame.Frame _ savedRegs _ _ _ _ _ _) = case resultHome of
         Just (Alloc.GP r) -> L.not (L.any (\sr -> Moves.regKey sr == r) savedRegs)
         _ -> False
       -- Verify call result in `resReg` is saved from RAX before any `pop rax`
@@ -1956,7 +1956,7 @@ checkPrB3d2Contracts =
           Right mfn ->
             let sysvOk = case Lower.assignMachineWith ABISysV64 strictPol mfn of
                   Left _ -> False
-                  Right assigned@(Lower.Assigned _ (Lower.Plan (Alloc.Allocation homes _ _) _ _ tMap)) ->
+                  Right assigned@(Lower.Assigned _ (Lower.Plan (Alloc.Allocation homes _ _ _) _ _ tMap)) ->
                     case (IM.lookup 2 tMap, Alloc.lookupReg 3 homes, Lower.emitAssigned mfn assigned) of
                       (Just [siteFrame], Just (Alloc.GP resReg), Right pos) ->
                         L.not (IM.null tMap)
@@ -2638,7 +2638,7 @@ checkPr6dContracts =
         Left _ -> False
       -- Verify alias-safe ShiftVar when amt is assigned to d's register.
       shiftAliasOk =
-        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0
+        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0 0
             env = Moves.Env ABISysV64 alloc (Frame.emptyFrame ABISysV64 []) Nothing
             code = Lower.lowerShiftVar env MShl (VInt 2) (VInt 0) (VInt 1)
          in L.any (isShlCLOn 10) code
@@ -2649,11 +2649,11 @@ checkPr6dContracts =
       savedCopyOk =
         let pres = Alloc.preserved ABISysV64
             allowed = Alloc.general ABISysV64
-            st0 = Alloc.Assignment [] Alloc.NoSpills (Alloc.bit 3) (Alloc.Bank allowed []) (Alloc.Bank (Alloc.simd ABISysV64) [])
-            st1 = Alloc.assignIntervalHinted pres allowed (Alloc.bit 3) st0 (Alloc.Entry 1 (Alloc.Interval 0 5 False 1 0))
-            st2 = Alloc.assignIntervalHinted pres allowed (Alloc.bit 12) st0 (Alloc.Entry 2 (Alloc.Interval 0 5 False 1 0))
+            st0 = Alloc.Assignment [] Alloc.NoSpills (Alloc.bit 3) 0 (Alloc.Bank allowed []) (Alloc.Bank (Alloc.simd ABISysV64) [])
+            st1 = Alloc.assignIntervalHinted pres 0 allowed (Alloc.bit 3) st0 (Alloc.Entry 1 (Alloc.Interval 0 5 False 1 0))
+            st2 = Alloc.assignIntervalHinted pres 0 allowed (Alloc.bit 12) st0 (Alloc.Entry 2 (Alloc.Interval 0 5 False 1 0))
             picked r st = case st of
-              Alloc.Assignment ((_, Alloc.GP n) : _) Alloc.NoSpills s _ _ -> n == r && s == Alloc.bit 3
+              Alloc.Assignment ((_, Alloc.GP n) : _) Alloc.NoSpills s 0 _ _ -> n == r && s == Alloc.bit 3
               _ -> False
          in picked 3 st1 && picked 0 st2
       stackVerifyOk =
@@ -2667,7 +2667,7 @@ checkPr6dContracts =
             && L.not (L.any (\i -> case i of XShlI _ 1 -> True; _ -> False) code)
         Left _ -> False
       subRhsAliasOk =
-        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0
+        let alloc = Alloc.Allocation (Alloc.Sparse (IM.fromList [(0, Alloc.GP 7), (1, Alloc.GP 0), (2, Alloc.GP 0)])) 0 0 0
             env = Moves.Env ABISysV64 alloc (Frame.emptyFrame ABISysV64 []) Nothing
             code = Lower.lowerAlu env MSub (VInt 2) (VInt 0) (VInt 1)
          in case code of
