@@ -320,6 +320,7 @@ data X64Inst
   | XCqo
   | XCdq
   | XIdiv X64Reg
+  | XImul1 X64Reg
   | XDiv X64Reg
   | XShlI X64Reg Int
   | XShrI X64Reg Int
@@ -543,6 +544,7 @@ instSize inst =
         XCqo -> 2
         XCdq -> 1
         XIdiv r -> unaryM r
+        XImul1 r -> unaryM r
         XDiv r -> unaryM r
         XShlI r _ -> shiftI r
         XShrI r _ -> shiftI r

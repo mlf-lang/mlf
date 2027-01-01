@@ -29,7 +29,9 @@ data FAluOp = MFAdd | MFSub | MFMul | MFDiv
 
 data OverflowOp = MOAdd | MOSub | MOMul
 
-data DivOp = MDivQuot | MDivRem
+-- All three operations read RAX and clobber RAX:RDX. MDivSMulH
+-- selects the high half of the signed 128-bit product in RDX.
+data DivOp = MDivQuot | MDivRem | MDivSMulH
 
 data UnaryOp
   = MClz
