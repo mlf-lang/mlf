@@ -930,14 +930,10 @@ cSourceModuleWithFlags allowUndecidable rhsDirect file env tokens previous =
                         CErr msg et ep u3 -> CErr msg et ep (u2 || u3)
                         COk declarations r3 p3 u3 ->
                           let u23 = u2 || u3
-                              rawValues =
-                                concatMap
-                                  ( \d -> case d of
-                                      ValueTop value -> [value]
-                                      _ -> []
-                                  )
-                                  declarations
-                           in case groupValuesWith (isMlfHaskellSyntax syntax) rawValues of
+                              slot d = case d of
+                                ValueTop value -> Just value
+                                _ -> Nothing
+                           in case groupValuesFor syntax (map slot declarations) of
                                 Left err -> CErr err r3 p3 u23
                                 Right values ->
                                   let finishWith body r4 p4 u4 =
@@ -1608,6 +1604,7 @@ cBindingHead env tokens previous =
                 then COk result rEnd pEnd u
                 else CErr "duplicate function parameter" rEnd pEnd u
 
+-- Keep the adjacent-signature API for metadata and existing callers.
 groupValues :: [Value] -> Either String [(String, Maybe SAnnotation, SExpr)]
 groupValues = groupValuesWith False
 
@@ -1615,13 +1612,26 @@ groupValuesWith :: Bool -> [Value] -> Either String [(String, Maybe SAnnotation,
 groupValuesWith separated declarations =
   if separated
     then groupMlfValues declarations
-    else case collectValues Nothing declarations of
-      Left e -> Left e
-      Right values ->
-        let names = map (\(n, _, _) -> n) values
-         in if (length names == Set.size (Set.fromList compareString names))
-              then Right values
-              else Left "function equations must be contiguous; duplicate value declaration"
+    else do
+      values <- collectValues Nothing declarations
+      _ <- checkDistinctValues values
+      Right values
+
+-- A non-value declaration ends an equation run, but does not end the
+-- scope of signatures. Metadata historically omits such declarations.
+groupValuesFor :: SourceSyntax -> [Maybe Value] -> Either String [(String, Maybe SAnnotation, SExpr)]
+groupValuesFor syntax slots =
+  case syntax of
+    MetadataSyntax -> groupValues (catMaybes slots)
+    _ -> groupValueSlots slots
+
+checkDistinctValues :: [(String, Maybe SAnnotation, SExpr)] -> Either String (Set String)
+checkDistinctValues values =
+  let names = map (\(n, _, _) -> n) values
+      defined = Set.fromList compareString names
+   in if length names == Set.size defined
+        then Right defined
+        else Left "function equations must be contiguous; duplicate value declaration"
 
 signatureEntries :: Value -> [(String, SAnnotation)]
 signatureEntries value =
@@ -1637,16 +1647,15 @@ insertSignature table (n, ty) =
     else Right (M.insert compareString n ty table)
 
 groupMlfValues :: [Value] -> Either String [(String, Maybe SAnnotation, SExpr)]
-groupMlfValues declarations =
+groupMlfValues declarations = groupValueSlots (map Just declarations)
+
+groupValueSlots :: [Maybe Value] -> Either String [(String, Maybe SAnnotation, SExpr)]
+groupValueSlots slots =
   do
-    let entries = concatMap signatureEntries declarations
+    let entries = concatMap (maybe [] signatureEntries) slots
     signatures <- foldM insertSignature M.empty entries
-    values <- collectMlfValues signatures declarations
-    let names = map (\(n, _, _) -> n) values
-        defined = Set.fromList compareString names
-    unless
-      (length names == Set.size defined)
-      (Left "function equations must be contiguous; duplicate value declaration")
+    values <- collectSignedValueSlots signatures slots
+    defined <- checkDistinctValues values
     mapM_
       ( \(n, _) ->
           unless
@@ -1663,60 +1672,77 @@ groupEquationRows ::
   SExpr ->
   [Value] ->
   Either String ((String, Maybe SAnnotation, SExpr), [Value])
-groupEquationRows name args resultType body rest =
-  case span
-    ( \v ->
-        case v of
-          Equation n _ _ _ -> eqString n name
-          _ -> False
-    )
-    rest of
-    (more, remaining) ->
-      let rows =
-            (args, body)
-              : map
+groupEquationRows = groupEquationRowsBy Just
+
+groupEquationRowsBy ::
+  forall a.
+  (a -> Maybe Value) ->
+  String ->
+  [SPattern] ->
+  Maybe SAnnotation ->
+  SExpr ->
+  [a] ->
+  Either String ((String, Maybe SAnnotation, SExpr), [a])
+groupEquationRowsBy project name args resultType body rest =
+  let sameName slot = case project slot of
+        Just (Equation n _ _ _) -> eqString n name
+        _ -> False
+   in case span sameName rest of
+        (following, remaining) ->
+          let more = mapMaybe project following
+              rows =
+                (args, body)
+                  : map
+                    ( \v ->
+                        case v of
+                          Equation _ ps _ rhs -> (ps, rhs)
+                          _ -> ([], body)
+                    )
+                    more
+           in if any
                 ( \v ->
                     case v of
-                      Equation _ ps _ rhs -> (ps, rhs)
-                      _ -> ([], body)
+                      Equation _ _ (Just _) _ -> True
+                      _ -> False
                 )
                 more
-       in if any
-            ( \v ->
-                case v of
-                  Equation _ _ (Just _) _ -> True
-                  _ -> False
-            )
-            more
-            then Left ("duplicate signature for " ++ name)
-            else
-              if (not (null more) && null args)
-                then Left "multiple equations require function parameters"
+                then Left ("duplicate signature for " ++ name)
                 else
-                  if any (\(ps, _) -> (length ps /= length args)) rows
-                    then Left "function equations have different arities"
-                    else Right ((name, resultType, Surface.function rows), remaining)
+                  if (not (null more) && null args)
+                    then Left "multiple equations require function parameters"
+                    else
+                      if any (\(ps, _) -> (length ps /= length args)) rows
+                        then Left "function equations have different arities"
+                        else Right ((name, resultType, Surface.function rows), remaining)
 
 collectMlfValues ::
   Map String SAnnotation ->
   [Value] ->
   Either String [(String, Maybe SAnnotation, SExpr)]
-collectMlfValues signatures values =
-  case values of
-    [] -> Right []
-    Signature _ _ : rest -> collectMlfValues signatures rest
-    Signatures _ _ : rest -> collectMlfValues signatures rest
-    Equation name args inline body : rest ->
-      do
-        resultType <-
-          case M.lookup compareString name signatures of
-            Nothing -> Right inline
-            Just signedType ->
-              case inline of
-                Just _ -> Left ("duplicate signature for " ++ name)
-                Nothing -> Right (Just signedType)
-        (entry, remaining) <- groupEquationRows name args resultType body rest
-        mapEither (entry :) (collectMlfValues signatures remaining)
+collectMlfValues signatures values = collectSignedValueSlots signatures (map Just values)
+
+collectSignedValueSlots ::
+  Map String SAnnotation ->
+  [Maybe Value] ->
+  Either String [(String, Maybe SAnnotation, SExpr)]
+collectSignedValueSlots signatures slots =
+  let loop acc remaining =
+        case remaining of
+          [] -> Right (reverse acc)
+          Just (Equation name args inline body) : rest ->
+            do
+              resultType <-
+                case M.lookup compareString name signatures of
+                  Nothing -> Right inline
+                  Just signedType ->
+                    case inline of
+                      Just _ -> Left ("duplicate signature for " ++ name)
+                      Nothing -> Right (Just signedType)
+              (entry, more) <- groupEquationRowsBy id name args resultType body rest
+              let acc' = entry : acc
+              seq acc' (loop acc' more)
+          _ : rest -> loop acc rest
+   in loop [] slots
 
 collectValues ::
   Maybe (String, SAnnotation) ->
@@ -1756,7 +1782,8 @@ cLocalBlock env tokens previous =
       let syntax = peSyntax env
           fixities = mapMaybe (\d -> case d of LocalFixity f -> Just f; _ -> Nothing) declarations
           nonFixity = filter (\d -> case d of LocalFixity _ -> False; _ -> True) declarations
-          named = mapMaybe (\d -> case d of LocalValue v -> Just v; _ -> Nothing) nonFixity
+          isPattern d = case d of LocalPattern _ _ -> True; _ -> False
+          slot d = case d of LocalValue v -> Just v; _ -> Nothing
           boundNames =
             Set.fromList
               compareString
@@ -1769,13 +1796,13 @@ cLocalBlock env tokens previous =
                   nonFixity
               )
           afterFixity =
-            if length nonFixity == length named
-              then case groupValuesWith (isMlfHaskellSyntax syntax) named of
+            if not (any isPattern declarations)
+              then case groupValuesFor syntax (map slot declarations) of
                 Left err -> CErr err rEnd pEnd u
                 Right grouped -> COk (NamedBlock fixities grouped) rEnd pEnd u
               else
-                if isMlfHaskellSyntax syntax
-                  then COk (PatternBlock fixities nonFixity) rEnd pEnd u
+                if isHaskellSurfaceSyntax syntax
+                  then COk (PatternBlock fixities declarations) rEnd pEnd u
                   else case validateSharedLocalSignatures
                     ( Set.fromList
                         compareString
@@ -1883,7 +1910,12 @@ bindBlock block body = case block of
               -- ordinary adjacent equations and interleaved signatures intact when
               -- grouping the expanded rows.
               rows <- mapM expandLocal declarations
-              signed <- freshLift (groupValuesWith True (concatMap fst rows))
+              -- Even a wildcard has an RHS witness. Only a fixity expands
+              -- to no values, and it still separates adjacent equations.
+              let slots (values, _) = case values of
+                    [] -> [Nothing]
+                    _ -> map Just values
+              signed <- freshLift (groupValueSlots (concatMap slots rows))
               -- Instantiate even an unused matcher to check its type and dictionary
               -- obligations. Function arguments are lazy, so this never forces it.
               witness <- freshName "$patternWitness"
@@ -2242,13 +2274,9 @@ context = directToParser cContext
 classMethodGroup :: Parser [(String, SType)]
 classMethodGroup =
   do
-    syntax <- pSourceSyntax
     names <- pSepBy1 bindingName (pToken ",")
     annotationSymbol
     t <- typ
-    when
-      (isSharedSyntax syntax && length names > 1)
-      (pFail "multi-name signatures are outside shared-haskell-v1")
     if length names == Set.size (Set.fromList compareString names)
       then pPure (map (\n -> (n, t)) names)
       else pFail "duplicate class method signature"
@@ -2288,6 +2316,11 @@ classDependencies params = do
 classDeclaration :: Parser (SClassDecl, [FixityDecl], [(String, String, SExpr)])
 classDeclaration = pMap (\(decl, fs, defs, _) -> (decl, fs, defs)) classDeclarationWithDependencies
 
+declarationBody :: forall a. Parser [a] -> Parser [a]
+declarationBody body =
+  let withWhere = pThen (pToken "where") body
+   in sourceOrMetadata (pOption [] withWhere) withWhere
+
 classDeclarationWithDependencies :: Parser (SClassDecl, [FixityDecl], [(String, String, SExpr)], [([Int], [Int])])
 classDeclarationWithDependencies =
   do
@@ -2305,10 +2338,7 @@ classDeclarationWithDependencies =
                 )
                 (pToken ";")
             )
-    items <-
-      if isMlfHaskellSyntax syntax
-        then pOption [] (pThen (pToken "where") classBody)
-        else pThen (pToken "where") classBody
+    items <- declarationBody classBody
     let methods = concat (concatMap (\item -> case item of ClassSigItem ms -> [ms]; _ -> []) items)
         fixities = concatMap (\item -> case item of ClassFixityItem f -> [f]; _ -> []) items
         defaultValues = concatMap (\item -> case item of ClassDefaultItem v -> [v]; _ -> []) items
@@ -2338,7 +2368,7 @@ classDeclarationWithDependencies =
             )
             (pFail ("malformed signature in class " ++ name))
           pEither (checkContiguousClassDefaults Set.empty Nothing items)
-          grouped <- pEither (groupValuesWith True defaultValues)
+          grouped <- pEither (groupMlfValues defaultValues)
           pEither
             ( mapM
                 ( \(m, _, e) ->
@@ -2389,10 +2419,7 @@ instanceDeclaration =
           state <- pState
           when (eqString (tokenText (stateToken state)) "where") (pFail "deriving via instance cannot have a where clause")
           pPure []
-        (_, Nothing) ->
-          if isMlfHaskellSyntax syntax
-            then pOption [] (pThen (pToken "where") instanceBody)
-            else pThen (pToken "where") instanceBody
+        (_, Nothing) -> declarationBody instanceBody
     pBySyntax
       ( if any
           ( \declaration ->
@@ -2406,7 +2433,7 @@ instanceDeclaration =
           else pPure ()
       )
       (pPure ())
-    methods <- pEither (instanceMethods (isMlfHaskellSyntax syntax) declarations)
+    methods <- pEither (instanceMethods (isHaskellSurfaceSyntax syntax) declarations)
     pPure (SInstanceDecl vars (maybe givens (\ty -> Surface.viaOrigin ty : givens) via) name headType methods)
 
 instanceMethods :: Bool -> [Value] -> Either String [(String, SExpr)]
@@ -3457,14 +3484,12 @@ cAlternative env tokens previous =
 
 cPatternTerm :: ParseEnv -> [Token] -> [Token] -> CResult SPattern
 cPatternTerm env tokens previous =
-  if isMlfHaskellSyntax (peSyntax env)
-    then case tokens of
-      t : _ ->
-        if eqString (tokenText t) "-"
-          then cChoice cNegativeIntPattern cPatternApp env tokens previous
-          else cPatternApp env tokens previous
-      [] -> cPatternApp env tokens previous
-    else cPatternApp env tokens previous
+  case tokens of
+    t : _ ->
+      if eqString (tokenText t) "-" && isHaskellSurfaceSyntax (peSyntax env)
+        then cNegativeIntPattern env tokens previous
+        else cPatternApp env tokens previous
+    [] -> cPatternApp env tokens previous
 
 cBacktickCtorOp :: ParseEnv -> [Token] -> [Token] -> CResult String
 cBacktickCtorOp env tokens previous =
@@ -4373,18 +4398,14 @@ cRangeTail first second env tokens previous =
     t : rest ->
       if eqString (tokenText t) ".."
         then
-          if isMlfHaskellSyntax (peSyntax env)
-            then case rest of
-              tClose : _ ->
-                if eqString (tokenText tClose) "]"
-                  then COk (openRange first second) rest tokens True
-                  else case cExpr env rest tokens of
-                    COk endExpr r2 p2 _ -> COk (closedRange first second endExpr) r2 p2 True
-                    CErr msg et ep _ -> CErr msg et ep True
-              [] -> case cExpr env rest tokens of
-                COk endExpr r2 p2 _ -> COk (closedRange first second endExpr) r2 p2 True
-                CErr msg et ep _ -> CErr msg et ep True
-            else COk (openRange first second) rest tokens True
+          let atEnd = case rest of
+                next : _ -> eqString (tokenText next) "]"
+                [] -> False
+           in if not (isHaskellSurfaceSyntax (peSyntax env)) || atEnd
+                then COk (openRange first second) rest tokens True
+                else case cExpr env rest tokens of
+                  COk endExpr r2 p2 _ -> COk (closedRange first second endExpr) r2 p2 True
+                  CErr msg et ep _ -> CErr msg et ep True
         else CErr ("unexpected " ++ (tokenText t ++ "; expected ..")) tokens previous False
     [] -> CErr "unexpected end of input; expected .." tokens previous False
 

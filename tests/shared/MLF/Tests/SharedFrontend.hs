@@ -5370,11 +5370,14 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "case 1 of { _ -> -5 }" (-5);
     mlfInt "case (-1) of { -1 -> -5; _ -> -1 }" (-5);
     mlfInt "case ((-1),[-1,2]) of { (-1,-1:x:_) -> x; _ -> 0 }" 2;
-    check "bare negative patterns are integers in the MLF profile"
-      (reject "main = case 0 of { -1 -> 0; _ -> 1 }" &&
-       accept "main = case 0 of { (-1) -> 0; _ -> 1 }" &&
-       all (\p -> isLeft (mlfParse ("main = case 0 of { " ++ p ++ " -> 0; _ -> 1 }")))
-         ["+1","-x","-1.0"]);
+    check "both profiles accept negative integers only in full patterns"
+      (all accept ["main = case 0 of { -1 -> 0; _ -> 1 }",
+                   "main = case 0 of { (-1) -> 0; _ -> 1 }", "f (-1) = 1"] &&
+       reject "f -1 = 1" &&
+       all (\p -> let { body = "main = case 0 of { " ++ p ++ " -> 0; _ -> 1 }" }
+                   in reject body && isLeft (mlfParse body)) ["+1","-x","-1.0"]);
+    checkIO "shared negative integer pattern matches a negative literal"
+      (evaluatesInt "main = case (-1) of { -1 -> 42; _ -> 0 }" 42);
     mlfInt "(-1 + 2) + (- 1)" 0;
     mlfInt "(-) 1 4" (-3);
     mlfTypeError "(\\x -> -x) (2.5 :: Double)";
@@ -5535,7 +5538,11 @@ module MLF.Tests.SharedFrontend where {
     check "range and collection delimiters" (all (\s -> isRight (mlfParse s))
       ["[1..]","[1,3..]","[1,2,3]","[x | x <- [1..3]]","module M (T(..)) where { data T = T }"] &&
       all (\s -> isLeft (mlfParse s)) ["[1 .. 2, 3]","[1, .. 3]"]);
-    check "shared bounded ranges remain excluded" (all reject ["main = [1..3]","main = [1,3..5]"])
+    check "shared ranges require a start and at most two initial values"
+      (all accept ["main = [1..3]","main = [1,3..5]","main = [1..]","main = [1,3..]"] &&
+       all reject ["main = [..]","main = [1 .. 2, 3]","main = [1, .. 3]"]);
+    checkIO "shared bounded ranges use wide steps in both directions"
+      (evaluatesInt "lo = 0 - 9223372036854775807 - 1\nhi = 9223372036854775807\nmain = case ([lo,hi..hi],[hi,lo..lo],[3..2],[1..3]) of { ([_,h],[_,l],[],[1,2,3]) -> if h == hi && l == lo then 42 else 0; _ -> 0 }" 42)
   };
   mlfFixityChecks = let {
     -- Independently tabulate the contract, then inspect the post-resolution
@@ -5755,9 +5762,11 @@ module MLF.Tests.SharedFrontend where {
        "infixl 1 `op`\nf x = x", "class C a\ninstance C Int\nmain = 1"] &&
       all (\s -> isLeft (mlfParse s))
         ["f a = a\n%% 2","f a = a %%\n2","f a = a\n`op` 2","f a = a `op`\n2"]);
+    check "shared empty class and instance may omit where"
+      (accept "class Empty a\ninstance Empty Int");
     check "source-only declaration boundary"
       (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N { unN :: Int }",
-                   "class Empty a","instance Empty Int","main = 1 `addInt` 2","main = (1 `addInt`) 2","main = (`addInt` 2) 1"]);
+                   "main = 1 `addInt` 2","main = (1 `addInt`) 2","main = (`addInt` 2) 1"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 %%)","main = (%% 1)","main = (f .)","main = (. g)","main = (a <>)","main = (<$> x)",
        "a %% b = a","a + b = a","main = f . g","main = a <> b","main = a <$> b",
@@ -6364,7 +6373,7 @@ module MLF.Tests.SharedFrontend where {
   };
   mlfWaveF1aChecks :: IO ();
   mlfWaveF1aChecks = do {
-    -- 1. Multi-name type signatures (mlf-haskell-v1 only)
+    -- 1. Multi-name type signatures and MLF quantification
     mlfInt "x, y :: Int\nx = 10\ny = 32\nx + y" 42;
     mlfInt "a, b :: Int\nb = 2\na = 40\na + b" 42;
     mlfInt "id1, id2 :: forall a. a -> a\nid1 x = x\nid2 x = x\nid1 (id2 42)" 42;
@@ -6697,10 +6706,64 @@ module MLF.Tests.SharedFrontend where {
           "let { f True = 1; x, y :: Int; f False = 0; (x, y) = (40, 1) } in f True + x + y",
           "class C a where { f, f :: a -> Int }\n1",
           "f True = 1\ng :: Int\nf False = 0\ng = 2\ng"]);
-    check "shared and legacy reject multi-name signatures"
-      (all reject
+    let {
+      mlfModule text = mlfParse ("module Example where\n" ++ text);
+      splitEquations result = case result of {
+        Left msg -> recursiveContains "function equations must be contiguous" msg;
+        Right _ -> False
+      };
+      rejectsSplit text = splitEquations (parse text) && splitEquations (mlfModule text);
+      contiguous text = accept text && isRight (mlfModule text);
+      signaturePair make expected = do {
+        let { bad = make "True"; good = make "2" };
+        check ("signature parses before inference: " ++ bad) (accept bad);
+        result <- C.compile "Example.hs" (source bad);
+        check ("signature rejected during inference: " ++ bad)
+          (case result of { Left (CompileError Inference _) -> True; _ -> False });
+        checkIO ("signature accepts the declared type: " ++ good) (evaluatesInt good expected)
+      }
+    };
+    check "non-value declarations interrupt equations in both profiles"
+      (all rejectsSplit
+        ["f True = 1\nclass Empty a\nf False = 0",
+         "class Empty a\nf True = 1\ninstance Empty Int\nf False = 0",
+         "f True = 1\ndata D = D\nf False = 0",
+         "f, g :: Bool -> Int\nf True = 1\ndata D = D\nf False = 0\ng _ = 2",
+         "f, g :: Bool -> Int\nf True = 1\nclass Empty a\nf False = 0\ng _ = 2"]);
+    check "non-value declarations do not interrupt signature scope"
+      (all contiguous
+        ["f :: Bool -> Int\nclass Empty a\nf True = 1\nf False = 0",
+         "f, g :: Bool -> Int\nclass Empty a\nf True = 1\nf False = 0\ndata D = D\ng _ = 2"]);
+    check "MLF type, newtype and fixity declarations interrupt equations"
+      (all (\text -> splitEquations (mlfModule text))
+        ["f True = 1\ntype T = Int\nf False = 0",
+         "f True = 1\nnewtype Box = Box Int\nf False = 0",
+         "f True n = n\ninfixl 5 `f`\nf False _ = 0"]);
+    check "local fixity interrupts equations before and after pattern expansion"
+      (all (\text -> splitEquations (mlfModule text))
+        ["main = let { f True n = n; infixl 5 `f`; f False _ = 0 } in f True 1",
+         "main = let { (x, _) = (1, 2); f True n = n; infixl 5 `f`; f False _ = 0 } in f True x"] &&
+       isRight (mlfModule "main = let { f :: Bool -> Int -> Int; infixl 5 `f`; f True n = n; f False _ = 0 } in f True 1"));
+    signaturePair (\y -> "x, y :: Int\nx = 1\ny = " ++ y ++ "\nmain = x") 1;
+    signaturePair (\y -> "x = 1\ny = " ++ y ++ "\nx, y :: Int\nmain = x") 1;
+    signaturePair (\y -> "main = let { x, y :: Int; (y, _) = (" ++ y ++ ", 0); x = 40 } in x") 40;
+    check "shared signatures cover several names and can follow definitions"
+      (all accept
          ["x, y :: Int\nx = 1\ny = 2\nmain = x + y",
           "class C a where { f, g :: a -> Int }\nmain = 1",
+          "x = 1\ny = 2\nx, y :: Int\nmain = x + y"]);
+    checkIO "shared signature groups attach by name across top level and where"
+      (evaluatesInt "x, y :: Int\ny = 2\nf n = a + b where { b = y; a, b :: Int; a = n }\nx = 40\nmain = f x" 42);
+    checkIO "shared do-let signatures attach by name"
+      (evaluatesInt "main = case do { let { x, y :: Int; y = 2; x = 40 }; [x + y] } of { [n] -> n; _ -> 0 }" 42);
+    check "shared signatures retain duplicate, missing, arity and instance checks"
+      (all reject
+         ["x, x :: Int\nx = 1",
+          "x, y :: Int\nx :: Int\nx = 1\ny = 2",
+          "x, y :: Int\nx = 1",
+          "f True = 1\ng :: Int\nf False = 0\ng = 2",
+          "f True = 1\nf False x = 0",
+          "class C a where { f, f :: a -> Int }",
           "class C a where { f :: a -> Int }\ninstance C Int where { f :: Int -> Int; f n = n }\nmain = 1"] &&
        isLeft (P.parseModule "Legacy.emlf" "x, y : Int\nx = 1\ny = 2\nmain = x + y"));
 
@@ -10600,6 +10663,14 @@ module MLF.Tests.SharedFrontend where {
       "class C a where { evidence :: a -> Int }\nmain = let (_, _) = (evidence (), 2) in 42");
     check "shared let with no bound fields still checks dictionary obligations"
       (case missing of { Left err -> recursiveContains "no instance or given constraint" (C.prettyError err); Right _ -> False });
+    check "shared mixed pattern and value signatures attach throughout a group"
+      (all accept
+        ["main = let { v :: Int; z = 0; v = 42; _ = 1 } in v",
+         "main = let { v :: Int; _ = 1; v = 42 } in v",
+         "main = let { v = 42; _ = 1; v :: Int } in v",
+         "main = let { x :: Int; y :: Int; x = 1; (y, _) = (2, 3) } in x + y"]);
+    sharedInt "shared multi-name signature spans a binding and a pattern projection"
+      "main = let { x, y :: Int; (y, _) = (2, 0); x = 40 } in x + y" 42;
     check "shared local patterns retain dialect boundaries and duplicate checks"
       (all reject
         ["(x, y) = (1, 2)\nmain = x",
@@ -10609,10 +10680,6 @@ module MLF.Tests.SharedFrontend where {
          "main = let { (a, b) = (1, 2); a z = z } in b",
          "main = let { (a, b) = (1, 2); (b, c) = (2, 3) } in a",
          "main = let { a :: Int; (b, c) = (1, 2) } in b",
-         "main = let { v :: Int; z = 0; v = 42; _ = 1 } in v",
-         "main = let { v :: Int; _ = 1; v = 42 } in v",
-         "main = let { v = 42; _ = 1; v :: Int } in v",
-         "main = let { x :: Int; y :: Int; x = 1; (y, _) = (2, 3) } in x + y",
          "main = let { (a :: Int) = 42 } in a",
          "main = let { ~(a :: Int) = 42 } in a",
          "main = let { w@(a :: Int) = 42 } in w",

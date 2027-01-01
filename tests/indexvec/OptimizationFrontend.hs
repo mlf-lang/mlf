@@ -1060,11 +1060,38 @@ directCursorEquivalenceChecks = do
           ++ "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
           ++ "module M where\n"
       mlfModHeader = "-- mlf:syntax mlf-haskell-v1\nmodule M where\n"
+  let sigX = Parser.Signature "x" (T.SAnnotation [] (T.SCon "Int" []))
+      defX = Parser.Equation "x" [] T.Nothing (T.SIntLit 1)
+      defY = Parser.Equation "y" [] T.Nothing (T.SIntLit 2)
+      adjacent = [sigX, defX, defY]
+      separated = [sigX, defY, defX]
+      expectsX result = case result of
+        T.Left msg -> H.unpack msg == "expected a definition of x"
+        T.Right _ -> False
+      succeeds result = case result of
+        T.Right _ -> True
+        T.Left _ -> False
+  check "legacy Parser entry points still require adjacent signatures"
+    (expectsX (Parser.groupValues separated) && expectsX (Parser.groupValuesWith False separated)
+      && expectsX (Parser.instanceMethods False separated) && succeeds (Parser.groupValues adjacent)
+      && succeeds (Parser.groupValuesWith False adjacent) && succeeds (Parser.instanceMethods False adjacent))
+  check "explicit separated signature grouping still accepts intervening definitions"
+    (succeeds (Parser.groupValuesWith True separated) && succeeds (Parser.instanceMethods True separated))
+  let orderedNames = map (\i -> "n" ++ show i) [1 .. (16384 :: Int)]
+      rows = map (\name -> Parser.Equation (H.literal name) [] T.Nothing (T.SIntLit 0)) orderedNames
+  check "long signed collector preserves equation order"
+    (case Parser.collectMlfValues Map.empty rows of
+       T.Right entries -> map (\(name, _, _) -> H.unpack name) entries == orderedNames
+       T.Left _ -> False)
   forM_
     [ ("SharedHaskellV1", T.SharedHaskellV1, "M.hs", sharedModHeader)
     , ("MlfHaskellV1", T.MlfHaskellV1, "M.emlf", mlfModHeader)
     ]
     $ \(profileName, syntax, modFile, modHeader) -> do
+      case Parser.parseModuleWithProfile syntax (H.literal modFile) (H.literal (modHeader ++ "class Empty a\ninstance Empty Int\n")) of
+        T.Right (T.SourceModule _ _ _ _ _ [T.SClassDecl cls _ [] []] [T.SInstanceDecl [] [] inst _ []] _ _ _ _) ->
+          check (profileName ++ " parses where-less class and instance") (H.unpack cls == "Empty" && H.unpack inst == "Empty")
+        _ -> fail (profileName ++ " failed to parse where-less class and instance")
       let letImplicit = "let a = do let { x = 42 }; ioReturn x in a"
           letExplicit = "let { a = do { let { x = 42 }; ioReturn x } } in a"
       case Layout.layoutTokensWithProfile syntax False (H.literal modFile) (H.literal letImplicit) of
@@ -1217,16 +1244,6 @@ directCursorEquivalenceChecks = do
       check "SharedHaskellV1 expr stops before backtick token" (H.unpack next == "`")
     _ -> fail "SharedHaskellV1 expr unexpectedly consumed backtick token"
   let hasSubstr needle hay = any (\i -> take (length needle) (drop i hay) == needle) [0 .. length hay]
-  case Parser.parseModuleWithProfile T.SharedHaskellV1 "Bodyless.hs" (H.literal (sharedModHeader ++ "class Empty a\n")) of
-    T.Left err -> check ("SharedHaskellV1 requires class where: " ++ H.unpack err) (hasSubstr "expected where" (H.unpack err))
-    T.Right _ -> fail "SharedHaskellV1 unexpectedly accepted where-less class"
-  case Parser.parseModuleWithProfile T.SharedHaskellV1 "BodylessInst.hs" (H.literal (sharedModHeader ++ "instance Empty Int\n")) of
-    T.Left err -> check ("SharedHaskellV1 requires instance where: " ++ H.unpack err) (hasSubstr "expected where" (H.unpack err))
-    T.Right _ -> fail "SharedHaskellV1 unexpectedly accepted where-less instance"
-  case Parser.parseModuleWithProfile T.MlfHaskellV1 "Bodyless.emlf" "-- mlf:syntax mlf-haskell-v1\nmodule Bodyless where\nclass Empty a\ninstance Empty Int\n" of
-    T.Right (T.SourceModule _ _ _ _ _ [T.SClassDecl cls _ [] []] [T.SInstanceDecl [] [] inst _ []] _ _ _ _) ->
-      check "MlfHaskellV1 parses where-less class and instance" (H.unpack cls == "Empty" && H.unpack inst == "Empty")
-    _ -> fail "MlfHaskellV1 failed to parse where-less class and instance"
   -- #584 M2-B R2 P1-3: linear-time deep parenthesized patterns, multi-arg funlhs, and unclosed parens.
   let deepTupleSrc =
         "-- mlf:syntax mlf-haskell-v1\nmodule DeepTuple where\nmain = let { "

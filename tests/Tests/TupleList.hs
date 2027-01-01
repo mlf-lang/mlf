@@ -751,7 +751,7 @@ parserCases =
                       "malformed [1..3]"
                       "parse-rejection"
                       ( parseRejectedWith
-                          SharedHaskellV1
+                          MetadataSyntax
                           "malformed [1..3]"
                           "[1..3]"
                       ),
@@ -776,7 +776,7 @@ parserCases =
                       "bounded ranges report the unsupported bound"
                       "diagnostic"
                       ( parseDiagnosticWith
-                          SharedHaskellV1
+                          MetadataSyntax
                           "bounded ranges report the unsupported bound"
                           "[1..3]"
                           "tuple-list.emlf:1:5: unexpected 3; expected ]"
