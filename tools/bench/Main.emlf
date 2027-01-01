@@ -13,7 +13,7 @@ import qualified Package.Toml as Toml
 
 data BenchRuntime = FreshRuntime String String | ArchiveRuntime String String String [String] J.Json
 data RuntimeSelection = RuntimeSelection BenchRuntime String String [String] J.Json
-data BenchCompiler = BenchCompiler String String BenchRuntime
+data BenchCompiler = BenchCompiler String String String String BenchRuntime
 data Context = Context String BenchCompiler String [String] J.Json Int
 out (Context d _ _ _ _ _) = d
 compilerFor (Context _ current _ _ _ _) _ = current
@@ -43,14 +43,20 @@ finishCase path selected identity passed details =
  if eqString selected "" || eqString selected identity then
   event path (pair "id" (J.str identity) : pair "status" (J.str (if passed then "pass" else "fail")) : details)
  else return ()
-buildArtifacts (BenchCompiler _ _ (FreshRuntime _ split)) =
- S.append (O.words "program.ll runtime.o program.o") (if eqString split "1" then one "runtime-supervisor.o" else [])
-buildArtifacts (BenchCompiler _ _ (ArchiveRuntime _ _ _ _ _)) =
- O.words "program.ll program.o"
-buildMlf (BenchCompiler compiler tool (FreshRuntime runtime split)) directory source libraries includes =
- B.buildParallelWithRuntime split directory compiler tool source runtime libraries includes 1800.0
-buildMlf (BenchCompiler compiler tool (ArchiveRuntime _ _ _ archiveArgs _)) directory source libraries includes =
- B.buildParallelWithArchives directory compiler tool source archiveArgs libraries includes 1800.0
+compilerBackend (BenchCompiler _ _ backend _ _) = backend
+buildArtifacts (BenchCompiler _ _ backend _ (FreshRuntime _ split)) =
+ let base = if eqString backend "mlf-ncg" then O.words "runtime.o program.o" else O.words "program.ll runtime.o program.o"
+ in S.append base (if eqString split "1" then one "runtime-supervisor.o" else [])
+buildArtifacts (BenchCompiler _ _ backend _ (ArchiveRuntime _ _ _ _ _)) =
+ if eqString backend "mlf-ncg" then one "program.o" else O.words "program.ll program.o"
+buildMlf (BenchCompiler compiler tool backend targetTriple (FreshRuntime runtime split)) directory source libraries includes =
+ if eqString backend "mlf-ncg"
+  then B.buildObjectWithRuntime split directory compiler tool targetTriple source runtime libraries includes 1800.0
+  else B.buildParallelWithRuntime split directory compiler tool source runtime libraries includes 1800.0
+buildMlf (BenchCompiler compiler tool backend targetTriple (ArchiveRuntime _ _ _ archiveArgs _)) directory source libraries includes =
+ if eqString backend "mlf-ncg"
+  then B.buildObjectWithArchives directory compiler tool targetTriple source archiveArgs libraries includes 1800.0
+  else B.buildParallelWithArchives directory compiler tool source archiveArgs libraries includes 1800.0
 runtimeFiles runtime = do
  let directory = O.parent runtime
  entries <- O.entries directory
@@ -80,10 +86,17 @@ build c work language directory = do
      return (directory ++ "/program", sample)
    else do
      source <- canonicalPath (V.text "mlf" (J.get "sources" work))
-     -- buildParallel requires a fresh empty directory, including a fresh runtime.o.
+     -- Compilation always requires a fresh empty directory.
      includes <- S.mapM canonicalPath (J.getStrings "mlf_include_dirs" work)
-     result <- buildMlf (compilerFor c language) directory source (S.append (flags c) (packageFlags c work "mlf")) includes
-     right result
+     let activeCompiler = compilerFor c language
+     result <- buildMlf activeCompiler directory source (S.append (flags c) (packageFlags c work "mlf")) includes
+     built <- right result
+     if eqString (compilerBackend activeCompiler) "mlf-ncg"
+      then do
+       staleIr <- fileExists (directory ++ "/program.ll")
+       O.require (S.not staleIr) ("unexpected program.ll under mlf-ncg: " ++ directory ++ "/program.ll")
+      else return ()
+     return built
 
 -- Byte transport is shared with the native test harness. No binary data is
 -- decoded as UTF-8, and output validation runs outside the timed region.
@@ -231,6 +244,8 @@ runWorkload c checkOnly limits eventPath selected work = do
   return (result, checks))
 
 main = do
+ -- Strip runtime/NCG diagnostic overrides before compiling or measuring.
+ S.mapM_ unsetEnv (O.words "MLF_GC_STATS MLF_NCG_PROFILE MLF_GC_VERIFY")
  args <- O.allArguments
  case args of
   compiler : output : count : cc : options -> do
@@ -254,11 +269,15 @@ main = do
    backendSetting <- getEnv "MLF_BENCH_MLF_CLANG"
    backend <- canonicalPath (if eqString backendSetting "" then clang else backendSetting)
    runtime <- canonicalPath "runtime/mlf_runtime.c"
+   workloadBackendSetting <- getEnv "MLF_BENCH_WORKLOAD_BACKEND"
+   let workloadBackend = if eqString workloadBackendSetting "" then "mlf-ncg" else workloadBackendSetting
+   O.require (eqString workloadBackend "mlf-ncg" || eqString workloadBackend "llvm") ("invalid MLF_BENCH_WORKLOAD_BACKEND: " ++ workloadBackend)
    split <- getEnv "MLF_BENCH_SPLIT_RUNTIME"
    O.require (eqString split "" || eqString split "1") "invalid split runtime setting"
    freshSetting <- getEnv "MLF_BENCH_FRESH_RUNTIME"
    O.require (eqString freshSetting "" || eqString freshSetting "1") "invalid fresh runtime setting"
    runtimeLibsDir <- getEnv "MLF_BENCH_RUNTIME_LIBS"
+   O.require (S.not (eqString split "1") || eqString freshSetting "1" || eqString runtimeLibsDir "") "MLF_BENCH_SPLIT_RUNTIME=1 cannot be combined with precompiled MLF_BENCH_RUNTIME_LIBS (set MLF_BENCH_FRESH_RUNTIME=1 or unset MLF_BENCH_RUNTIME_LIBS)"
    let n = readInt count
    O.require (n >= 3 && remInt n 2 == 1) "use an odd number of samples, at least three"
    let report = directory ++ "/results.json"
@@ -290,6 +309,12 @@ main = do
    machText <- Build.raw directory (two "/usr/bin/uname" "-m")
    let system = O.trim sysText
    let machine = O.trim machText
+   let ncgTargetTriple =
+        if eqString system "Darwin" && eqString machine "arm64" then ""
+        else if eqString system "Linux" && eqString machine "x86_64" then "x86_64-unknown-linux-gnu"
+        else if eqString system "Linux" && (eqString machine "aarch64" || eqString machine "arm64") then "aarch64-unknown-linux-gnu"
+        else "unsupported"
+   O.require (S.not (eqString workloadBackend "mlf-ncg") || S.not (eqString ncgTargetTriple "unsupported")) ("unsupported host for mlf-ncg benchmark runner: " ++ system ++ ":" ++ machine)
    let archiveCflags = RuntimeLibs.compileFlags system machine gmpFlags
    runtimeChoice <-
     if eqString freshSetting "1"
@@ -309,7 +334,7 @@ main = do
       then putErr ("bench: runtime-libs verification failed (" ++ reason ++ "); falling back to fresh source compile\n")
       else return ()
      return (RuntimeSelection (FreshRuntime runtime split) "fresh-source-compile" reason [] J.empty)
-   let current = BenchCompiler candidate backend benchRuntime
+   let current = BenchCompiler candidate backend workloadBackend ncgTargetTriple benchRuntime
    packageEntries <- S.mapM (\(name, version, headers) -> do
     identity <- B.benchmarkPackage (directory ++ "/native-dependencies/" ++ name) name version headers
     return (name, identity)) requirements
@@ -325,7 +350,8 @@ main = do
    runtimeInputs <- runtimeFiles runtime
    let extraFiles = S.append extraArchiveFiles (S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads)))
    fingerprints <- S.mapM (\path -> do { hash <- fileDigest path; return (path, hash) }) (S.nubBy eqString (S.append extraFiles (S.append files dependencies)))
-   buildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return (name, J.str value) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG MLF_BENCH_RUNTIME_LIBS MLF_BENCH_FRESH_RUNTIME")
+   otherBuildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return (name, J.str value) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG MLF_BENCH_RUNTIME_LIBS MLF_BENCH_FRESH_RUNTIME")
+   let buildEnvironment = pair "MLF_BENCH_WORKLOAD_BACKEND" (J.str workloadBackend) : otherBuildEnvironment
    observed <- S.mapM (runWorkload c checkOnly limits eventPath exact) workloads
    let rows = S.map S.fst observed
    integrity <- B.checkIntegrity fingerprints
@@ -333,8 +359,9 @@ main = do
    let checks = S.concatMap S.snd observed
    let passed = S.all (J.getBool "passed" False) checks
    summary <- right (B.runnerReport checkOnly n rows checks)
-   let result = J.set "native_dependencies" nativePackages (J.set "limits" limits (J.set "workload_selection" (J.stringArray (S.map (V.text "name") workloads)) (J.set "fingerprints" (row (S.map (\(path, hash) -> (path, J.str hash)) fingerprints)) summary)))
-   let recorded = J.set "build_environment" (row buildEnvironment) (J.set "runtime_mode" (J.str runtimeMode) (J.set "runtime_fallback_reason" (J.str fallbackReason) (if eqString runtimeMode "precompiled-archive" then J.set "runtime_libs" runtimeLibsDoc result else result)))
+   let hostInfo = row (two (pair "system" (J.str system)) (pair "machine" (J.str machine)))
+   let result = J.set "host" hostInfo (J.set "gmp_flags" (J.stringArray gmpFlags) (J.set "native_dependencies" nativePackages (J.set "limits" limits (J.set "workload_selection" (J.stringArray (S.map (V.text "name") workloads)) (J.set "fingerprints" (row (S.map (\(path, hash) -> (path, J.str hash)) fingerprints)) summary)))))
+   let recorded = J.set "requested_workload_backend" (J.str workloadBackendSetting) (J.set "workload_backend" (J.str workloadBackend) (J.set "build_environment" (row buildEnvironment) (J.set "runtime_mode" (J.str runtimeMode) (J.set "runtime_fallback_reason" (J.str fallbackReason) (if eqString runtimeMode "precompiled-archive" then J.set "runtime_libs" runtimeLibsDoc result else result)))))
    let runtimes = row (one (pair "mlf" (J.str runtime)))
    J.write report (J.set "runtimes" runtimes recorded)
    O.require passed "performance limits exceeded; see results.json"

@@ -1718,6 +1718,287 @@ buildParallelWithArchives directory compiler clang source archiveArgs flags incl
               J.write (directory ++ "/pipeline.json") sample
               return (Right (binary, sample))
 
+-- Direct mlf-ncg object emission with fresh runtime C compilation.
+-- Never emits program.ll or enables LLVM IR streaming; prestarted linking
+-- waits on per-object .ready markers written only after producer exit 0.
+buildObjectWithRuntime ::
+  String ->
+  String ->
+  String ->
+  String ->
+  String ->
+  String ->
+  String ->
+  [String] ->
+  [String] ->
+  Double ->
+  IO (Either String (String, J.Json))
+buildObjectWithRuntime splitting directory compiler clang targetTriple source runtime flags includes timeout =
+  do
+    present <- directoryExists directory
+    files <- if present then O.entries directory else return []
+    if S.not (S.null files)
+      then return (Left "build directory must be fresh")
+      else do
+        O.mkdir directory
+        let object = (directory ++ "/runtime.o")
+            code = (directory ++ "/program.o")
+            binary = (directory ++ "/pending-executable")
+        streaming <- getEnv "MLF_BENCH_STREAM_LLVM"
+        O.require
+          (eqString streaming "")
+          "LLVM streaming is not valid with mlf-ncg object emission"
+        linking <- getEnv "MLF_BENCH_STREAM_LINK"
+        O.require
+          (eqString linking "" || eqString linking "1")
+          "invalid prestarted link setting"
+        let streamLink = eqString linking "1"
+        O.require
+          (eqString splitting "" || eqString splitting "1")
+          "invalid split runtime setting"
+        let splitRuntime = eqString splitting "1"
+            supervisorObject = (directory ++ "/runtime-supervisor.o")
+            targetArgs = if eqString targetTriple "" then [] else ["--target", targetTriple]
+            frontend =
+              compiler
+                : S.append
+                  (S.concatMap (\path -> ["-i", path]) includes)
+                  (S.append ("--emit-object" : "--object" : code : targetArgs) [source])
+            runtimeCommand =
+              S.append
+                ( clang
+                    : S.append
+                      (O.words "-O2 -std=c11 -c")
+                      ( if splitRuntime
+                          then ["-DMLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR=1"]
+                          else []
+                      )
+                )
+                (S.append (runtime : flags) ["-o", object])
+            supervisorCommand =
+              S.append
+                (clang : O.words "-O2 -std=c11 -c")
+                ( S.append
+                    ((O.parent runtime ++ "/mlf_process_supervisor.c") : flags)
+                    ["-o", supervisorObject]
+                )
+            runtimeCommands =
+              runtimeCommand : (if splitRuntime then [supervisorCommand] else [])
+            runtimeObjects =
+              object : (if splitRuntime then [supervisorObject] else [])
+            linkCommand =
+              S.append
+                ( clang
+                    : S.append
+                      (if streamLink then ["--mlf-wait-objects"] else [])
+                      (code : S.append runtimeObjects flags)
+                )
+                ["-lm", "-o", binary]
+            readyCommands =
+              S.map
+                (\path -> ["/usr/bin/touch", path ++ ".ready"])
+                (S.snoc runtimeObjects code)
+            commands =
+              if streamLink
+                then frontend : S.append runtimeCommands (S.snoc readyCommands linkCommand)
+                else frontend : S.append runtimeCommands [linkCommand]
+            runtimeIndices =
+              1 : (if splitRuntime then [2] else [])
+            producers = 0 : runtimeIndices
+            readyProducers = S.snoc runtimeIndices 0
+            dependencies =
+              if streamLink
+                then
+                  []
+                    : S.append
+                      (S.map (\_ -> []) runtimeCommands)
+                      (S.snoc (S.map (\index -> [index]) readyProducers) [])
+                else [] : S.snoc (S.map (\_ -> []) runtimeCommands) producers
+            runtimeOutputs =
+              (directory ++ "/runtime.stdout") : (if splitRuntime then [directory ++ "/runtime-supervisor.stdout"] else [])
+            readyOutputs =
+              (directory ++ "/runtime-ready.stdout")
+                : S.append
+                  ( if splitRuntime
+                      then [directory ++ "/runtime-supervisor-ready.stdout"]
+                      else []
+                  )
+                  [directory ++ "/object-ready.stdout"]
+            outputs =
+              if streamLink
+                then (directory ++ "/frontend.stdout") : S.append runtimeOutputs (S.snoc readyOutputs (directory ++ "/link.stdout"))
+                else (directory ++ "/frontend.stdout") : S.append runtimeOutputs [directory ++ "/link.stdout"]
+            runtimePhases = if splitRuntime then "runtime runtime-supervisor" else "runtime"
+            readyPhases =
+              if splitRuntime
+                then "runtime-ready runtime-supervisor-ready object-ready"
+                else "runtime-ready object-ready"
+            phases =
+              O.words
+                ( "frontend "
+                    ++ runtimePhases
+                    ++ (if streamLink then " " ++ readyPhases else "")
+                    ++ " link"
+                )
+            annotate group =
+              let stages =
+                    S.zipWith
+                      (\name entry -> J.set "phase" (J.str name) entry)
+                      phases
+                      ( S.zipWith
+                          (\argv entry -> J.set "command" (J.stringArray argv) entry)
+                          commands
+                          (V.array "stages" group)
+                      )
+                  cpu =
+                    S.foldl
+                      addDouble
+                      0.0
+                      (S.map (\row -> V.double 0.0 (J.get "cpu_seconds" row)) stages)
+               in J.set
+                    "cpu_seconds"
+                    (J.Number (formatDouble 9 cpu))
+                    (J.set "stages" (J.Array stages) group)
+        result <-
+          runPipeline
+            directory
+            timeout
+            ( S.zipWith
+                (\deps command -> (deps, command))
+                dependencies
+                (S.zipWith (\output argv -> (directory, "", output, argv)) outputs commands)
+            )
+        case result of
+          Left error ->
+            do
+              presentPipe <- fileExists (directory ++ "/pipeline.json")
+              if presentPipe
+                then do
+                  raw <- readFile (directory ++ "/pipeline.json")
+                  case J.parse raw of
+                    Left _ -> return ()
+                    Right group -> J.write (directory ++ "/pipeline.json") (annotate group)
+                else return ()
+              return (Left error)
+          Right group ->
+            do
+              let sample = annotate group
+              J.write (directory ++ "/pipeline.json") sample
+              return (Right (binary, sample))
+
+-- Direct mlf-ncg object emission linked against verified precompiled runtime
+-- archives (MLF-RUNTIME-LIBS-2).
+buildObjectWithArchives ::
+  String ->
+  String ->
+  String ->
+  String ->
+  String ->
+  [String] ->
+  [String] ->
+  [String] ->
+  Double ->
+  IO (Either String (String, J.Json))
+buildObjectWithArchives directory compiler clang targetTriple source archiveArgs flags includes timeout =
+  do
+    present <- directoryExists directory
+    files <- if present then O.entries directory else return []
+    if S.not (S.null files)
+      then return (Left "build directory must be fresh")
+      else do
+        O.mkdir directory
+        let code = (directory ++ "/program.o")
+            binary = (directory ++ "/pending-executable")
+        streaming <- getEnv "MLF_BENCH_STREAM_LLVM"
+        O.require
+          (eqString streaming "")
+          "LLVM streaming is not valid with mlf-ncg object emission"
+        linking <- getEnv "MLF_BENCH_STREAM_LINK"
+        O.require
+          (eqString linking "" || eqString linking "1")
+          "invalid prestarted link setting"
+        let streamLink = eqString linking "1"
+            targetArgs = if eqString targetTriple "" then [] else ["--target", targetTriple]
+            frontend =
+              compiler
+                : S.append
+                  (S.concatMap (\path -> ["-i", path]) includes)
+                  (S.append ("--emit-object" : "--object" : code : targetArgs) [source])
+            readyCommand = ["/usr/bin/touch", code ++ ".ready"]
+            linkCommand =
+              S.append
+                ( clang
+                    : S.append
+                      (if streamLink then ["--mlf-wait-objects"] else [])
+                      (code : S.append archiveArgs flags)
+                )
+                ["-lm", "-o", binary]
+            commands =
+              if streamLink
+                then [frontend, readyCommand, linkCommand]
+                else [frontend, linkCommand]
+            dependencies =
+              if streamLink
+                then [[], [0], []]
+                else [[], [0]]
+            outputs =
+              if streamLink
+                then
+                  [ directory ++ "/frontend.stdout",
+                    directory ++ "/object-ready.stdout",
+                    directory ++ "/link.stdout"
+                  ]
+                else [directory ++ "/frontend.stdout", directory ++ "/link.stdout"]
+            phases =
+              if streamLink
+                then O.words "frontend object-ready link"
+                else O.words "frontend link"
+            annotate group =
+              let stages =
+                    S.zipWith
+                      (\name entry -> J.set "phase" (J.str name) entry)
+                      phases
+                      ( S.zipWith
+                          (\argv entry -> J.set "command" (J.stringArray argv) entry)
+                          commands
+                          (V.array "stages" group)
+                      )
+                  cpu =
+                    S.foldl
+                      addDouble
+                      0.0
+                      (S.map (\row -> V.double 0.0 (J.get "cpu_seconds" row)) stages)
+               in J.set
+                    "cpu_seconds"
+                    (J.Number (formatDouble 9 cpu))
+                    (J.set "stages" (J.Array stages) group)
+        result <-
+          runPipeline
+            directory
+            timeout
+            ( S.zipWith
+                (\deps command -> (deps, command))
+                dependencies
+                (S.zipWith (\output argv -> (directory, "", output, argv)) outputs commands)
+            )
+        case result of
+          Left error ->
+            do
+              presentPipe <- fileExists (directory ++ "/pipeline.json")
+              if presentPipe
+                then do
+                  raw <- readFile (directory ++ "/pipeline.json")
+                  case J.parse raw of
+                    Left _ -> return ()
+                    Right group -> J.write (directory ++ "/pipeline.json") (annotate group)
+                else return ()
+              return (Left error)
+          Right group ->
+            do
+              let sample = annotate group
+              J.write (directory ++ "/pipeline.json") sample
+              return (Right (binary, sample))
+
 validateSelection :: J.Json -> J.Json -> Either String ()
 validateSelection configuration manifest =
   do

@@ -473,18 +473,25 @@ checks.
 
 The native MLF runner executes every independent correctness size and all
 unchanged default inputs, seven samples per workload, fresh objects/binaries,
-checked runtime warm-ups and alternating C/MLF order. Candidate MLF uses the
-generic LLVM/linker backend; C retains its manifest flags. Explicit arguments
-enforce **3x C compilation and 2x C runtime**. No workload filtering,
+checked runtime warm-ups and alternating C/MLF order. Candidate MLF emits
+native objects directly via `mlf-ncg` (`emlf --emit-object`) and links with the
+generic prestarted `ld64.lld` transport; C retains its manifest flags. Explicit
+arguments enforce **3x C compilation and 2x C runtime**. No workload filtering,
 threshold relaxation or `continue-on-error` is allowed. A known regex-redux
 performance failure stays a failed gate. Historical nine-workload reports do
 not establish that the new complete ten-workload gate passes.
 
-`benchmark-game-macos-arm64` retains results, raw outputs, executables, LLVM and
-object hashes, commands, per-stage wall/CPU time and RSS, candidate and
+`benchmark-game-macos-arm64` retains results, raw outputs, executables, object
+hashes, commands, per-stage wall/CPU time and RSS, candidate and
 native-dependency identities, OS/hardware context and helper configurations for
-30 days, even on failure. The final report verifier rejects missing workloads,
-changed inputs, missing samples/telemetry and inconsistent performance verdicts.
+30 days, even on failure. The final report verifier enforces `mlf-ncg` backend
+credentials across the atomically published gate metadata (`--gate`), report and
+environment, verifies exact per-sample MLF and C compilation, linking, runtime
+and host target-triple commands against the manifest and real output tree,
+confirms pipeline completion (`remaining_children == 0`), stage timing order,
+on-disk objects/binaries/`pipeline.json` digests and zero leftover LLVM IR
+(`program.ll`), and rejects missing workloads, changed inputs, missing
+samples/telemetry and inconsistent performance verdicts.
 The always-running **Complete qualification gate** rejects failed, cancelled,
 skipped, missing or pending prerequisite jobs. **PR gate** alone is not evidence
 of a successful main qualification.
