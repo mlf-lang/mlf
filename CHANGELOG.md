@@ -35,8 +35,13 @@
 - Add portable MLF regular expressions and regex-redux, completing coverage of
   all ten current Benchmarks Game workloads. Pin sequential C/Rust/Haskell
   baselines and their regex dependencies, and check exact output with an
-  independent oracle and native/interpreter regressions. Historical performance
-  results cover nine workloads; regex-redux performance is not yet qualified.
+  independent oracle and native/interpreter regressions. Earlier measurements
+  covered nine workloads. Release qualification now checks all ten, including
+  regex-redux.
+- Compile source files directly in memory by default with `emlf --emit-llvm`,
+  `--emit-llvm-gc` and `--emit-object`. These commands skip
+  `.mlf-build/cache/source-roots/`. Set `MLF_SOURCE_CACHE_DIR` or
+  `MLF_INCREMENTAL=1` to reuse incremental queries on disk.
 
 ## 0.3.0 — 2026-10-22
 

@@ -8,7 +8,7 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Bootstrap.SourceCrate (Compilation, compile, compileClosed, compileScriptWith, sourceProfileKey, needsBuiltin, close, finish, finishWithNewtypes, finishWithFacts, checkedTerm, sourceType, dictionaryIdentities, nameMap, frontendNewtypes, frontendStrictFields) where
+module Bootstrap.SourceCrate (Compilation, compile, compileChecked, compileClosed, compileScriptWith, compileScriptWithChecked, sourceProfileKey, needsBuiltin, close, finish, finishWithNewtypes, finishWithFacts, checkedTerm, sourceType, dictionaryIdentities, nameMap, frontendNewtypes, frontendStrictFields) where
 
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Crate as Crate
@@ -50,15 +50,25 @@ compile ::
   [SourceModule] ->
   [(String, Artifact.CrateInterface)] ->
   IO (Either CompileError Session.SourceRoot)
-compile storage mode sources interfaces = case sources of
-  [] -> ioReturn (Left (CompileError ModuleResolution "no entry module"))
+compile storage mode sources interfaces = do
+  result <- compileChecked storage mode sources interfaces
+  ioReturn (mapLeft Session.sourceFailureError result)
+
+compileChecked ::
+  Session.QueryStorage ->
+  PreludeMode ->
+  [SourceModule] ->
+  [(String, Artifact.CrateInterface)] ->
+  IO (Either Session.SourceFailure Session.SourceRoot)
+compileChecked storage mode sources interfaces = case sources of
+  [] -> ioReturn (Left (Session.SourceCompileError (CompileError ModuleResolution "no entry module")))
   _ ->
     let root = last sources
         owner = Modules.moduleIdentity root
         identity = "emlf:source:" ++ owner
      in if null interfaces && Compiler.standalone root
           then
-            compileScriptWith
+            compileScriptWithChecked
               storage
               root
               []
@@ -67,8 +77,8 @@ compile storage mode sources interfaces = case sources of
                   Right (fromMaybe M.empty names, Nothing, lowered)
               )
           else case Compiler.atPhase ModuleResolution (traverseEither Separate.cleanParsedSource sources) of
-            Left error -> ioReturn (Left error)
-            Right cleaned -> Session.compileSourceRoot storage mode identity owner cleaned interfaces
+            Left error -> ioReturn (Left (Session.SourceCompileError error))
+            Right cleaned -> Session.compileSourceRootChecked storage mode identity owner cleaned interfaces
 
 compileClosed ::
   Session.QueryStorage ->
@@ -116,7 +126,17 @@ compileScriptWith ::
   [(String, Artifact.CrateInterface)] ->
   (SProgram -> Either CompileError (Map String String, Maybe ([DataDecl], [SClassDecl]), (SProgram, Map String String))) ->
   IO (Either CompileError Session.SourceRoot)
-compileScriptWith storage source interfaces lower =
+compileScriptWith storage source interfaces lower = do
+  result <- compileScriptWithChecked storage source interfaces lower
+  ioReturn (mapLeft Session.sourceFailureError result)
+
+compileScriptWithChecked ::
+  Session.QueryStorage ->
+  SourceModule ->
+  [(String, Artifact.CrateInterface)] ->
+  (SProgram -> Either CompileError (Map String String, Maybe ([DataDecl], [SClassDecl]), (SProgram, Map String String))) ->
+  IO (Either Session.SourceFailure Session.SourceRoot)
+compileScriptWithChecked storage source interfaces lower =
   let owner = Modules.moduleIdentity source
       used = Set.fromList compareString (Modules.sourceUsed source)
       choose index =
@@ -164,9 +184,9 @@ compileScriptWith storage source interfaces lower =
               body <- Compiler.atPhase Verification (insertScriptEntry entry local)
               members <- Compiler.atPhase Inference (Inference.extractLoweredDeclarations body)
               Right (names, fromMaybe (declarations, []) headers, Inference.ScriptDeclarations entry (Inference.LoweredDeclarations declarations members dictionaries)) of
-          Left error -> ioReturn (Left error)
+          Left error -> ioReturn (Left (Session.SourceCompileError error))
           Right (names, headers, lowered) ->
-            Session.compileExpressionRootWithPath storage (Modules.sourcePath source) identity owner entry names interfaces headers lowered
+            Session.compileExpressionRootWithPathChecked storage (Modules.sourcePath source) identity owner entry names interfaces headers lowered
 
 insertScriptEntry :: String -> SExpr -> Either String SExpr
 insertScriptEntry entry expression = case expression of

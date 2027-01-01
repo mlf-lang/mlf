@@ -9,7 +9,7 @@ from pathlib import Path
 from artifact_binary_reference import read_document
 from artifact_binary_typed import unpack
 from query_generation import Generation, digest
-from test_direct import dependency_diagnostics, sha
+from test_direct import CommandRunner, dependency_diagnostics, sha
 
 UNIFIED_SOURCE = ('data Box a = Box a\n'
                   'identity value = value\n'
@@ -217,8 +217,96 @@ def check_executable_entry(runner, argv, modes):
                     f'{mode} did not reject the entry before running it or emitting LLVM')
 
 
+def check_emission_cache(parent, compiler, mode):
+    # Give each emitter its own cwd, source and cache. In particular, the
+    # Windows seed must be able to populate the cache with just --emit-object.
+    work = parent.root / mode[2:]
+    work.mkdir()
+    runner = CommandRunner(work, parent.output, parent.receipt, parent.save)
+    (work / 'Local.emlf').write_text(
+        'module Local (answer) where\nimport MLF.Primitive (addInt)\nanswer = addInt 40 2\n')
+    entry = work / 'Main.emlf'
+    entry.write_text('module Main where\nimport Local (answer)\n'
+                     'import MLF.Primitive (printInt)\nmain = printInt answer\n')
+    cache = work / 'explicit cache'
+    default = work / '.mlf-build'
+    blocked = work / 'blocked'
+    blocked.write_text('regular file\n')
+    obj = mode == '--emit-object'
+
+    def emit(label, directory='', setting='', *, error=None, failpoint=''):
+        name = mode[2:] + '-' + label
+        output = work / (label + '.obj')
+        target = ['--target', 'x86_64-pc-windows-gnu', '--object', output] if obj else []
+        command = [compiler, '--no-prelude', '-i', work, mode, *target, entry]
+        env = {'MLF_SOURCE_CACHE_DIR': str(directory), 'MLF_INCREMENTAL': setting,
+               'MLF_QUERY_FAILPOINT': failpoint}
+        if error:
+            rejected = runner.run(name, command, overrides=env, status=1, expected=b'')
+            require(b'Verification: ' + error in rejected.stderr and not output.exists(),
+                    name + ' did not reject an invalid source cache')
+            return
+        result = runner.run(name, command, overrides=env)
+        require_source(runner, name, 'Local', 'Main')
+        if obj:
+            require(result.stdout == b'' and output.stat().st_size > 0, name + ' missing object')
+            return output.read_bytes()
+        require(b'define dso_local i32 @main(' in result.stdout, name + ' missing LLVM entry')
+        return result.stdout
+
+    direct = emit('direct')
+    require(not default.exists(), mode + ' created a default cache')
+    require(emit('cold', cache) == direct, mode + ' cached output differs')
+    generation = published_queries(cache)
+    require(len(generation) == 1 and any(cache.rglob('*.mlfqr')), mode + ' cold cache is empty')
+    require(emit('warm', cache, failpoint='before-index') == direct
+            and published_queries(cache) == generation, mode + ' failed to reuse the generation')
+    require(emit('explicit-on', cache, '1') == direct, mode + ' explicit override failed')
+    emit('bad-directory', blocked, error=b'cannot create source query cache')
+    graph, = cache.rglob('query-graph-v3')
+    scope = graph.parent
+    lock = scope / '.lock'
+    lock.unlink(missing_ok=True)
+    if os.name == 'posix' and os.geteuid() != 0:
+        permissions = scope.stat().st_mode & 0o777
+        scope.chmod(0o555)
+        try:
+            emit('read-only', cache, error=b'cannot acquire source query cache lock')
+            require(not lock.exists(), mode + ' created a lock in a read-only cache')
+        finally:
+            scope.chmod(permissions)
+    else:
+        lock.mkdir()
+        emit('bad-lock', cache, error=b'cannot acquire source query cache lock')
+    require(emit('off', setting='0') == direct and not default.exists(), mode + ' cached with 0')
+    emit('conflict', cache, '0', error=b'MLF_INCREMENTAL=0 cannot be combined with MLF_SOURCE_CACHE_DIR')
+    for value in ('false', '2'):
+        emit('invalid-' + value, setting=value, error=b'invalid MLF_INCREMENTAL')
+    require(not default.exists(), mode + ' published a rejected input')
+    require(emit('on', setting='1') == direct and published_queries(default / 'cache/source-roots'),
+            mode + ' did not restore the default cache')
+    default.rename(work / 'saved-default')
+    default.write_text('regular file\n')
+    require(emit('fallback', setting='1') == direct, mode + ' failed to fall back to memory')
+
+
+def check_transient_emission(runner, compiler, unusable):
+    source = 'main = printInt 42'
+    for label, args, stdin in (('expr', ['--expr', source], None), ('stdin', ['-'], source.encode())):
+        command = [compiler, '--emit-llvm', *args]
+        env = {'MLF_SOURCE_CACHE_DIR': str(unusable), 'MLF_INCREMENTAL': '0'}
+        result = runner.run(label + '-emit', command, stdin=stdin, overrides=env)
+        require(b'define dso_local i32 @main(' in result.stdout, label + ' missed LLVM output')
+        invalid = runner.run(label + '-emit-invalid', command, stdin=stdin, status=1, expected=b'',
+                             overrides={**env, 'MLF_INCREMENTAL': 'false'})
+        require(b'Verification: invalid MLF_INCREMENTAL' in invalid.stderr,
+                label + ' ignored invalid MLF_INCREMENTAL')
+
+
 def check_source_root(runner, compiler):
     work = runner.root
+    for mode in ('--emit-llvm', '--emit-llvm-gc', '--emit-object'):
+        check_emission_cache(runner, compiler, mode)
     # The same independent program is also built through the package and
     # installed-native entry adapters. Its local identity is used at two types.
     common = work / 'Unified.emlf'
@@ -251,6 +339,7 @@ def check_source_root(runner, compiler):
     unusable = work / 'regular-file'
     unusable.write_text('not a cache directory\n')
     no_storage = {'MLF_SOURCE_CACHE_DIR': str(unusable)}
+    check_transient_emission(runner, compiler, unusable)
 
     runner.run('literal-type', [compiler, '--no-prelude', '--type', '--expr', '5'],
                overrides=no_storage, expected=b'Int\n')
@@ -384,6 +473,41 @@ def check_installed_root(runner, compiler):
     owners = {row['dependency'] for row in selected if row['mode'] == 'native' and row['dependency'] != 'runtime'}
     require(owners and owners <= {row['dependency'] for row in checked_rows if row['mode'] == 'ir'},
             'standalone IR and native linking did not consume the same installed dependencies')
+
+    # Only obstruct the admitted scope. The parent stays writable, so an
+    # erroneous retry without the prepared library could create a second one.
+    cache = work / 'installed-source-cache'
+    cache.mkdir()
+    env = {'MLF_SOURCE_CACHE_DIR': str(cache), 'MLF_INCREMENTAL': ''}
+    emit = [*argv, *includes, '--emit-llvm', entry]
+    runner.run('installed-cache-cold', emit, overrides=env, expected=checked)
+    require(modes(runner, 'installed-cache-cold') == checked_rows,
+            'explicit cache changed the prepared IR dependency selection')
+    scope, = cache.iterdir()
+    generation = published_queries(scope)
+    require(len(generation) == 1, 'installed emission did not publish one generation')
+    lock = scope / '.lock'
+    lock.unlink(missing_ok=True)
+    lock.mkdir()
+    try:
+        output = work / 'blocked.obj'
+        for mode in ('--emit-llvm', '--emit-llvm-gc', '--emit-object'):
+            target = ['--target', 'x86_64-pc-windows-gnu', '--object', output] if mode == '--emit-object' else []
+            error = runner.run('installed-locked-' + mode[2:], [*argv, *includes, mode, *target, entry],
+                               overrides=env, status=1, expected=b'')
+            require(b'Verification: cannot acquire source query cache lock' in error.stderr
+                    and not output.exists() and list(cache.iterdir()) == [scope],
+                    mode + ' bypassed the explicit cache lock or emitted an object')
+    finally:
+        lock.rmdir()
+    error = runner.run('installed-cache-publish', emit, status=1, expected=b'',
+                       overrides={**env, 'MLF_QUERY_FAILPOINT': 'before-results'})
+    require(b'Verification: query publication interrupted before results' in error.stderr
+            and list(cache.iterdir()) == [scope], 'publication failure retried another scope')
+    runner.run('installed-cache-restored', emit, overrides=env, expected=checked)
+    require(modes(runner, 'installed-cache-restored') == checked_rows and list(cache.iterdir()) == [scope]
+            and published_queries(scope) == generation, 'restored lock changed the prepared cache scope')
+
     linked = report['link_objects']
     link = next(row for row in report['commands'] if row['phase'] == 'link')['command']
     require(len(linked) >= 2 and all(row['path'] in link and sha(row['path']) == row['sha256'] for row in linked),
