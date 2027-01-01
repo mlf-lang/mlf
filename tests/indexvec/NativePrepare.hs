@@ -130,6 +130,7 @@ run = do
   callbackCache
   doublePrimitives
   doubleArrayWorkers
+  directArrayOperands
   doubleTailWorkers
   let int = T.XCon "Int" []
       unit = T.XCon "()" []
@@ -797,9 +798,8 @@ doubleArrayWorkers = do
               h <- thunk bx b2
               (v, ss) <- forced h boxed1
               case ss of
-                LLoad u0 LF64 (LReg q1) 0 : LBin add LF64 LFAdd (LReg lhs) (LReg rhs) : b : LLoad d LF64 (LReg value) 0 : savedOps -> do
-                  out <- box add b
-                  assert "slow path uses both saved boxes, with no reread" ((bw, v, u0, out) == (q1, lhs, rhs, value) && store d ix savedOps)
+                LLoad u0 LF64 (LReg q1) 0 : LBin add LF64 LFAdd (LReg lhs) (LReg rhs) : savedOps ->
+                  assert "slow path uses both saved boxes and stores the sum directly, with no reread" ((bw, v, u0) == (q1, lhs, rhs) && store add ix savedOps)
                 _ -> fail "unexpected boxed sum"
               pure h
           (v2, ss2) <- forced saved boxed2
@@ -846,6 +846,125 @@ arrayTrap :: H.Int -> LowBlock -> Bool
 arrayTrap label block = case block of
   LowBlock l [] [LCall [] (LSymbol f) []] LTrap -> l == label && H.unpack f == "mlf_bounds_failure"
   _ -> False
+
+-- A boxed Int reaches exactly one signed conversion or the original checked
+-- helper. Verify the edge arguments as well as the downstream value.
+checkedConversion :: H.Int -> H.Int -> [LowBlock] -> IO (H.Int, [LowInst], LowTerm)
+checkedConversion value start blocks = do
+  let at k = case [b | b@(LowBlock i _ _ _) <- blocks, i == k] of
+        [b] -> pure b
+        _ -> fail "missing conversion block"
+  LowBlock _ [] [LUnary bits LI64 (LBitcast LGc) (LReg v), LUnary tag LI1 (LTrunc LI64) (LReg a)] (LBranch (LReg c) (LowEdge yes []) (LowEdge no [])) <- at start
+  LowBlock _ [] [LBin n LI64 LAShr (LReg b) (LImm 1), LUnary d LF64 LSIToFP (LReg w)] (LJump (LowEdge j [LReg u])) <- at yes
+  LowBlock _ [] [LCall [(f, LF64)] (LSymbol sym) [(LGc, LReg x)]] (LJump (LowEdge k [LReg z])) <- at no
+  LowBlock _ [(r, LF64)] ops done <- at j
+  assert "small tag, signed payload and checked heap conversion" $
+    H.unpack sym == "mlf_int_to_double" && [v, a, b, c, w, u, x, z, k] == [value, bits, bits, tag, n, d, value, f, j]
+  pure (r, ops, done)
+
+-- Bypass worker recognition to exercise execution of individual operations.
+directArrayOperands :: IO ()
+directArrayOperands = do
+  let [arr, x, y, i, u] = [T.XName k "slot" | k <- [1 .. 5]]
+      var = IR.CVar
+      op p = IR.mkApp (IR.CPrim p)
+      bind a n r b = op T.PIOBind [a, IR.CLam n r b]
+      readAt = op T.PReadDoubleArray [var arr, IR.CInt 0]
+      start = bind readAt x IR.RepDouble
+      put p v = op p [var arr, IR.CInt 1, v]
+      store = put T.PWriteDoubleArray
+      one = IR.CDouble 1
+      ret v = op T.PIOReturn [v]
+      cond p = op T.PIfThenElse [op p [var x, one], ret (IR.CInt 1), ret (IR.CInt 2)]
+      reps = IM.fromList [(2, IR.RepDouble), (3, IR.RepDouble), (4, IR.RepInt)]
+      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty reps
+      ctx = Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+      sig s = case runtimeSignature s of
+        T.Nothing -> NativeHelpers.helperSignature s
+        found -> found
+      verify = checked . verifyLow sig
+      emit ts scope exit term = do
+        let go vs = Lower.lower ctx (scope vs) exit term
+        (fn, _) <- checked (Closure.entryFunction "exec" False ts [LGc] go Closure.initial)
+        verify fn
+        checkHelperPaths verify fn
+        let (_, clean) = NCG.cleanLowResult (Specialize.specialize fn)
+        checkHelperPaths verify clean
+        pure fn
+      direct = emit [LGc, LGc] (\vs -> Closure.localScope [arr, i] vs [0, 1]) (Lower.DirectResult Lower.Return)
+      code (LowFunction _ _ _ _ bs) = [o | LowBlock _ _ ops _ <- bs, o <- ops]
+      calls fn = [H.unpack f | LCall _ (LSymbol f) _ <- code fn]
+      raw fn = "mlf_double" `notElem` calls fn
+      accept = Lower.localDoubleRead ctx True x
+      seqCase = IR.mkSeqCore IR.RepPtr (var x)
+      body = store (var x)
+      strict = op T.PSeq [var x, body]
+      copy = IR.CLet y IR.RepDouble (var x) (store (var y))
+  forM_ [body, copy, strict, seqCase body, cond T.PLtDouble, cond T.PEqDouble, put T.PWriteIntArray (op T.PDoubleToBits [var x]), store (op T.PSqrtDouble [op T.PDivDouble [op T.PSubDouble [one, var x], var x]])] $ \b -> do
+    fn <- direct (start b)
+    assert "a strict local read never allocates a Double" $
+      accept b && raw fn && length [() | LLoad _ LF64 _ _ <- code fn] == 1
+  let cmp = cond T.PLtDouble
+      scope vs = Closure.localScope [arr] vs [0]
+  forM_ [Lower.DirectWorker, Lower.IOAction T.Nothing Lower.Return] $ \exit -> do
+    fn <- emit [LGc] scope exit (start cmp)
+    assert "strict branch works in workers and executing action callbacks" (raw fn)
+  assert "a returned action descriptor keeps the saved value" $
+    not (Lower.localDoubleRead ctx False x body) && Lower.localDoubleRead ctx False x (bind body u IR.RepPtr (ret (IR.CInt 0)))
+  forM_ [T.PAddDouble, T.PMulDouble] $ \p ->
+    forM_ [[var x, one], [one, var x]] $ \args -> do
+      let b = store (op p args)
+      fn <- direct (start b)
+      assert "add/mul preserve the read box and never rebox the result" (not (accept b) && length (filter (== "mlf_double") (calls fn)) == 1)
+  let escape = ret (var x)
+      delayed = ret (op T.PDoubleToBits [var x])
+      rec n = IR.CLetRec [(n, IR.RepDouble, var x)] (ret (var n))
+      join n = IR.CJoin IR.JoinIO u [(IR.RepDouble, n)] escape (ret (IR.CInt 0))
+      alt n = IR.CCase (IR.CInt 0) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern (T.Just n)) escape]
+      deep = foldl' (\b _ -> op T.PSqrtDouble [b]) (var x) [1 .. 50000 :: Int]
+  forM_ [escape, delayed, IR.CApp (var y) (var x), IR.CApp (IR.CCon "Just") (var x), IR.CLam y IR.RepPtr escape, rec y, join y, alt y, IR.CLet y IR.RepDouble (var x) (ret (var y)), store deep] $ \b ->
+    assert "reject escape, hidden uses, or an exhausted budget" (not (accept b))
+  forM_ [IR.CLam x IR.RepPtr escape, rec x, join x, alt x, IR.CLet x IR.RepDouble one escape, bind readAt x IR.RepDouble escape] $ \b ->
+    assert "a shadowed binder cannot use the read" (accept b)
+
+  let byte = put T.PWriteByteArray
+  LowFunction _ _ _ _ bs <- direct (byte (var i))
+  case bs of
+    [ LowBlock 0 [] bounds (LBranch (LReg c) (LowEdge ok []) (LowEdge bad [])),
+      err,
+      LowBlock v [] [LUnary bits LI64 (LBitcast LGc) (LReg 1), LUnary small LI1 (LTrunc LI64) (LReg b), LCmp fits LI64 LULt (LReg w) (LImm 512), LBin both LI1 LAnd (LReg l) (LReg h)] (LBranch (LReg test) (LowEdge t []) (LowEdge e [])),
+      LowBlock yes [] [LBin n LI64 LAShr (LReg a) (LImm 1), LUnary narrow LI8 (LTrunc LI64) (LReg source)] (LJump (LowEdge j [LReg fast])),
+      LowBlock no [] [LCall [(slow, LI8)] (LSymbol name) [(LGc, LReg 1)]] (LJump (LowEdge k [LReg result])),
+      LowBlock end [(value, LI8)] [LLoad ptr LPtr (LReg 0) 8, LBin dest LPtr LAdd (LReg base) (LReg ix), LStore LI8 (LReg payload) (LReg addr) 0] (LRet [LImm 12])
+      ] ->
+        assert "bounds before tag and unsigned range, same original handle on failure, derive address only after join" $
+          arrayBounds 0 1 ix c bounds
+            && arrayTrap bad err
+            && H.unpack name == "mlf_byte"
+            && [v, a, b, w, l, h, test, yes, no, source, fast, result, j, k, base, payload, addr] == [ok, bits, bits, bits, small, fits, both, t, e, n, narrow, slow, end, end, ptr, value, dest]
+    _ -> fail "byte fast path"
+  forM_ [IR.CInt (-1), IR.CInt 0, IR.CInt 255, IR.CInt 256, IR.CInt 4611686018427387904, IR.CBool True] $ \v -> do
+    fn <- direct (byte v)
+    assert "type/range errors keep the runtime edge" (filter (== "mlf_byte") (calls fn) == ["mlf_byte"])
+  let convert a = op T.PIntToDouble [a]
+      writeWord = store (convert (var i))
+      unboxed [a, w] = Closure.addBinding (scope [a]) i (Closure.UnboxedInt w)
+      unboxed _ = error "arity"
+  worker <- emit [LGc, LI64] unboxed (Lower.DirectResult Lower.Return) writeWord
+  assert "an unboxed Int converts without a heap round trip" $
+    raw worker && calls worker == ["mlf_bounds_failure"] && length [() | LUnary _ LF64 LSIToFP (LReg 1) <- code worker] == 1
+  let (_, clean) = NCG.cleanLowResult (Specialize.specialize worker)
+  forM_ [NCG.helperInput worker, NCG.specializedInput clean] $ \input -> do
+    forM_ [X64Phys.ABISysV64, X64Phys.ABIWin64] $ \abi -> do
+      stream <- X64Fixup.stream <$> checked (X64Lower.lowerInput abi (X64Verify.StrictReturns (const T.Nothing)) input)
+      assert "cvtsi2sd from 64-bit signed register" (length [() | X64Phys.XCvtsi2sd (X64Phys.XMM _) (X64Phys.R _) <- stream] == 1)
+    forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
+      stream <- Arm64Fixup.stream <$> checked (Arm64Lower.lowerInput abi ArmVerify.OptInPublicPair input)
+      assert "scvtf from 64-bit signed register" (length [() | Arm64Phys.ASCVTF (Arm64Phys.D _) (Arm64Phys.X _) <- stream] == 1)
+  forM_ [0, -1, 9007199254740992, 9007199254740993, 9007199254740995, -9007199254740993, 4611686018427387903, -4611686018427387904, 4611686018427387904, minBound] $ \v -> do
+    fn <- direct (store (convert (IR.CInt v)))
+    assert "only small tags select signed conversion" $
+      raw fn && length [() | LUnary _ LF64 LSIToFP _ <- code fn] == 1 && "mlf_int_to_double" `elem` calls fn
 
 -- Only the result of the boxed equality on this counter may choose
 -- the exit edge. The decrement consumes the same incoming slot.
@@ -907,10 +1026,11 @@ doubleTailWorkers = do
   case cs of
     LowBlock 0 [] [LCall [(v, LGc)] (LSymbol peek) [(LGc, LReg 0)], LUnary b LI64 (LBitcast LGc) (LReg a), LUnary c LI1 (LTrunc LI64) (LReg k)] (LBranch (LReg cond) (LowEdge ready []) (LowEdge slow [])) : more -> do
       assert "peek, then independently test the small Int tag before any force" (H.unpack peek == "mlf_peek" && [v, b, c] == [a, k, cond])
-      case [ops | LowBlock l [] ops _ <- more, l == ready] of
-        [[LCall [(d, LF64)] (LSymbol conv) [(LGc, LReg x)], LCall [(_, LGc)] (LSymbol callee) ((LGc, LReg y) : args)]] ->
+      (d, ops, _) <- checkedConversion v ready more
+      case ops of
+        [LCall [(_, LGc)] (LSymbol callee) ((LGc, LReg y) : args)] ->
           assert "only one coordinate computation before the typed call" $
-            H.unpack conv == "mlf_int_to_double" && H.unpack callee == loopName && x == v && y == v && length args == 11 && [i | (LF64, LReg i) <- args] == replicate 11 d
+            H.unpack callee == loopName && y == v && length args == 11 && [i | (LF64, LReg i) <- args] == replicate 11 d
         _ -> fail "unexpected typed call"
       assert "miss uses only the boxed worker" $
         [H.unpack s | LowBlock l _ ops _ <- more, l == slow, LCall _ (LSymbol s) _ <- ops, take 7 (H.unpack s) == "mlf.io."] == [H.unpack (Lower.ioSymbol self)]
@@ -985,9 +1105,10 @@ doubleTailWorkers = do
     case entryBlocks of
       LowBlock 0 [] [LCall [(k, LGc)] (LSymbol peek) [(LGc, LReg 1)], LUnary w LI64 (LBitcast LGc) (LReg p), LUnary tag LI1 (LTrunc LI64) (LReg w1)] (LBranch (LReg c) (LowEdge good []) (LowEdge miss [])) : remaining -> do
         assert "seed uses the independently checked Int" (H.unpack peek == "mlf_peek" && [p, w1, c] == [k, w, tag] && good /= miss)
-        case [ops | LowBlock j [] ops (LRet [LImm 35]) <- remaining, j == good] of
-          [[LCall [(v, LF64)] (LSymbol conv) [(LGc, LReg i)], LUnary z LF64 LFSqrt (LReg v1), LCall [(_, LGc)] (LSymbol target) [(LGc, LReg 0), (LGc, LImm 100001), (LF64, LReg z1)]]] ->
-            assert "seed enters the LF64 slot without changing NaN bits" (H.unpack conv == "mlf_int_to_double" && H.unpack target == loopName && [i, v1, z1] == [k, v, z])
+        (v, ops, end) <- checkedConversion k good remaining
+        case (ops, end) of
+          ([LUnary z LF64 LFSqrt (LReg v1), LCall [(_, LGc)] (LSymbol target) [(LGc, LReg 0), (LGc, LImm 100001), (LF64, LReg z1)]], LRet [LImm 35]) ->
+            assert "seed enters the LF64 slot without changing NaN bits" (H.unpack target == loopName && [v1, z1] == [v, z])
           _ -> fail "missing computed seed"
       _ -> fail "seed readiness guard"
     case loop f of

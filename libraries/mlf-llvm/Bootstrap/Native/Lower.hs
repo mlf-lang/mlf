@@ -2356,6 +2356,60 @@ returnIO next value = do
   emit inst
   finish next (LReg r)
 
+-- Follow only the executing bind spine. A delayed argument can allocate
+-- a callback even if its only use is a comparison. Check such subtrees
+-- for *all* captures (including a named worker's implicit arguments).
+-- Never carry a read through add/mul: SSE2 may exchange NaN payloads.
+localDoubleRead :: Context -> Bool -> XName -> IR.CoreExpr -> Bool
+localDoubleRead ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) executing name body =
+  let local n = L.not (IS.member (nameId n) excluded || IM.member (nameId n) roots || skipLet ctx n)
+      hide ids n = IS.delete (nameId n) ids
+      go ids direct term =
+        let tracked n = IS.member (nameId n) ids
+            alias arg = case arg of
+              IR.CVar n -> tracked n
+              _ -> False
+            clear arg = L.not (L.any tracked (captureNames ctx arg))
+            -- Both sides must lower as scalars. Otherwise checkedOperands
+            -- would have to reconstruct a box for the read.
+            scalar arg = case arg of
+              IR.CVar n -> tracked n || (declaredRep ctx n IR.RepDouble && clear arg)
+              IR.CDouble _ -> True
+              IR.CApp (IR.CPrim PSqrtDouble) v -> scalar v
+              IR.CApp (IR.CApp (IR.CPrim PSubDouble) a) b -> scalar a && scalar b
+              IR.CApp (IR.CApp (IR.CPrim PDivDouble) a) b -> scalar a && scalar b
+              _ -> False
+            strict arg = case arg of
+              IR.CApp (IR.CApp (IR.CPrim PLtDouble) a) b -> scalar a && scalar b || clear arg
+              IR.CApp (IR.CApp (IR.CPrim PEqDouble) a) b -> scalar a && scalar b || clear arg
+              IR.CApp (IR.CPrim PDoubleToBits) a -> scalar a || clear arg
+              _ -> clear arg
+            next = go ids direct
+            seqUse a rest = (alias a || strict a) && next rest
+         in IS.null ids || case term of
+              IR.CLet n _ rhs rest ->
+                if alias rhs
+                  then local n && go (IS.insert (nameId n) ids) direct rest
+                  else clear rhs && go (hide ids n) direct rest
+              IR.CCase scrut binder _ alts -> case IR.isSeqCore term of
+                Just (a, rest) -> seqUse a rest
+                Nothing ->
+                  let inner = case binder of
+                        Just n -> hide ids n
+                        Nothing -> ids
+                      arm (IR.CoreAlt pat rhs) = go (L.foldlStrict hide inner (IR.patternNames pat)) direct rhs
+                   in strict scrut && L.all arm alts
+              IR.CApp (IR.CApp (IR.CPrim PSeq) a) rest -> seqUse a rest
+              IR.CApp (IR.CApp (IR.CApp (IR.CPrim PIfThenElse) c) y) n -> strict c && next y && next n
+              IR.CApp (IR.CApp (IR.CPrim PIOBind) act) (IR.CLam n _ rest) ->
+                directIO ctx act && go ids True act && go (hide ids n) direct rest
+              IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteDoubleArray) a) i) v ->
+                clear a && clear i && (direct && scalar v || clear v)
+              IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteIntArray) a) i) v ->
+                clear a && clear i && (direct && strict v || clear v)
+              _ -> clear term
+   in local name && Core.remainingCoreSize 512 body >= 0 && go (IS.singleton (nameId name)) executing body
+
 -- A direct IO operation takes place on invocation of the continuation,
 -- never while creating the enclosing action. A continuation may hand a
 -- subsequent action back to the runtime loop for handlers and blocking IO.
@@ -2366,10 +2420,23 @@ stepIO ctx scope width next wantValue term =
    in case IR.applications term of
         (IR.CPrim PIOBind, [act, IR.CLam x _ body]) ->
           if directIO ctx act
-            then do
-              v <- valueIn DirectResult ctx scope act
+            then
               let following = if wantValue then DirectResult next else IOAction width next
-              lower ctx (addLocal scope x v (CG.ioActionProducesWhnf act)) following body
+                  boxedRead = do
+                    v <- valueIn DirectResult ctx scope act
+                    lower ctx (addLocal scope x v (CG.ioActionProducesWhnf act)) following body
+               in case act of
+                    IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) a) i ->
+                      if localDoubleRead ctx wantValue x body
+                        then do
+                          base <- evaluate ctx scope a
+                          ix <- evaluate ctx scope i
+                          k <- E.indexValue base ix
+                          address <- E.cell base k False
+                          d <- load LF64 address 0
+                          lower ctx (addBinding scope x (UnboxedDouble d)) following body
+                        else boxedRead
+                    _ -> boxedRead
             else ordinary
         (IR.CVar n, args@(_ : _)) -> case IM.lookup (nameId n) (ioModes ctx) of
           Just (arity, mode) ->
@@ -2396,6 +2463,18 @@ stepIO ctx scope width next wantValue term =
                 Nothing -> ordinary
               else ordinary
           Nothing -> ordinary
+        (IR.CPrim PWriteDoubleArray, [a, i, rhs]) ->
+          if wantValue
+            then do
+              base <- evaluate ctx scope a
+              ix <- evaluate ctx scope i
+              k <- E.indexValue base ix
+              arg <- doubleOperand ctx scope rhs
+              d <- case arg of
+                ScalarDouble v _ -> result v
+                BoxedOperand v -> unboxDouble v
+              E.storeCell base k LF64 False d >>= finish next
+            else ordinary
         (IR.CPrim p, args) ->
           if wantValue && Core.isDirectIOPrimitive p (L.length args)
             then do
@@ -3005,12 +3084,18 @@ doubleOperandWith :: Bool -> Context -> Scope -> IR.CoreExpr -> Build Supply Dou
 doubleOperandWith readyInts ctx scope@(Scope locals _) term =
   let integer arg = case arg of
         IR.CInt _ -> True
-        IR.CVar n -> isUnboxedLocalInt scope arg || declaredRep ctx n IR.RepInt
+        IR.CVar n -> declaredRep ctx n IR.RepInt
         _ -> False
-      fromInt stack proven x =
-        if proven
-          then call LF64 (LSymbol "mlf_int_to_double") [(LGc, x)] >>= scalar stack
-          else emitPrimitive PIntToDouble [x] >>= boxed stack
+      convert w = define (\r -> LUnary r LF64 LSIToFP w)
+      fromInt stack proven x = do
+        bits <- cast LGc LI64 x
+        small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+        let fast = binary LI64 LAShr bits (LImm 1) >>= convert
+            slow =
+              if proven
+                then runtime "mlf_int_to_double" [x]
+                else emitPrimitive PIntToDouble [x] >>= unboxDouble
+        choice LF64 small fast slow >>= scalar stack
       resume stack value = case stack of
         [] -> result value
         DoubleFromBits : rest -> do
@@ -3044,7 +3129,10 @@ doubleOperandWith readyInts ctx scope@(Scope locals _) term =
                   Nothing -> ordinary
                 (IR.CPrim PSqrtDouble, [a]) -> enter (DoubleSqrt : stack) a
                 (IR.CPrim PIntToDouble, [IR.CApp (IR.CPrim PDoubleToBits) a]) -> enter (DoubleFromBits : stack) a
-                (IR.CPrim PIntToDouble, [a]) -> evaluate ctx scope a >>= fromInt stack (readyInts || integer a)
+                (IR.CPrim PIntToDouble, [a]) ->
+                  if isUnboxedLocalInt scope a
+                    then evaluateInt 0 ctx scope a >>= convert >>= scalar stack
+                    else evaluate ctx scope a >>= fromInt stack (readyInts || integer a)
                 (IR.CVar callee, args) -> case directDoubleWorker ctx callee args of
                   Just (f, entry) -> do
                     actual <- preparePrivateArgs ctx scope f entry args
