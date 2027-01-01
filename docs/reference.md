@@ -229,7 +229,7 @@ its fixed standard library and runtime:
 .mlf-build/snake
 ```
 
-File compilation reuses checked declaration groups under
+Native executable builds reuse checked declaration groups under
 `.mlf-build/cache/source-roots/` in the working directory. Each native invocation
 emits LLVM for the user root, compiles it with Clang `-O2`, and links the
 installed objects. `--compile SOURCE -o OUTPUT`
@@ -259,6 +259,15 @@ eMLF directly through the same checked xMLF boundary, use
 `emlf --emit-llvm examples/snake.emlf` or `emlf --emit-llvm --expr 'printInt 42'`.
 Both commands write only LLVM IR to standard output. The source entry must
 have type `IO ()`. `--no-prelude` also applies to `--emit-llvm`.
+
+For a source file, `emlf --emit-llvm`, `--emit-llvm-gc` and `--emit-object`
+compile directly in memory by default. To reuse checked groups between
+invocations, set `MLF_INCREMENTAL=1` for `.mlf-build/cache/source-roots/`
+or set `MLF_SOURCE_CACHE_DIR` to a directory of your choice. If the compiler
+cannot create or lock the default cache, it falls back to memory. An explicit
+directory must be usable. These commands reject `MLF_INCREMENTAL=0` with a nonempty
+directory setting for a file and reject values other than `0`, `1` or empty
+for `MLF_INCREMENTAL`. Expressions and stdin always stay in memory.
 
 For a manifest-driven native executable, the package manager builds, links,
 and runs the selected target:

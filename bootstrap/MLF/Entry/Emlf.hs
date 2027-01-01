@@ -697,7 +697,11 @@ sourceCommand :: PreludeMode -> [String] -> Command -> [String] -> [String] -> I
 sourceCommand mode paths command args arguments = case parseSource True arguments of
   Left message -> fatal message
   Right source -> do
-    compiled <- Prepared.compileSourceWithDecisions Mode.emit mode paths source
+    let policy = case command of
+          EmitSource -> Prepared.DirectUnlessRequested
+          EmitObject _ _ -> Prepared.DirectUnlessRequested
+          _ -> Prepared.DefaultPersistentCache
+    compiled <- Prepared.compileSourceWithDecisionsFor policy Mode.emit mode paths source
     case compiled of
       Left error -> fatal (C.prettyError error)
       Right result -> case command of

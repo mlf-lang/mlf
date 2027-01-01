@@ -13,6 +13,8 @@ module MLF.PreparedCompiler
     readSource,
     Compilation,
     compileSource,
+    SourceCachePolicy (..),
+    compileSourceWithDecisionsFor,
     compileSourceWithDecisions,
     compileSourceAndDecisions,
     compileFileWithPrelude,
@@ -410,7 +412,7 @@ compileNativeUsing produce report mode paths source =
                     reportNativeFallback err
                     ioReturn (Left err)
                   Left err -> ioReturn (Left err)
-                  Right graph -> compileLoadedSource report source mode paths (Just dependency) graph (emitNativeRoot produce dependency graph)
+                  Right graph -> compileLoadedSource DefaultPersistentCache report source mode paths (Just dependency) graph (emitNativeRoot produce dependency graph)
     )
 
 reportNativeFallback err = putErr ("native library fallback: " ++ Core.prettyError err ++ "\n")
@@ -853,11 +855,41 @@ sourcePlan mode graph candidate =
                             else Right lexical
           _ -> Right plan
 
-sourceStorage source mode paths defaults graph interfaces = case source of
-  SourceFile file -> do
+data SourceCachePolicy = DefaultPersistentCache | DirectUnlessRequested
+
+-- Resolve the invocation once. Only a disk cache needs a scope for each
+-- candidate's admitted interfaces.
+data SourceCache = LocalCache Session.QueryStorage | FileCache String String
+
+resolveSourceCache :: SourceCachePolicy -> Source -> IO (Either CompileError SourceCache)
+resolveSourceCache policy source = do
+  setting <- case policy of
+    DefaultPersistentCache -> ioReturn ""
+    DirectUnlessRequested -> getEnv "MLF_INCREMENTAL"
+  if not (eqString setting "" || eqString setting "0" || eqString setting "1")
+    then ioReturn (Left (CompileError Verification ("invalid MLF_INCREMENTAL value (expected 0 or 1): " ++ setting)))
+    else case source of
+      SourceFile file -> do
+        override <- getEnv "MLF_SOURCE_CACHE_DIR"
+        let persistent = Right (FileCache file override)
+        ioReturn
+          ( case policy of
+              DefaultPersistentCache -> persistent
+              DirectUnlessRequested ->
+                if eqString override ""
+                  then if eqString setting "1" then persistent else Right (LocalCache Session.DirectQueries)
+                  else
+                    if eqString setting "0"
+                      then Left (CompileError Verification "MLF_INCREMENTAL=0 cannot be combined with MLF_SOURCE_CACHE_DIR")
+                      else persistent
+          )
+      _ -> ioReturn (Right (LocalCache Session.MemoryQueries))
+
+sourceStorage cache mode paths defaults graph interfaces = case cache of
+  LocalCache storage -> ioReturn storage
+  FileCache file override -> do
     path <- canonicalPath file
     cwd <- canonicalPath "."
-    override <- getEnv "MLF_SOURCE_CACHE_DIR"
     let prelude = case mode of ImplicitPrelude -> "implicit"; NoImplicitPrelude -> "explicit"
         dependencies =
           map
@@ -884,7 +916,6 @@ sourceStorage source mode paths defaults graph interfaces = case source of
         base = if useDefault then ".mlf-build/cache/source-roots" else override
         directory = OS.join (OS.join cwd base) scope
     ioReturn (if useDefault then Session.DefaultFileQueries directory else Session.FileQueries directory)
-  _ -> ioReturn Session.MemoryQueries
 
 rootSources input = case input of ModuleSources sources -> sources; PreparedScript script _ -> [script]
 
@@ -986,6 +1017,7 @@ readPreparedModules pin producer owners sources graph = do
 
 compileLoadedSource ::
   forall a.
+  SourceCachePolicy ->
   (Mode.Decision -> IO ()) ->
   Source ->
   PreludeMode ->
@@ -994,7 +1026,7 @@ compileLoadedSource ::
   Modules.LoadedModules ->
   (CompiledRoot -> IO (Either CompileError (a, [Mode.Decision]))) ->
   IO (Either CompileError a)
-compileLoadedSource report source mode paths installed graph use =
+compileLoadedSource policy report source mode paths installed graph use =
   let loaded = S.fromList compareString (map Modules.moduleIdentity (Modules.loadedSources graph))
       relevant raw =
         any
@@ -1015,40 +1047,54 @@ compileLoadedSource report source mode paths installed graph use =
       defaults = case installed of
         Nothing -> []
         Just dependency -> Json.getStrings "source_roots" (installationData dependency)
-      attempt remaining reason =
+      attempt cache remaining reason =
         let selection = case remaining of [] -> Left reason; raw : _ -> Right raw
-            next err = case remaining of [] -> ioReturn (Left err); _ : rest -> attempt rest err
+            next err = case remaining of [] -> ioReturn (Left err); _ : rest -> attempt cache rest err
          in case sourcePlan mode graph selection of
               Left err -> next err
               Right plan@(RootPlan _ interfaces _ _) -> do
-                storage <- sourceStorage source mode paths defaults graph interfaces
+                storage <- sourceStorage cache mode paths defaults graph interfaces
                 run storage remaining next plan
       run storage remaining next (RootPlan input interfaces dependencies admission) = do
         compiled <- case input of
-          ModuleSources sources -> SourceCrate.compile storage mode sources interfaces
+          ModuleSources sources -> SourceCrate.compileChecked storage mode sources interfaces
           PreparedScript script witness ->
-            SourceCrate.compileScriptWith
+            SourceCrate.compileScriptWithChecked
               storage
               script
               interfaces
               (lowerPreparedScript (Modules.sourceSyntax script) mode witness)
         case compiled of
-          Left err -> case (err, remaining) of
-            (CompileError Verification _, _ : _) -> next err
-            _ -> do mapM_ report (sourceRows input "no admitted dependency artifact"); ioReturn (Left err)
+          Left failure -> case (policy, storage, failure) of
+            -- Another candidate would silently replace the requested cache scope.
+            (DirectUnlessRequested, Session.FileQueries _, Session.SourceStorageError err) -> ioReturn (Left err)
+            _ ->
+              let err = Session.sourceFailureError failure
+               in case (err, remaining) of
+                    (CompileError Verification _, _ : _) -> next err
+                    _ -> do mapM_ report (sourceRows input "no admitted dependency artifact"); ioReturn (Left err)
           Right root -> do
             used <- use (CompiledRoot root dependencies admission input interfaces)
             case used of
               Left err -> next err
               Right (result, rows) -> do mapM_ report rows; ioReturn (Right result)
-   in do
+      start cache = do
         registered <- case installed of
           Nothing -> preparedModulePlan mode graph
           Just _ -> ioReturn Nothing
         case registered of
-          Nothing -> attempt candidates (CompileError Verification "no installed checked library")
+          Nothing -> attempt cache candidates (CompileError Verification "no installed checked library")
           Just (Left err) -> ioReturn (Left err)
-          Just (Right plan) -> run Session.MemoryQueries [] (\err -> ioReturn (Left err)) plan
+          Just (Right plan@(RootPlan _ interfaces _ _)) -> do
+            storage <- case policy of
+              DefaultPersistentCache -> ioReturn Session.MemoryQueries
+              DirectUnlessRequested -> sourceStorage cache mode paths defaults graph interfaces
+            run storage [] (\err -> ioReturn (Left err)) plan
+   in do
+        resolved <- resolveSourceCache policy source
+        case resolved of
+          Left err -> ioReturn (Left err)
+          Right cache -> start cache
 
 compileFileWithPrelude mode paths file = compileSource mode paths (SourceFile file)
 
@@ -1058,12 +1104,15 @@ compileSource :: PreludeMode -> [String] -> Source -> IO (Either CompileError Co
 compileSource = compileSourceWithDecisions (\_ -> ioReturn ())
 
 compileSourceWithDecisions :: (Mode.Decision -> IO ()) -> PreludeMode -> [String] -> Source -> IO (Either CompileError Compilation)
-compileSourceWithDecisions report = compileSourceResult report (\value _ -> value)
+compileSourceWithDecisions = compileSourceWithDecisionsFor DefaultPersistentCache
+
+compileSourceWithDecisionsFor :: SourceCachePolicy -> (Mode.Decision -> IO ()) -> PreludeMode -> [String] -> Source -> IO (Either CompileError Compilation)
+compileSourceWithDecisionsFor policy report = compileSourceResult policy report (\value _ -> value)
 
 compileSourceAndDecisions :: PreludeMode -> [String] -> Source -> IO (Either CompileError (Compilation, [Mode.Decision]))
-compileSourceAndDecisions = compileSourceResult (\_ -> ioReturn ()) (,)
+compileSourceAndDecisions = compileSourceResult DefaultPersistentCache (\_ -> ioReturn ()) (,)
 
-compileSourceResult report result mode paths source =
+compileSourceResult policy report result mode paths source =
   withSource
     source
     ( \input -> do
@@ -1072,6 +1121,7 @@ compileSourceResult report result mode paths source =
           Left err -> ioReturn (Left err)
           Right graph ->
             compileLoadedSource
+              policy
               report
               source
               mode

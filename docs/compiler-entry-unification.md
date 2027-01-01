@@ -145,7 +145,8 @@ kernel used by crate groups and builtin preparation.
 
 | Input | Storage and reuse |
 | --- | --- |
-| File through the CLI | The compiler stores declaration-group queries under `.mlf-build/cache/source-roots/` in the working directory. Repeated builds can reuse checked groups whose inputs and dependencies still match. |
+| File with `emlf FILE`, `--type`, `--run`, installed `-o` or `--emit-native-llvm` | By default the compiler stores declaration-group queries under `.mlf-build/cache/source-roots/` in the working directory. It reuses checked groups whose inputs and dependencies still match. |
+| File with `--emit-llvm`, `--emit-llvm-gc` or `--emit-object` | By default the compiler checks groups directly in memory, skips the query graph and creates no source cache. |
 | Expression or stdin | The query graph and pending results live in the invocation. |
 | `Bootstrap.Compiler` API | The same crate session uses in-memory query storage, including file and AST requests. |
 | Package | `mlfpkg` uses the package build cache and publishes `.mlfci` interfaces and `.mlfco` implementation objects for independently compiled units. |
@@ -154,6 +155,14 @@ Set `MLF_SOURCE_CACHE_DIR` to choose a different cache directory. A relative
 path is resolved from the working directory. If the compiler cannot create or
 lock the default cache, it uses an in-memory session. An explicitly configured
 cache must be usable.
+
+For the three standalone emitters, set `MLF_INCREMENTAL=1` to enable the
+default disk cache for files. A nonempty `MLF_SOURCE_CACHE_DIR` also enables
+caching and selects that directory, even when `MLF_INCREMENTAL` is unset.
+`MLF_INCREMENTAL=0` selects direct compilation and conflicts with an explicit
+directory for a file. The emitters reject that combination and any nonempty
+`MLF_INCREMENTAL` value other than `0` or `1`. Expressions and stdin ignore
+`MLF_SOURCE_CACHE_DIR` and still validate `MLF_INCREMENTAL`.
 
 For example, run `emlf --type Main.emlf`, edit a declaration, and invoke the same
 command from the same directory. The compiler resolves the current input and

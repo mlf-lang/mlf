@@ -88,9 +88,13 @@ module Bootstrap.CrateSession
     sessionObjects,
     QueryStorage (..),
     SourceRoot,
+    SourceFailure (..),
+    sourceFailureError,
     compileSourceRoot,
+    compileSourceRootChecked,
     compileExpressionRoot,
     compileExpressionRootWithPath,
+    compileExpressionRootWithPathChecked,
     rootObject,
     rootDisplayNames,
     rootDictionaryNames,
@@ -2016,9 +2020,16 @@ displayCrateError updated rows sources prepared message =
       diagnostics = M.union compareString (M.map (Modules.displayNames names) (fileNames prepared)) names
    in Modules.displayNames diagnostics message
 
-data QueryStorage = MemoryQueries | FileQueries String | DefaultFileQueries String
+data QueryStorage = DirectQueries | MemoryQueries | FileQueries String | DefaultFileQueries String
 
 data SourceRoot = SourceRoot Artifact.CrateObject (Map String String) (Map String String) Modules.Names
+
+data SourceFailure = SourceCompileError CompileError | SourceStorageError CompileError
+
+sourceFailureError :: SourceFailure -> CompileError
+sourceFailureError failure = case failure of
+  SourceCompileError err -> err
+  SourceStorageError err -> err
 
 rootObject (SourceRoot object _ _ _) = object
 
@@ -2036,13 +2047,25 @@ compileSourceRoot ::
   [SourceModule] ->
   [(String, Artifact.CrateInterface)] ->
   IO (Either CompileError SourceRoot)
-compileSourceRoot storage mode identity entry sources interfaces =
+compileSourceRoot storage mode identity entry sources interfaces = do
+  result <- compileSourceRootChecked storage mode identity entry sources interfaces
+  ioReturn (mapLeft sourceFailureError result)
+
+compileSourceRootChecked ::
+  QueryStorage ->
+  PreludeMode ->
+  String ->
+  String ->
+  [SourceModule] ->
+  [(String, Artifact.CrateInterface)] ->
+  IO (Either SourceFailure SourceRoot)
+compileSourceRootChecked storage mode identity entry sources interfaces =
   let inventory = map (\source -> (Modules.moduleIdentity source, Modules.sourcePath source)) sources
       spec = Crate.CrateSpec identity entry mode inventory (map fst interfaces) "" ""
    in case Crate.prepareFileCratePhased preparedFileCrate spec interfaces sources of
-        Left err -> ioReturn (Left err)
+        Left err -> ioReturn (Left (SourceCompileError err))
         Right prepared ->
-          compilePreparedSourceRoot
+          compilePreparedSourceRootChecked
             storage
             spec
             interfaces
@@ -2064,51 +2087,75 @@ sourceGroupError display message =
                 else locate rest
    in locate [Inference, Resolution, Elaboration, Verification]
 
-compilePreparedSourceRoot storage spec interfaces names prepared = do
+compilePreparedSourceRootChecked storage spec interfaces names prepared = do
   let dictionaries = M.map (Modules.displayNames names) (fileNames prepared)
       display = Modules.displayNames (M.union compareString dictionaries names)
-  result <-
-    withSourceQueries
-      storage
-      ( \begin compiler ->
+      root object =
+        SourceRoot
+          object
+          names
+          dictionaries
+          (case fileModules prepared of Crate.CompilationModules bindings _ _ -> Modules.bindingNames bindings)
+      rows = Artifact.contractRows interfaces
+      compileFailure message = SourceCompileError (sourceGroupError display message)
+      -- The lock owns the outer Either. Keep a rejected compilation in the
+      -- inner result so only storage failures can escape as an outer Left.
+      checked begin compiler = do
+        compiled <-
           checkCrateGroups
             Artifact.makeTransientOpenObject
             begin
             compiler
             False
             spec
-            (Artifact.contractRows interfaces)
+            rows
             prepared
-            ( \object _ session _ _ -> do
-                published <- QueryGraph.publish session
-                ioReturn
-                  ( mapEither
-                      ( \_ ->
-                          SourceRoot
-                            object
-                            names
-                            dictionaries
-                            (case fileModules prepared of Crate.CompilationModules bindings _ _ -> Modules.bindingNames bindings)
-                      )
-                      (mapLeft sourceStorageError published)
-                  )
-            )
-      )
-  ioReturn (mapLeft (sourceGroupError display) result)
+            (\object _ session _ _ -> ioReturn (Right (object, session)))
+        case compiled of
+          Left message -> ioReturn (Right (Left message))
+          Right (object, session) -> do
+            published <- QueryGraph.publish session
+            ioReturn (mapEither (\_ -> Right (root object)) published)
+      queries action = do
+        result <- action
+        ioReturn
+          ( case result of
+              Left message -> Left (SourceStorageError (CompileError Verification (display message)))
+              Right compiled -> mapLeft compileFailure compiled
+          )
+  case storage of
+    DirectQueries -> do
+      result <-
+        checkCrateGroupsDirect
+          Nothing
+          ""
+          []
+          Artifact.makeTransientOpenObject
+          spec
+          rows
+          prepared
+          ( \product _ _ -> case product of
+              Produced object -> ioReturn (Right (root object))
+              HeaderOnly _ -> ioReturn (Left (Compiler.prettyError (CompileError Verification "expected a source root object")))
+          )
+      ioReturn (mapLeft compileFailure result)
+    MemoryQueries -> queries (withMemoryQueries checked)
+    FileQueries path -> queries (withSourceQueries checked False path)
+    DefaultFileQueries path -> queries (withSourceQueries checked True path)
 
-sourceStorageError message = Compiler.prettyError (CompileError Verification message)
+withMemoryQueries :: forall a. ((String -> IO (Either String QueryGraph.Session)) -> String -> a) -> a
+withMemoryQueries use = use QueryGraph.beginMemory "in-memory"
 
-withSourceQueries storage use =
-  let memory = use QueryGraph.beginMemory "in-memory"
-      disk optional path = do
+withSourceQueries use =
+  let disk optional path = do
         let directory = Query.cachePath path; graph = directory ++ "/query-graph-v3"
         -- Probe the directory and the OS lock before starting any source work.
         -- A read-only working tree can still compile with the default policy.
         created <- QueryGraph.prepareDirectories graph
         let unavailable message =
               if optional
-                then memory
-                else ioReturn (Left (sourceStorageError (message ++ ": " ++ directory)))
+                then withMemoryQueries use
+                else ioReturn (Left (message ++ ": " ++ directory))
         if not created
           then unavailable "cannot create source query cache"
           else do
@@ -2129,12 +2176,9 @@ withSourceQueries storage use =
                   (QueryGraph.openPrepared graph)
                   lock
                   Nothing
-                  sourceStorageError
+                  id
                   use
-   in case storage of
-        MemoryQueries -> memory
-        FileQueries path -> disk False path
-        DefaultFileQueries path -> disk True path
+   in disk
 
 -- The supervisor reports open/lock failures as data. A failing host
 -- primitive is not necessarily an IOError caught by catchIOError.
@@ -3248,7 +3292,22 @@ compileExpressionRootWithPath ::
   ([DataDecl], [SClassDecl]) ->
   Inference.LoweredDeclarations ->
   IO (Either CompileError SourceRoot)
-compileExpressionRootWithPath storage path identity owner entry names interfaces (ownData, ownClasses) lowered =
+compileExpressionRootWithPath storage path identity owner entry names interfaces headers lowered = do
+  result <- compileExpressionRootWithPathChecked storage path identity owner entry names interfaces headers lowered
+  ioReturn (mapLeft sourceFailureError result)
+
+compileExpressionRootWithPathChecked ::
+  QueryStorage ->
+  String ->
+  String ->
+  String ->
+  String ->
+  Map String String ->
+  [(String, Artifact.CrateInterface)] ->
+  ([DataDecl], [SClassDecl]) ->
+  Inference.LoweredDeclarations ->
+  IO (Either SourceFailure SourceRoot)
+compileExpressionRootWithPathChecked storage path identity owner entry names interfaces (ownData, ownClasses) lowered =
   let membersByName = map Source.sourceName (Inference.loweredValues lowered)
       symbols = Dependency.symbols (map (\n -> (n, False)) membersByName)
       ids = V.indices (Dependency.symbolNodes symbols)
@@ -3273,9 +3332,9 @@ compileExpressionRootWithPath storage path identity owner entry names interfaces
       sourceList = if CrateGraph.isRealSourceFile path then [(owner, path)] else []
       spec = Crate.CrateSpec identity owner NoImplicitPrelude sourceList (map fst interfaces) "" ""
    in case lookup eqString entry (zip membersByName ids) of
-        Nothing -> ioReturn (Left (CompileError Inference "class lowering lost the script entry declaration"))
+        Nothing -> ioReturn (Left (SourceCompileError (CompileError Inference "class lowering lost the script entry declaration")))
         Just slot ->
-          compilePreparedSourceRoot
+          compilePreparedSourceRootChecked
             storage
             spec
             interfaces
