@@ -441,7 +441,10 @@ run :: [String] -> IO ()
 run = runWithBuiltin B.moduleBuiltin
 
 runWithBuiltin :: (B.Builder -> IO B.ModuleBuiltin) -> [String] -> IO ()
-runWithBuiltin builtin args =
+runWithBuiltin = runWithSource B.freshSource
+
+runWithSource :: B.BuiltinSource -> (B.Builder -> IO B.ModuleBuiltin) -> [String] -> IO ()
+runWithSource source builtin args =
   do
     O.setupWindows
     compiler <- getEnv "MLF_COMPILER"
@@ -480,16 +483,16 @@ runWithBuiltin builtin args =
             ["runtime-libs", outputDir] -> buildRuntimeLibs config outputDir
             "runtime-libs" : _ -> O.fatal usage
             ["__build-worker", context, invocation, identity] ->
-              Scheduler.worker context invocation identity
+              Scheduler.worker source context invocation identity
             ["pack", directory, output] -> do
               pins <- Distribution.pack directory output
               putStrLn (J.render pins)
             ["--help"] -> putStr usage
-            action : rest -> runPackageAction builtin config action rest
+            action : rest -> runPackageAction source builtin config action rest
             [] -> O.fatal usage
 
-runPackageAction :: (B.Builder -> IO B.ModuleBuiltin) -> J.Json -> String -> [String] -> IO ()
-runPackageAction builtin config action rest =
+runPackageAction :: B.BuiltinSource -> (B.Builder -> IO B.ModuleBuiltin) -> J.Json -> String -> [String] -> IO ()
+runPackageAction source builtin config action rest =
   do
     O.require
       (S.elem eqString action (O.words "plan lock check build test run release"))
@@ -618,7 +621,9 @@ runPackageAction builtin config action rest =
                   )
                   "no targets selected"
                 settings <- configureCompiler p dir config
-                b <- B.create graph settings dir
+                let targetsRequested = eqString action "build" && S.not (S.null names)
+                local <- B.createFor (if targetsRequested then Just (settings,names) else Nothing) graph settings dir
+                let b = B.withBuiltinSource source local
                 let requests = buildRequests p action names
                 built <- if eqString action "check"
                   then do

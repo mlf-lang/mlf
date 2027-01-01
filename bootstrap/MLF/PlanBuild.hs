@@ -738,9 +738,12 @@ makeCompilerHookWith links noIncremental retainObjects = do
             stToIO (writeSTArray sessionSlot 0 next)
   ioReturn (B.CompilerHook links runCommand registerPublished)
 
+buildSource :: B.BuiltinSource
+buildSource = B.BuiltinSource (\() -> Prepared.cratePrelude)
+
 runDag :: String -> String -> String -> String -> IO ()
 runDag contextPath invocation resultFile reportFile =
-  Scheduler.executeDagWithHook (makeCompilerHook False) contextPath invocation resultFile reportFile
+  Scheduler.executeDagWithHook buildSource (makeCompilerHook False) contextPath invocation resultFile reportFile
 
 -- The resident hit has a fresh final pass too. Keep the candidate report
 -- isolated until its source, tools, headers and every product have passed
@@ -1320,7 +1323,9 @@ run emit arguments = do
   let effective = if B.installedMode strategy || B.installedMode config
         then J.set "link-mode" (J.get "link-mode" strategy) config
         else config
-  b <- B.create graph effective work
+  let requested = if J.has "--link-mode" args || J.has "link-mode" settings then Just (strategy,[name]) else Nothing
+  local <- B.createFor requested graph effective work
+  let b = B.withBuiltinSource buildSource local
   protected <- startBuild b name strategy (reportClaim path destination report) inputs
   O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan"
   outcome <- compileTarget emit b plan (M.rootPackage graph) name target strategy
