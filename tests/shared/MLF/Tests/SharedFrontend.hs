@@ -5347,7 +5347,7 @@ module MLF.Tests.SharedFrontend where {
   };
   mlfHeader :: String;
   mlfHeader = "-- mlf:syntax mlf-haskell-v1\n";
-  mlfParse body = P.parseModule "script.emlf" (mlfHeader ++ body);
+  mlfParse body = P.parseInlineModule "script.emlf" (mlfHeader ++ body);
   mlfInt text = mlfScriptInt ("import MLF.Primitive\n" ++ text);
   mlfScriptInt text expected = do {
     result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ text);
@@ -6166,28 +6166,58 @@ module MLF.Tests.SharedFrontend where {
        isRight (mlfParse "exists :: Int -> Int\nexists bot = bot\nmain = exists 42"));
     check "marked hs rejects MLF profile in both entry points"
       (isLeft (P.parseModule "M.hs" (mlfHeader ++ "module M where { main = 1 }")) &&
-       isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.hs" (mlfHeader ++ "1")) &&
+       isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.hs" (mlfHeader ++ "main = 1")) &&
        isLeft (P.parseModuleSelectedInPackage "test" MlfHaskellV1 "M.hs" (mlfHeader ++ "module M where {}")) &&
        isLeft (P.parseModuleWithProfile SharedHaskellV1 "Unmarked.hs" "module M where {}"));
     check "unmarked emlf selects MlfHaskellV1 while MetadataSyntax is never public" (isRight
-      (P.parseModuleWithProfile MlfHaskellV1 "M.emlf" "1") &&
-      isLeft (P.parseModuleWithProfile MetadataSyntax "M.emlf" "1"));
+      (P.parseModuleWithProfile MlfHaskellV1 "M.emlf" "main = 1") &&
+      isLeft (P.parseModuleWithProfile MetadataSyntax "M.emlf" "main = 1"));
     check "nested prologue comments and marker-shaped strings" (case
-      P.parseModule "M.emlf" ("{- {- -- mlf:syntax legacy-emlf-v1 -} -}\n" ++ mlfHeader ++ "\"-- mlf:syntax bad\"") of {
+      P.parseModule "M.emlf" ("{- {- -- mlf:syntax legacy-emlf-v1 -} -}\n" ++ mlfHeader ++ "main = \"-- mlf:syntax bad\"") of {
         Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1 _) -> True; _ -> False
       });
-    check "leading spaces before an MLF marker" (isRight (P.parseModule "M.emlf" (" \n  " ++ mlfHeader ++ "1")));
-    check "unmarked emlf defaults to MlfHaskellV1" (case P.parseModule "M.emlf" "True" of {
+    check "leading spaces before an MLF marker" (isRight (P.parseModule "M.emlf" (" \n  " ++ mlfHeader ++ "main = 1")));
+    let { file = P.parseModule "M.emlf";
+          inline = P.parseInlineModule "M.emlf";
+          namedTail = "module M where\nf = 42\nf";
+          tails = ["42", "f = 42; f", "main = 42\nmain",
+                   "import MLF.Primitive\nlet x = 42 in x"] };
+    check "only inline programs admit a final expression"
+      (all (\src -> isLeft (file src) && isRight (inline src)) tails &&
+       isLeft (file namedTail) && isLeft (inline namedTail) &&
+       isLeft (P.parseModule "<expression>" "42") &&
+       isLeft (P.parseModuleInPackage "test" "M.emlf" "42") &&
+       isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.emlf" "42") &&
+       isRight (P.parseProgram "M.emlf" "f = 42; f") &&
+       isRight (P.parseExpr "M.emlf" "42"));
+    check "malformed headerless signatures preserve their first error"
+      ((case P.parseModule "Main.emlf" "main :: Int = 1" of {
+          Left msg -> eqString msg "Main.emlf:1:13: unexpected =; expected }";
+          Right _ -> False
+        }) &&
+       (case P.parseInlineModule "Main.emlf" "main :: Int = 1" of {
+          Left msg -> eqString msg "Main.emlf:1:13: unexpected =; expected }";
+          Right _ -> False
+        }) &&
+       (case P.parseModule "M.emlf" "a, b :: Int = 1" of {
+          Left msg -> eqString msg "M.emlf:1:13: unexpected =; expected }";
+          Right _ -> False
+        }) &&
+       isRight (P.parseInlineModule "M.emlf" "(x :: Int) + 1"));
+    check "implicit Main and library declarations need no header"
+      (all (\src -> isRight (file src) && isRight (inline src))
+           ["main = 42", "data T = T", "module M where\nf = 42"]);
+    check "unmarked emlf defaults to MlfHaskellV1" (case P.parseModule "M.emlf" "main = True" of {
       Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1 _) -> True; _ -> False
     });
-    let { late = "True\n-- mlf:syntax mlf-haskell-v1\n" };
+    let { late = "main = True\n-- mlf:syntax mlf-haskell-v1\n" };
     check "misplaced marker is rejected by module, selector and package identity"
       (isLeft (P.parseModule "M.emlf" late) && isLeft (Lexer.sourceSyntax "M.emlf" late) &&
        isLeft (Lexer.validateProfileSelection MlfHaskellV1 "M.emlf" late));
     check "late legacy marker is also rejected as a misplaced marker"
-      (isLeft (Lexer.validateProfileSelection MlfHaskellV1 "M.emlf" "True\n-- mlf:syntax legacy-emlf-v1"));
-    check "MLF extension list and duplicate markers" (isLeft (mlfParse "{-# LANGUAGE GADTs #-}\n1") &&
-      isLeft (mlfParse (mlfHeader ++ "1")))
+      (isLeft (Lexer.validateProfileSelection MlfHaskellV1 "M.emlf" "main = True\n-- mlf:syntax legacy-emlf-v1"));
+    check "MLF extension list and duplicate markers" (isLeft (mlfParse "{-# LANGUAGE GADTs #-}\nmain = 1") &&
+      isLeft (mlfParse (mlfHeader ++ "main = 1")))
   };
   mlfIdentityChecks = let {
     profiles = [(SharedHaskellV1, 201), (MetadataSyntax, 202), (MlfHaskellV1, 216)];
@@ -6335,7 +6365,7 @@ module MLF.Tests.SharedFrontend where {
     } in Artifact.CrateInterface "script-test" [] names (map (\n -> (n, [])) names) reach [] [] [] []
       bindings entryName "checked" (map (\b -> (fst b, False)) bindings) Modules.emptyFrontendMetadata
   } in do {
-    case P.parseModule "Root.emlf" direct of {
+    case P.parseInlineModule "Root.emlf" direct of {
       Left message -> check message False;
       Right parsed -> check "loaded graph retains both the named module and the unmodified script header/imports"
         (case Modules.loadModuleMap both parsed of {
@@ -9443,8 +9473,8 @@ module MLF.Tests.SharedFrontend where {
 
     -- 8. Retired legacy marker and shared syntax isolation
     check "retired legacy marker is rejected for fixity and type declarations"
-      (isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ninfixl 6 + 1\n") &&
-       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ntype T = Int\n1\n"));
+      (isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ninfixl 6 +\nmain = 1\n") &&
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ntype T = Int\nmain = 1\n"));
     check "shared-haskell-v1 rejects top-level/local fixity and type synonym declarations"
       (reject "infixl 6 +\nmain = 1" &&
        reject "type T = Int\nmain = 1" &&
@@ -10436,7 +10466,7 @@ module MLF.Tests.SharedFrontend where {
 
     -- The file driver rejects an unnamed non-entry before preparation. Exercise
     -- preparation itself through the parsed-source API, with no library entry.
-    script <- recursiveRight "parse library body" (P.parseModule "Library.emlf" "42\n");
+    script <- recursiveRight "parse library body" (P.parseInlineModule "Library.emlf" "42\n");
     libraryBody <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude
       "library-expression/0.1.0/library" "" [script] [];
     check "a parsed non-entry body cannot be discarded"

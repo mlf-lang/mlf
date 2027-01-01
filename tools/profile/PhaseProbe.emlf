@@ -136,9 +136,9 @@ finish display (program, names) = case program of
         putStrLn "phase\tverified\t1"
         putStrLn ("type\t" ++ display (Classes.prettyQualified names ty))
 
-compile :: PreludeMode -> [String] -> String -> String -> IO ()
-compile mode paths file source = do
-  root <- phase "parse" moduleSize (P.parseModule file source)
+compile :: (String -> String -> Either String SourceModule) -> PreludeMode -> [String] -> String -> String -> IO ()
+compile parse mode paths file source = do
+  root <- phase "parse" moduleSize (parse file source)
   if Frontend.standalone root then do
     program <- phase "declarations" programSize (P.standaloneProgram root)
     (names, lowered) <- phase "lower" (\answer -> case answer of (_, (core, _)) -> programSize core)
@@ -166,12 +166,12 @@ options :: PreludeMode -> [String] -> [String] -> IO ()
 options mode paths arguments = case arguments of
   "-i" : path : rest -> options mode (L.snoc paths path) rest
   "--no-prelude" : rest -> options NoImplicitPrelude paths rest
-  ["--expr", source] -> compile mode paths "<expression>" source
+  ["--expr", source] -> compile P.parseInlineModule mode paths "<expression>" source
   [file] -> if eqString file "-i" || eqString file "--expr" then fatal usage else do
     present <- fileExists file
-    if present then do { source <- readFile file; compile mode paths file source }
+    if present then do { source <- readFile file; compile P.parseModule mode paths file source }
       else fatal ("file does not exist: " ++ file)
-  [] -> compile mode paths "<default>" "printInt 42"
+  [] -> compile P.parseInlineModule mode paths "<default>" "printInt 42"
   _ -> fatal usage
 
 usage :: String

@@ -89,11 +89,18 @@ mlfPreparedScriptChecks = do
     (mlf "sumList xs = case xs of\n  [] -> 0\n  x : rest -> x + sumList rest\nmain = if \"ab\" ++ \"c\" == \"abc\" then sumList [1..9] - delta else 0 where\n  delta = 3\n")
     42 True True
   checkScript "mlf-only-otherwise" T.ImplicitPrelude
-    (mlf "f x | otherwise = x\nf 42\n") 42 True True
+    (mlf "f x | otherwise = x\nmain = f 42\n") 42 True True
   checkScript "mlf-no-prelude-used" T.ImplicitPrelude
     (mlf "main = 42\n") 42 False False
   checkScript "default-mlf-primitive-script" T.ImplicitPrelude
     "main = 20 + 22\n" 42 True True
+  let inline = PreparedCompiler.SourceExpr "<expression>" "f = 42; f"
+      file = PreparedCompiler.SourceText "<expression>" "f = 42; f"
+  _ <- PreparedCompiler.compileSource T.ImplicitPrelude [] inline >>= compiled
+  rejected <- PreparedCompiler.compileSource T.ImplicitPrelude [] file
+  case rejected of
+    T.Left err | samePhase (Core.phase err) T.Parsing -> pure ()
+    _ -> error "SourceText acquired inline syntax from a diagnostic label"
   checkReject "retired-legacy-header" T.ImplicitPrelude
     "-- mlf:syntax legacy-emlf-v1\nmain = 20 + 22\n" T.Parsing
   checkReject "mlf-redefine-false" T.ImplicitPrelude

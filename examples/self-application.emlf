@@ -1,1 +1,1 @@
-\(f :: forall a. a -> a) -> f f
+main = \(f :: forall a. a -> a) -> f f

@@ -144,7 +144,21 @@ def check_script_instances(runner, compiler):
     runner.run('script-instance-expr-run', [compiler, '--run', '--expr', body],
                expected=b'42\n')
     runner.run('script-instance-stdin-run', [compiler, '--run', '-'],
-               stdin=body.encode(), expected=b'42\n')
+               stdin=('main = ' + body).encode(), expected=b'42\n')
+    for label, args in (('dash', ['-']), ('implicit', [])):
+        rejected = runner.run('bare-stdin-' + label, [compiler, '--run', *args],
+                              stdin=body.encode(), status=1, expected=b'')
+        require(rejected.stderr.startswith(b'Parsing:') and b'declarations only' in rejected.stderr,
+                'stdin accepted an expression or rejected it after parsing')
+    rejected = runner.run('named-expr-tail', [compiler, '--type', '--expr',
+                          'module Main where\nf = 42\nf'], status=1, expected=b'')
+    require(rejected.stderr.startswith(b'Parsing:') and b'declarations only' in rejected.stderr,
+            'a named inline module must contain only declarations')
+    entry = runner.root / 'BareTail.emlf'
+    entry.write_text('f = 42\nf\n')
+    rejected = runner.run('bare-file-tail', [compiler, '--type', entry], status=1, expected=b'')
+    require(rejected.stderr.startswith(b'Parsing:') and b'declarations only' in rejected.stderr,
+            'a file must not acquire inline syntax')
     own_class = ('class Bump a where { bump :: a -> Int }\n'
                  'instance Bump Int where { bump value = addInt (helper value) 1 }\n'
                  'helper value = value\n'

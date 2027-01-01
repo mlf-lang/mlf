@@ -39,7 +39,7 @@ import qualified Bootstrap.X.Parser as XP
 -- closed imports.
 sourceConstraints :: String -> String -> Either String Constraints
 sourceConstraints file source = do
- m <- parseModule file source
+ m <- parseInlineModule file source
  case m of
   SourceModule _ name _ imports _ _ _ _ _ _ _ ->
    case name of

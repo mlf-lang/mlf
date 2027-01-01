@@ -1,8 +1,9 @@
 import MLF.Primitive
 
-let input = getLine
- in do
-  first <- input
-  second <- input
-  putStrLn first
-  putStrLn second
+main =
+  let input = getLine
+   in do
+    first <- input
+    second <- input
+    putStrLn first
+    putStrLn second

@@ -29,6 +29,7 @@ instance Monad Maybe where
     Just x -> next x
 
 -- The Applicative dictionary needed by pure comes from Monad's superclass.
-let roundTrip :: forall (m :: * -> *) a. Monad m => m a -> m a
-    roundTrip value = bind value (\x -> pure x)
- in roundTrip (Just 42)
+main =
+  let roundTrip :: forall (m :: * -> *) a. Monad m => m a -> m a
+      roundTrip value = bind value (\x -> pure x)
+   in roundTrip (Just 42)

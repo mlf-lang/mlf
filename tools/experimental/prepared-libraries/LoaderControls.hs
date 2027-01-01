@@ -68,7 +68,7 @@ module Main where {
     expectError "wrong-module" [("A", source "Wrong" [])] (source "Root" ["A"])
       "A.emlf: expected module A, found Wrong";
     expectError "imported-expression" [("A", "module A where\n1\n")] (source "Root" ["A"])
-      "A.emlf:3:1: named modules contain declarations only; define main for the entry point";
+      "A.emlf:2:1: named modules contain declarations only; define main for the entry point";
     syntheticBodyControl
   };
   -- Caller supplies a newly created tool-owned directory. No existing library

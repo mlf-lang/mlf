@@ -13,4 +13,4 @@ instance Inspect a => Inspect (List a) where
     Nil -> True
     Cons x rest -> (\element -> inspect rest) (inspect x)
 
-inspect (Cons True (Cons False Nil))
+main = inspect (Cons True (Cons False Nil))

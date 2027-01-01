@@ -1,3 +1,4 @@
-let id = \x -> x
-    use = \(f :: forall a. a -> a) -> f f
- in use id
+main =
+  let id = \x -> x
+      use = \(f :: forall a. a -> a) -> f f
+   in use id

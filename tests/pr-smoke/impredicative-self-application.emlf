@@ -1,4 +1,5 @@
-let choose = ((\x y -> x) :: forall a. a -> a -> a)
-    id = \x -> x
-    g = choose id
- in g g id 42
+main =
+  let choose = ((\x y -> x) :: forall a. a -> a -> a)
+      id = \x -> x
+      g = choose id
+   in g g id 42

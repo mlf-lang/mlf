@@ -1,1 +1,1 @@
-Inference: tests/pr-smoke/invalid-universal-annotation.emlf: cannot instantiate a rigid or protected type variable
+Inference: tests/pr-smoke/invalid-universal-annotation.emlf: in main: cannot instantiate a rigid or protected type variable

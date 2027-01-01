@@ -1,1 +1,1 @@
-(\x -> 42) :: forall a. a -> a
+main = (\x -> 42) :: forall a. a -> a

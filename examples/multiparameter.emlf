@@ -11,4 +11,4 @@ instance Convert a b => Convert (Box a) (Box b) where
     Box value -> Box (convert value)
 
 -- The result annotation determines the second class parameter.
-convert (Box (Box 42)) :: Box (Box Bool)
+main = convert (Box (Box 42)) :: Box (Box Bool)

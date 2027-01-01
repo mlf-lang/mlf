@@ -1,3 +1,4 @@
-let id = \x -> x
-    number = id 42
- in id True
+main =
+  let id = \x -> x
+      number = id 42
+   in id True

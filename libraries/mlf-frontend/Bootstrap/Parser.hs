@@ -622,7 +622,14 @@ allowsPackagePreludeImport syntax origin =
 parseModuleChecking :: String -> (SourceSyntax -> Cursor -> Either String ()) -> String -> String -> Either String SourceModule
 parseModuleChecking sourcePackage = parseModuleCheckingWith (PackageSource sourcePackage False)
 
-parseModuleCheckingWith origin check file source =
+parseModuleCheckingWith = parseModuleInput False
+
+-- Only explicitly inline programs can end with an expression. They share
+-- prologue selection, declaration checks and import policy with source files.
+parseInlineModule :: String -> String -> Either String SourceModule
+parseInlineModule = parseModuleInput True BareSource (\_ _ -> Right ())
+
+parseModuleInput allowTrailingExpr origin check file source =
   do
     (syntax, extensions, end) <- selectSourcePrologueDetails file source
     let allowTupleSections =
@@ -634,7 +641,7 @@ parseModuleCheckingWith origin check file source =
         (originPackage origin)
         syntax
         allowTupleSections
-        (cSourceModuleWithFlags (isMlfHaskellSyntax syntax && elem eqString "UndecidableInstances" extensions) (cEquationExpressionWith True) file)
+        (cModuleInput allowTrailingExpr (isMlfHaskellSyntax syntax && elem eqString "UndecidableInstances" extensions) (cEquationExpressionWith True) file)
         file
         tokens
     when
@@ -800,7 +807,7 @@ parseModuleHeaderPartialCheckingWith origin isPartial check file source =
 
 parseProgram :: String -> String -> Either String SProgram
 parseProgram file source =
-  case parseModule file source of
+  case parseInlineModule file source of
     Left e -> Left e
     Right m ->
       case m of
@@ -909,7 +916,9 @@ cSourceModuleWith ::
   CResult SourceModule
 cSourceModuleWith = cSourceModuleWithFlags False
 
-cSourceModuleWithFlags allowUndecidable rhsDirect file env tokens previous =
+cSourceModuleWithFlags = cModuleInput False
+
+cModuleInput allowTrailingExpr allowUndecidable rhsDirect file env tokens previous =
   let syntax = peSyntax env
       declWithSep env1 t p =
         case cTopDeclarationWith rhsDirect env1 t p of
@@ -937,9 +946,7 @@ cSourceModuleWithFlags allowUndecidable rhsDirect file env tokens previous =
                                 Left err -> CErr err r3 p3 u23
                                 Right values ->
                                   let finishWith body r4 p4 u4 =
-                                        let hasHeader = case header of Just _ -> True; Nothing -> False
-                                            hasBody = case body of Just _ -> True; Nothing -> False
-                                            fixities =
+                                        let fixities =
                                               concatMap
                                                 ( \d -> case d of
                                                     FixityTop f -> [f]
@@ -964,49 +971,50 @@ cSourceModuleWithFlags allowUndecidable rhsDirect file env tokens previous =
                                               if not allowUndecidable && null dependencies && (null fixities && (null synonyms && (null newtypes && (null strictFields && (null recordFields && null classDefaults)))))
                                                 then emptySourceFrontendDecls
                                                 else SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults dependencies allowUndecidable
-                                         in if hasHeader && hasBody
-                                              then CErr "named modules contain declarations only; define main for the entry point" r4 p4 u4
-                                              else
-                                                COk
-                                                  ( SourceModule
-                                                      file
-                                                      (case header of Nothing -> Nothing; Just (name, _) -> Just name)
-                                                      (case header of Nothing -> Nothing; Just (_, exports) -> exports)
-                                                      imports
-                                                      ( concatMap
-                                                          ( \d -> case d of
-                                                              DataTop a _ _ _ -> [a]
-                                                              NewtypeTop a _ _ _ -> [a]
-                                                              _ -> []
-                                                          )
-                                                          declarations
+                                         in COk
+                                              ( SourceModule
+                                                  file
+                                                  (case header of Nothing -> Nothing; Just (name, _) -> Just name)
+                                                  (case header of Nothing -> Nothing; Just (_, exports) -> exports)
+                                                  imports
+                                                  ( concatMap
+                                                      ( \d -> case d of
+                                                          DataTop a _ _ _ -> [a]
+                                                          NewtypeTop a _ _ _ -> [a]
+                                                          _ -> []
                                                       )
-                                                      (concatMap (\d -> case d of ClassTop a _ _ _ -> [a]; _ -> []) declarations)
-                                                      ( concatMap
-                                                          ( \d -> case d of
-                                                              DataTop _ derived _ _ -> derived
-                                                              NewtypeTop _ derived _ _ -> derived
-                                                              InstanceTop a -> [a]
-                                                              _ -> []
-                                                          )
-                                                          declarations
-                                                      )
-                                                      values
-                                                      body
-                                                      syntax
-                                                      frontendDecls
+                                                      declarations
                                                   )
-                                                  r4
-                                                  p4
-                                                  u4
+                                                  (concatMap (\d -> case d of ClassTop a _ _ _ -> [a]; _ -> []) declarations)
+                                                  ( concatMap
+                                                      ( \d -> case d of
+                                                          DataTop _ derived _ _ -> derived
+                                                          NewtypeTop _ derived _ _ -> derived
+                                                          InstanceTop a -> [a]
+                                                          _ -> []
+                                                      )
+                                                      declarations
+                                                  )
+                                                  values
+                                                  body
+                                                  syntax
+                                                  frontendDecls
+                                              )
+                                              r4
+                                              p4
+                                              u4
                                    in case r3 of
-                                        tClose : _ ->
-                                          if eqString (tokenText tClose) "}"
+                                        t : _ ->
+                                          if closesExpression (tokenText t) || eqString (tokenText t) "import"
                                             then finishWith Nothing r3 p3 u23
-                                            else case cExpr e r3 p3 of
-                                              COk exprVal r4 p4 u4 -> finishWith (Just exprVal) r4 p4 (u23 || u4)
-                                              CErr _ _ _ False -> finishWith Nothing r3 p3 u23
-                                              CErr msg et ep True -> CErr msg et ep True
+                                            else case header of
+                                              Just _ -> CErr "named modules contain declarations only; define main for the entry point" r3 p3 True
+                                              Nothing ->
+                                                if allowTrailingExpr && isMlfHaskellSyntax syntax
+                                                  then case cExpr e r3 p3 of
+                                                    COk value r4 p4 u4 -> finishWith (Just value) r4 p4 (u23 || u4)
+                                                    CErr msg et ep used -> CErr msg et ep (u23 || used)
+                                                  else CErr "source files contain declarations only; define main or use --expr" r3 p3 True
                                         [] -> finishWith Nothing r3 p3 u23
               )
               env1
@@ -1292,21 +1300,24 @@ cSignatureDeclaration env tokens previous =
       case cAnnotationSymbol env r1 p1 of
         CErr msg et ep _ -> CErr msg et ep False
         COk _ r2 p2 _ ->
-          case cAnnotation env r2 p2 of
-            CErr msg et ep _ -> CErr msg et ep False
-            COk ty r3 p3 _ ->
-              case r3 of
-                tEnd : _ ->
-                  let s = tokenText tEnd
-                   in if eqString s ";" || eqString s "}"
-                        then
-                          COk
-                            (case names of [name] -> Signature name ty; _ -> Signatures names ty)
-                            r3
-                            p3
-                            True
-                        else CErr ("unexpected " ++ (s ++ "; expected }")) r3 p3 False
-                [] -> CErr "unexpected end of input; expected }" r3 p3 False
+          -- After a binding name and ::, keep the signature error. A file
+          -- cannot recover this diagnostic by retrying an expression.
+          let commit = isHaskellSurfaceSyntax (peSyntax env)
+           in case cAnnotation env r2 p2 of
+                CErr msg et ep _ -> CErr msg et ep commit
+                COk ty r3 p3 _ ->
+                  case r3 of
+                    tEnd : _ ->
+                      let s = tokenText tEnd
+                       in if eqString s ";" || eqString s "}"
+                            then
+                              COk
+                                (case names of [name] -> Signature name ty; _ -> Signatures names ty)
+                                r3
+                                p3
+                                True
+                            else CErr ("unexpected " ++ (s ++ "; expected }")) r3 p3 commit
+                    [] -> CErr "unexpected end of input; expected }" r3 p3 commit
 
 cValueDeclarationWith :: (ParseEnv -> [Token] -> [Token] -> CResult SExpr) -> ParseEnv -> [Token] -> [Token] -> CResult Value
 cValueDeclarationWith rhsDirect env tokens previous =

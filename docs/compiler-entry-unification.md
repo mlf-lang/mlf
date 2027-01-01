@@ -108,8 +108,9 @@ unusable hints go through the compiler.
 An implicit crate covers the file's resolved module closure. An import establishes
 a namespace relationship. The declaration dependency graph determines which
 bindings must be inferred together, including mutually recursive bindings across
-modules when the language permits them. A script contributes its top-level
-declarations and one entry for the result expression. Each declaration group
+modules when the language permits them. Files and stdin use declaration modules
+with an optional header. A headerless inline entry (`--expr`) can also supply
+a result expression after its declarations. Each declaration group
 can be checked separately. Bindings inside an expression retain their lexical
 scope and generalization boundaries. The compiler retains the source names
 needed to print the inferred type and report errors.

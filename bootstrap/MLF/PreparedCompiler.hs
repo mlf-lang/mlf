@@ -404,7 +404,7 @@ compileNativeUsing produce report mode paths source =
             case installed of
               Left message -> ioReturn (Left (CompileError Verification message))
               Right dependency -> do
-                loaded <- loadSourceGraph paths (Just dependency) input
+                loaded <- loadSourceGraphFor source paths (Just dependency) input
                 case loaded of
                   Left err@(CompileError ModuleResolution _) -> do
                     reportNativeFallback err
@@ -688,7 +688,7 @@ verifyBuiltin identity = do
     (eqString (Literal.rawPrelude fresh) (Literal.rawPrelude Builtin.builtin))
     "prepared Prelude differs from fresh complete preparation"
 
-data Source = SourceFile String | SourceText String String | SourceStdin
+data Source = SourceFile String | SourceText String String | SourceExpr String String | SourceStdin
 
 readSource :: Source -> IO (Either String (String, String))
 readSource source = case source of
@@ -700,6 +700,7 @@ readSource source = case source of
         ioReturn (Right (path, input))
       else ioReturn (Left ("file does not exist: " ++ path))
   SourceText path input -> ioReturn (Right (path, input))
+  SourceExpr path input -> ioReturn (Right (path, input))
   SourceStdin -> do
     input <- getContents
     ioReturn (Right ("<stdin>", input))
@@ -721,8 +722,14 @@ loadSourceGraph ::
   Maybe InstalledNative ->
   (String, String) ->
   IO (Either CompileError Modules.LoadedModules)
-loadSourceGraph paths installed (file, input) =
-  case Core.atPhase Parsing (Parser.parseModule file input) of
+loadSourceGraph = loadGraphUsing Parser.parseModule
+
+loadSourceGraphFor source = case source of
+  SourceExpr _ _ -> loadGraphUsing Parser.parseInlineModule
+  _ -> loadSourceGraph
+
+loadGraphUsing parse paths installed (file, input) =
+  case Core.atPhase Parsing (parse file input) of
     Left err -> ioReturn (Left err)
     Right root -> do
       loaded <- case installed of
@@ -1067,7 +1074,7 @@ compileSourceResult report result mode paths source =
   withSource
     source
     ( \input -> do
-        loaded <- loadSourceGraph paths Nothing input
+        loaded <- loadSourceGraphFor source paths Nothing input
         case loaded of
           Left err -> ioReturn (Left err)
           Right graph ->

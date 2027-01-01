@@ -26,9 +26,10 @@ In [`choose-id.emlf`](examples/choose-id.emlf), `choose` takes two arguments
 of the same type and returns the first. What type does `choose id` have?
 
 ```haskell
-let choose = (\x y -> x) :: forall a. a -> a -> a
-    id = \x -> x
- in choose id
+main =
+  let choose = (\x y -> x) :: forall a. a -> a -> a
+      id = \x -> x
+   in choose id
 ```
 
 MLF infers `forall (b >= forall a. a -> a). b -> b` (up to variable names).
@@ -41,9 +42,10 @@ The compiler rejects `\f -> f f` without an annotation. In
 lets each occurrence use a different instance of its type:
 
 ```haskell
-let id = \x -> x
-    use = \(f :: forall a. a -> a) -> f f
- in use id
+main =
+  let id = \x -> x
+      use = \(f :: forall a. a -> a) -> f f
+   in use id
 ```
 
 See also [a box holding a polymorphic function](examples/polymorphic-data.emlf)
@@ -51,9 +53,10 @@ and [an annotation with an inferred argument type](examples/partial-annotation.e
 
 Ordinary `.emlf` files use [`mlf-haskell-v1`](docs/reference.md#source-language)
 by default. This profile follows Haskell 2010 syntax for modules, declarations,
-and expressions (standalone expression files like the examples above work
-directly with `emlf --type`). MLF extensions are confined to types and
-annotations: `forall (a >= T).`, `forall (a = T).`, `exists`, `bot`,
+and expressions. In a source file or on standard input, define `main` to
+select the result. The module header is optional. Use `emlf --type --expr '42'`
+for a single expression. MLF types and annotations include
+`forall (a >= T).`, `forall (a = T).`, `exists`, `bot`,
 impredicative and qualified type arguments, and `(x :: Annotation)` parameter
 signatures. Named pure-Haskell `.emlf` modules pass the
 [Ormolu 0.9.0.0 formatter compatibility check](docs/shared-source/Formatter-Compatibility.md).

@@ -36,7 +36,7 @@ legacySolve constraints = do
   Right normalized
 
 lower sources file source = do
-  root <- P.parseModule file source
+  root <- P.parseInlineModule file source
   if Frontend.standalone root
     then do
       original <- P.standaloneProgram root
