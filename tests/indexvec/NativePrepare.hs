@@ -56,6 +56,7 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.List (foldl', isInfixOf, isPrefixOf)
 import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as P
@@ -134,6 +135,7 @@ run = do
   doublePrimitives
   doubleArrayWorkers
   directArrayOperands
+  byteArrayRuns
   readyIOWorkers
   doubleTailWorkers
   let int = T.XCon "Int" []
@@ -965,7 +967,11 @@ directArrayOperands = do
             && H.unpack name == "mlf_byte"
             && [v, a, b, w, l, h, test, yes, no, source, fast, result, j, k, base, payload, addr] == [ok, bits, bits, bits, small, fits, both, t, e, n, narrow, slow, end, end, ptr, value, dest]
     _ -> fail "byte fast path"
-  forM_ [IR.CInt (-1), IR.CInt 0, IR.CInt 255, IR.CInt 256, IR.CInt 4611686018427387904, IR.CBool True] $ \v -> do
+  forM_ [0, 10, 255] $ \n -> do
+    fn <- direct (byte (IR.CInt n))
+    assert "constant byte still checks the address" $
+      calls fn == ["mlf_bounds_failure"] && [k | LStore LI8 (LImm k) _ 0 <- code fn] == [n]
+  forM_ [IR.CInt (-1), IR.CInt 256, IR.CInt 4611686018427387904, IR.CBool True] $ \v -> do
     fn <- direct (byte v)
     assert "type/range errors keep the runtime edge" (filter (== "mlf_byte") (calls fn) == ["mlf_byte"])
   let convert a = op T.PIntToDouble [a]
@@ -987,6 +993,267 @@ directArrayOperands = do
     fn <- direct (store (convert (IR.CInt v)))
     assert "only small tags select signed conversion" $
       raw fn && length [() | LUnary _ LF64 LSIToFP _ <- code fn] == 1 && "mlf_int_to_double" `elem` calls fn
+
+-- Follow the actual branch operands, including conjunctions. Each hot
+-- successor must have only its preceding guard as a predecessor. The
+-- shared scalar fallback deliberately retains the original load order.
+byteGuards :: LowFunction -> IO ()
+byteGuards (LowFunction _ _ _ _ blocks) = do
+  let branchAt label = case [(ops, c, y, n) | LowBlock l _ ops (LBranch (LReg c) (LowEdge y []) (LowEdge n [])) <- blocks, l == label] of
+        [one] -> one
+        _ -> error "missing byte guard"
+      (bits, first, kinds, slow) = branchAt 0
+      (heads, second, limits, other) = branchAt kinds
+      (fields, _, hot, lastMiss) = branchAt limits
+      predecessors label = [l | LowBlock l _ _ t <- blocks, LowEdge j _ <- Verify.edges t, j == label]
+      leaves ops r = case [(a, b) | LBin d LI1 LAnd (LReg a) (LReg b) <- ops, d == r] of
+        [(a, b)] -> leaves ops a ++ leaves ops b
+        _ -> [r]
+      heaps = [v | LUnary x LI64 (LBitcast LGc) (LReg v) <- bits, LBin y LI64 LAnd (LReg r) (LImm 15) <- bits, x == r, LCmp c LI64 LEq (LReg t) (LImm 8) <- bits, y == t, c `elem` leaves bits first]
+      arrays = [v | LLoad x LI8 (LReg v) (-8) <- heads, LCmp c LI8 LEq (LReg r) (LImm 20) <- heads, x == r, c `elem` leaves heads second]
+      sizes = [v | LLoad _ LI64 (LReg v) 0 <- fields]
+      cells = [v | LLoad _ LPtr (LReg v) 8 <- fields]
+      loads ops = [typeCode ty | LLoad _ ty _ _ <- ops]
+  assert "three byte guards dominate the hot path" $
+    slow == other && slow == lastMiss && predecessors kinds == [0] && predecessors limits == [kinds] && predecessors hot == [limits]
+  assert "only projection loads before WHNF, only headers before BYTE_ARRAY" $
+    all (== typeCode LGc) (loads bits)
+      && length (loads heads) == length arrays
+      && not (null sizes)
+      && heaps == arrays
+      && arrays == sizes
+      && sizes == cells
+      && length (loads fields) == length sizes + length cells
+
+-- Execute the small straight-line LowIR subset below on finite maps. The
+-- trace includes stores *before* a failing operation as well as its name.
+-- No native memory access is needed for malformed Core or short buffers.
+-- The first result identifies which guard took the slow edge (1..3),
+-- or zero on success. It is ignored for an unguarded scalar function.
+byteTrace :: LowFunction -> [P.Int] -> [(P.Int, P.Int)] -> (Int, (String, [(P.Int, P.Int)]))
+byteTrace (LowFunction _ _ params _ blocks) args memory =
+  let get k xs = maybe (error ("missing byte test operand " ++ show k)) id (lookup k xs)
+      table = [(l, (ps, ops, end)) | LowBlock l ps ops end <- blocks]
+      slow = case blocks of
+        LowBlock _ _ _ (LBranch _ _ (LowEdge l _)) : _ -> l
+        _ -> -1
+      step regs writes stage ops end =
+        let val (LReg n) = get n regs
+            val (LImm n) = n
+            val _ = error "unexpected byte test value"
+            goto (LowEdge l vs) = case get l table of
+              (ps, body, term) ->
+                let next = step (zip (map fst ps) (map val vs) ++ regs) writes (stage + 1) body term
+                 in if l == slow then (stage, snd next) else next
+            stop s = (0, (s, reverse writes))
+            unsigned x = fromIntegral x :: Word
+         in case ops of
+              [] -> case end of
+                LRet [LImm 12] -> stop "ok"
+                LJump e -> goto e
+                LBranch c t f -> goto (if val c == 0 then f else t)
+                _ -> error "unexpected byte test terminator"
+              inst : rest ->
+                let put i x = x `seq` step ((i, x) : regs) writes stage rest end
+                 in case inst of
+                      LLoad i _ a off -> put i (get (val a + off) (writes ++ memory))
+                      LStore LI8 b a off -> step regs ((val a + off, val b) : writes) stage rest end
+                      LUnary i LI1 (LTrunc _) a -> put i (val a `mod` 2)
+                      LUnary i LI8 (LTrunc _) a -> put i (val a `mod` 256)
+                      LUnary i _ (LBitcast _) a -> put i (val a)
+                      LUnary i _ (LZExt _) a -> put i (val a)
+                      LBin i _ op a b -> put i $ case op of
+                        LAdd -> val a + val b
+                        LSub -> val a - val b
+                        LAnd -> val a .&. val b
+                        LOr -> val a .|. val b
+                        LShl -> shiftL (val a) (fromIntegral (val b))
+                        LAShr -> shiftR (val a) (fromIntegral (val b))
+                        _ -> error "unexpected byte test binary"
+                      LCmp i _ op a b -> put i . fromIntegral . fromEnum $ case op of
+                        LEq -> val a == val b
+                        LNe -> val a /= val b
+                        LSGe -> val a >= val b
+                        LULt -> unsigned (val a) < unsigned (val b)
+                        _ -> error "unexpected byte test comparison"
+                      -- Wide boxes are opaque even values to indexWithin.
+                      LCall [(i, LGc)] (LSymbol f) [(LI64, a)]
+                        | H.unpack f == "mlf.box.int64" ->
+                            let w = val a in put i (if w >= -4611686018427387904 && w < 4611686018427387904 then 2 * w + 1 else 40)
+                      LCall [(i, LGc)] (LSymbol f) [(LGc, a), (LGc, b)] ->
+                        if even (val a) || even (val b)
+                          then stop (H.unpack f)
+                          else case H.unpack f of
+                            "mlf_add_int" -> put i (val a + val b - 1)
+                            "mlf_sub_int" -> put i (val a - val b + 1)
+                            _ -> error ("unexpected byte test arithmetic " ++ H.unpack f)
+                      LCall [] (LSymbol f) [] | H.unpack f == "mlf_bounds_failure" -> stop "mlf_bounds_failure"
+                      _ -> error "unexpected byte test instruction"
+   in case get 0 table of
+        (_, ops, end) -> step (zip (map fst params) args) [] 1 ops end
+
+byteArrayRuns :: IO ()
+byteArrayRuns = do
+  let [src, tab, dst, p, q, a, b, c, x, y, z, u, v, w] = [T.XName i "byte" | i <- [1 .. 14]]
+      names = [src, tab, dst, p, q]
+      op t = IR.mkApp (IR.CPrim t)
+      bind act n rest = op T.PIOBind [act, IR.CLam n IR.RepPtr rest]
+      get arr ix = bind (op T.PReadByteArray [IR.CVar arr, ix])
+      store arr ix val = bind (op T.PWriteByteArray [IR.CVar arr, ix, val])
+      put = store dst
+      off t n k = op t [IR.CVar n, IR.CInt k]
+      add = off T.PAddInt
+      sub = off T.PSubInt
+      done = op T.PIOReturn [IR.CCon "()"]
+      body first =
+        get src first a
+          . get src (add p 1) b
+          . get src (add p 2) c
+          . get tab (IR.CVar a) x
+          . get tab (IR.CVar b) y
+          . get tab (IR.CVar c) z
+          . put (sub q 0) (IR.CVar z) u
+          . put (add q 1) (IR.CVar y) v
+          . put (add q 2) (IR.CVar x) w
+          $ done
+      term = body (add p 0)
+      info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty IM.empty
+      ctx = Closure.Context M.empty IS.empty IM.empty (M.singleton "()" (1, 0)) N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+      sig s = case runtimeSignature s of
+        T.Nothing -> NativeHelpers.helperSignature s
+        found -> found
+      verify = checked . verifyLow sig
+      scope vs = Closure.localScope names vs [0 .. 4]
+      build types env exit expr = do
+        let lower vs = Lower.lower ctx (env vs) exit expr
+        (fn, _) <- checked (Closure.entryFunction "bytes" False types [LGc] lower Closure.initial)
+        checkHelperPaths verify fn
+        checkInput verify (NCG.specializedInput (snd (NCG.cleanLowResult (Specialize.specialize fn))))
+        pure fn
+      accepted sc expr = Std.isJust (Lower.byteArrayRun ctx sc expr)
+      vs = map LReg [0 .. 4]
+      simple i n = get src i a (put (IR.CInt 0) (IR.CVar a) n done)
+      gc = replicate 5 LGc
+      pair matches types env expr = do
+        assert "byte run eligibility" (accepted (env vs) expr == matches)
+        fn <- build types env Lower.DirectWorker expr
+        ref <- build types env (Lower.DirectResult Lower.Return) expr
+        if matches then byteGuards fn else pure ()
+        pure (fn, ref)
+      guarded = pair True gc scope
+      check (fn, ref) args mem stage expected = do
+        let (actual, observed) = byteTrace fn args mem
+            original = snd (byteTrace ref args mem)
+        assert ("byte trace " ++ show (args, stage, expected, actual, observed, original)) $
+          (stage < 0 || actual == stage) && observed == expected && original == expected
+      zero = IR.CInt 0
+      one = IR.CInt 1
+      bounds = "mlf_bounds_failure"
+      header h size = [(h - 8, 20), (h, size), (h + 8, h * 10)]
+      buffer h size start = header h size ++ zip [h * 10 ..] (take (fromIntegral size) [start ..])
+      params = [104, 200, 296, 1, 1]
+      saved = [(2960, 45)]
+      valid = buffer 104 1 45 ++ header 296 2
+  assert "no shadowed unit, read, escaping byte or unforced parameter" $
+    not (any (accepted (scope vs)) [simple (IR.CVar p) a, simple (IR.CVar p) src, get src (IR.CInt 1) a (simple (IR.CInt 2) u), get src (IR.CInt 1) a (put (IR.CInt 0) (IR.CVar a) u (op T.PIOReturn [IR.CVar a]))])
+      && all (\j -> not (accepted (Closure.localScope names vs (filter (/= j) [0 .. 4])) term)) [0 .. 4]
+  forM_ [-1025, -1024, 0, 1024, 1025] $ \k -> forM_ [add p k, sub p k, op T.PAddInt [IR.CInt k, IR.CVar p]] $ \ix ->
+    assert "bounded displacement" (accepted (scope vs) (simple ix u) == (abs k <= 1024))
+  runs@(LowFunction _ _ _ _ blocks, _) <- guarded term
+  let prefix = takeWhile (\(LowBlock _ _ _ t) -> case t of LRet _ -> False; _ -> True) blocks
+      hot = [i | LowBlock _ _ ops _ <- take (1 + length prefix) blocks, i <- ops]
+  assert "checked once, then only unboxed loads and stores" $
+    length [() | LLoad _ LI8 _ off <- hot, off >= 0] == 6
+      && length [() | LStore LI8 _ _ _ <- hot] == 3
+      && length [() | LLoad _ LPtr _ 8 <- hot] == 3
+      && length [() | LCmp _ LPtr LNe _ _ <- hot] == 2
+      && null [() | LCall {} <- hot]
+  let test out m n len i j stage result count = do
+        let memory = buffer 104 m 0 ++ buffer 200 len 10 ++ buffer 296 n 0
+            args = [104, 200, out, i, j]
+            expected = (result, zip [out * 10 ..] (take (fromIntegral count) [12, 11, 10]))
+        check runs args memory stage expected
+  test 296 3 3 256 1 1 0 "ok" 3
+  forM_ [104, 200] $ \alias -> test alias 3 3 256 1 1 3 "ok" 3
+  test 296 3 3 3 1 1 3 "ok" 3
+  forM_ [0, 1, 2] $ \size -> do
+    test 296 size 3 256 1 1 3 bounds 0
+    test 296 3 size 256 1 1 3 bounds size
+    test 296 3 3 size 1 1 3 bounds 0
+  test 296 3 3 256 (-1) 1 3 bounds 0
+  test 296 3 3 256 1 (-1) 3 bounds 0
+  forM_ [2, 6] $ \bool -> do
+    test 296 3 3 256 bool 1 1 "mlf_add_int" 0
+    test 296 3 3 256 1 bool 1 "mlf_sub_int" 0
+    test 296 0 3 256 1 bool 1 bounds 0
+  let fan = get src zero a (put (IR.CVar a) (IR.CVar a) u (put (IR.CVar a) (IR.CInt 255) v done))
+  shared <- guarded fan
+  check shared params (buffer 104 1 45 ++ header 296 256) 0 ("ok", [(3005, 45), (3005, 255)])
+
+  -- No length or cells for the second operand. Even an unused load
+  -- from it would fail the finite map lookup before the first error.
+  bare <- guarded (simple zero u)
+  forM_ [0, 1, 2, 6, 12, 192] $ \bad ->
+    check bare [104, 200, bad, 1, 1] (header 104 0) 1 (bounds, [])
+  forM_ [12, 14, 8, 15] $ \kind ->
+    check bare params ((288, kind) : header 104 0) 2 (bounds, [])
+  let after = get src zero a . put zero (IR.CVar a) u
+  late <- guarded (after (get src one b (get tab zero c done)))
+  check late [104, 6, 296, 1, 1] valid 1 (bounds, saved)
+  check late params ((192, 12) : valid) 2 (bounds, saved)
+  dead <- guarded (after (get tab zero b done))
+  check dead params (header 200 0 ++ valid) 3 (bounds, saved)
+  -- A different WHNF's first word is zero. Only the original scalar
+  -- access, following the store, may consult it. No cells are present.
+  check dead params ([(192, 14), (200, 0)] ++ valid) 2 (bounds, saved)
+  let interleave arr = after (get arr zero b (store q zero (IR.CVar b) v done))
+      split = [104, 200, 296, 1, 392]
+      memory = valid ++ buffer 200 1 54 ++ header 392 1
+  mixed <- guarded (interleave tab)
+  check mixed split memory 0 ("ok", saved ++ [(3920, 54)])
+  check mixed [104, 296, 296, 1, 392] memory 3 ("ok", saved ++ [(3920, 45)])
+  same <- guarded (interleave dst)
+  check same split memory 3 ("ok", saved ++ [(3920, 45)])
+
+  -- No SmallInt success edge may refine a load base, even when two
+  -- different source names denote one register or one projection.
+  let at key place env args = Closure.addBinding (env args) key place
+      base = LReg 0
+      field i = Closure.Projection base i True
+      source = at src (field 8) scope
+      role name = after (put (IR.CVar name) (IR.CVar a) v done)
+      projected = (112, 200) : buffer 200 1 45 ++ header 296 2
+      conflict env name mem = do
+        f <- pair False gc env (role name)
+        check f params mem (-1) (bounds, saved)
+  raw <- pair False gc scope (get src zero a (put (IR.CVar src) (IR.CVar a) u done))
+  check raw params valid (-1) (bounds, [])
+  conflict scope src valid
+  conflict (at p (Closure.Bound base True) scope) p valid
+  conflict (at p (Closure.Bound base True) source) p projected
+  conflict (at p (field 8) scope) p valid
+  conflict (at p (field 8) source) p projected
+  assert "no immediate handles or conflicting unboxed registers" $
+    not (accepted (at src (Closure.Bound (LImm 2) True) scope vs) (simple zero u))
+      && not (accepted (at src (Closure.Projection (LImm 2) 8 True) scope vs) (simple zero u))
+      && not (accepted (at p (Closure.UnboxedInt base) source vs) (role p))
+      && not (accepted (at p (Closure.UnboxedInt base) scope vs) (role p))
+  slots <- pair True gc (at p (field 16) source) (role p)
+  check slots params ([(112, 200), (120, 1)] ++ buffer 200 1 45 ++ header 296 2) 0 ("ok", saved ++ saved)
+
+  -- Extreme SmallInts pass representation checks and fail bounds.
+  -- Their immediate neighbours must fail the earlier word-range test.
+  let unboxed = at p (Closure.UnboxedInt (LReg 3)) scope
+  word <- pair True [LGc, LGc, LGc, LI64, LGc] unboxed (simple (IR.CVar p) u)
+  check word [104, 200, 296, 0, 1] valid 0 ("ok", saved)
+  forM_ [(-4611686018427387905, 1), (-4611686018427387904, 3), (4611686018427387903, 3), (4611686018427387904, 1)] $ \(i, stage) ->
+    check word [104, 200, 296, i, 1] valid stage (bounds, [])
+  spanRun@(LowFunction _ _ _ _ wide, _) <-
+    guarded
+      $ get src (sub p 1024) a . get src (add p 1024) b . put zero (IR.CVar a) u . put one (IR.CVar b) v
+      $ done
+  assert "full byte displacement reaches NCG" (not (null [() | LowBlock _ _ ops _ <- wide, LLoad _ LI8 _ 2048 <- ops]))
+  check spanRun [104, 200, 296, 2049, 1] (header 104 2049 ++ [(1040, 45), (3088, 54)] ++ header 296 2) 0 ("ok", saved ++ [(2961, 54)])
 
 -- Drive the actual entry jobs and declarations, including the miss path.
 readyIOWorkers :: IO ()
@@ -1068,7 +1335,7 @@ readyIOWorkers = do
       && null (forced ready)
       && "mlf_peek" `notElem` calls ready
       && length [() | LCall _ (LSymbol s) [(LPtr, _), (LPtr, _), (LI64, _)] <- code ready, H.unpack s == "memmove"] == 1
-      && length [() | LStore LI64 _ _ 0 <- code ready] == 1
+      && length [() | LStore LI64 _ _ 0 <- code ready] == 2
       && length [() | LStore LI8 _ _ 0 <- code ready] == 2
   (direct, _) <- caller copy [0, 1, 3] args
   assert "the strict slots are evaluated in order before a direct ready transfer" (forced direct == [4, 2] && tails direct == [hot])
@@ -1697,25 +1964,28 @@ callbackCache = do
       conversions = pair (const int) (int, convert)
       -- Only the lazy, forwarded z changes representation. The two
       -- checked terms have the same erased input key and one array.
-      ioPair ty =
+      ioPair withRun ty =
         let [f, a, n, z, u, b, m, w, y] = [T.XName i "arg" | i <- [1150 .. 1158]]
             array = T.XCon "ByteArray" []
             unit = T.XCon "()" []
             pairTy = T.XCon "Pair" [ty, ty]
             io t = T.XCon "IO" [t]
-            fn t = foldr T.XArrow (io t) [array, int, ty]
+            [input, other, byte] = [T.XName i "byte" | i <- [1159 .. 1161]]
+            extra i = if withRun then T.XAbs i array else id
+            fn t = foldr T.XArrow (io t) ([array, int, ty] ++ [array | withRun])
             lam buf ix arg body = T.XAbs buf array (T.XAbs ix int (T.XAbs arg ty body))
             v = T.XVarTerm
             op p ts = foldl' T.XApp (T.XPrimitive p ts)
             both t t' x x' = T.XApp (T.XApp (T.XConstructor "Pair" [t, t']) x) x'
             one = T.XIntTerm 1
-            next = foldl' T.XApp (v f) [v a, op T.PSubInt [] [v n, one], v z]
-            store = op T.PWriteByteArray [] [v a, T.XIntTerm 0, one]
-            step = op T.PIOBind [unit, ty] [store, T.XAbs u unit next]
-            rhs = lam a n z (op T.PIfThenElse [io ty] [op T.PLtInt [] [v n, one], op T.PIOReturn [ty] [v z], step])
-            call = foldl' T.XApp (v f) [v b, v m, v w]
+            next = foldl' T.XApp (v f) $ [v a, op T.PSubInt [] [v n, one], v z] ++ [v input | withRun]
+            store value = op T.PIOBind [unit, ty] [op T.PWriteByteArray [] [v a, T.XIntTerm 0, value], T.XAbs u unit next]
+            load = op T.PReadByteArray [] [v input, T.XIntTerm 0]
+            step = if withRun then op T.PIOBind [int, ty] [load, T.XAbs byte int (store (v byte))] else store one
+            rhs = lam a n z $ extra input (op T.PIfThenElse [io ty] [op T.PLtInt [] [v n, one], op T.PIOReturn [ty] [v z], step])
+            call = foldl' T.XApp (v f) $ [v b, v m, v w] ++ [v other | withRun]
             finish = T.XAbs y ty (op T.PIOReturn [pairTy] [both ty ty (v y) (v y)])
-            use = lam b m w (op T.PIOBind [ty, pairTy] [call, finish])
+            use = lam b m w $ extra other (op T.PIOBind [ty, pairTy] [call, finish])
          in T.XWithData [decl] (T.XLetRec [(f, fn ty, rhs)] (both (fn ty) (fn pairTy) (v f) use))
       inspect inspectBody expected term = do
         c <- checked (Checked.check term)
@@ -1733,7 +2003,11 @@ callbackCache = do
         pure (c, k, bytes, digest)
       cold = inspect (const (pure ()))
       callbacks count = cold [("mlf.callback.", count)]
-      ioWorker = cold [("mlf.io.worker.", 1), ("mlf.io.ready.", 0)] . ioPair
+      ioWorker = cold [("mlf.io.worker.", 1), ("mlf.io.ready.", 0)] . ioPair False
+      byteWorker = inspect checkRun [("mlf.io.ready.", 1)] . ioPair True
+      checkRun functions =
+        assert "erased checked worker reaches the guarded byte run" $
+          not (null [() | (name, ops) <- functions, "mlf.io.ready." `isPrefixOf` name, LCmp _ LPtr LNe _ _ <- ops])
       verify dir hit (term, _, bytes, digest) = do
         let lower unit = if hit then fail "unexpected native cache miss" else NCG.emitObject unit
         Cache.ObjectResult obj hash reused prepared _ _ _ <-
@@ -1764,6 +2038,9 @@ callbackCache = do
   zi <- ioWorker int
   zs <- ioWorker (T.XCon "String" [])
   comparePair True zi zs
+  bi <- byteWorker int
+  bs <- byteWorker (T.XCon "String" [])
+  comparePair True bi bs
   let leaf convert = inspect (checkLeaf convert) [("mlf.parts.", 1)] . leafPair convert
       checkLeaf convert functions = do
         let ops = concat [xs | (name, xs) <- functions, "mlf.lambda." `isPrefixOf` name]

@@ -1919,30 +1919,31 @@ guardIO target order values fallback = do
   begin slow []
   fallback
 
--- Copy only complete words, then the remaining bytes. Neither loop calls
--- out or advances a pointer across a safepoint. All four native targets
--- allow unaligned scalar loads/stores in ordinary byte array memory.
-copyChunk :: LowType -> Int -> LowValue -> LowValue -> LowValue -> LowValue -> Build Supply LowValue
-copyChunk ty width src dst count start = do
-  loop <- label
-  body <- label
-  done <- label
-  pos <- fresh
-  jump loop [start]
-  begin loop [(pos, LI64)]
-  let i = LReg pos
-  left <- binary LI64 LSub count i
-  enough <- compareValue LI64 LUGe left (LImm width)
-  branch enough body done
-  begin body []
+-- Both the chunk loop and the overlapping final word operate on
+-- ordinary byte array storage. All four targets allow unaligned words.
+copyCell :: LowType -> LowValue -> LowValue -> LowValue -> Build Supply ()
+copyCell ty src dst i = do
   from <- binary LPtr LAdd src i
   x <- load ty from 0
   to <- binary LPtr LAdd dst i
   emit (LStore ty x to 0)
+
+copyChunk :: LowType -> Int -> LowValue -> LowValue -> LowValue -> Build Supply ()
+copyChunk ty width src dst limit = do
+  loop <- label
+  body <- label
+  done <- label
+  pos <- fresh
+  jump loop [LImm 0]
+  begin loop [(pos, LI64)]
+  let i = LReg pos
+  more <- compareValue LI64 LULt i limit
+  branch more body done
+  begin body []
+  copyCell ty src dst i
   next <- binary LI64 LAdd i (LImm width)
   jump loop [next]
   begin done []
-  result i
 
 -- The kernel matcher checks references but raw Core can reuse a binder
 -- id. A callback must not change the meaning of an address or back edge.
@@ -2010,8 +2011,19 @@ copyBytes values scalar = case values of
     start <- binary LI64 LAdd o i
     from <- binary LPtr LAdd src i
     to <- binary LPtr LAdd dst start
-    tailStart <- copyChunk LI64 8 from to count (LImm 0)
-    _ <- copyChunk LI8 1 from to count tailStart
+    -- Repeating up to seven stores is harmless for disjoint ranges
+    -- and for an exact self-copy. Partial overlap already went slow.
+    words <- label
+    short <- label
+    enough <- compareValue LI64 LUGe count (LImm 8)
+    branch enough words short
+    begin words []
+    last <- binary LI64 LSub count (LImm 8)
+    copyChunk LI64 8 from to last
+    copyCell LI64 from to last
+    finish Return (LImm 12)
+    begin short []
+    copyChunk LI8 1 from to count
     finish Return (LImm 12)
     begin slow []
     scalar
@@ -2447,6 +2459,229 @@ loopProducer ctx@(Context _ excluded _ _ _ entry _ (UnitInfo roots analyze _ _ _
           IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp _ _)) _ -> consider
           _ -> Nothing
         _ -> Nothing
+
+-- A byte read may be used by later indices and stores, never by the
+-- continuation. Keep the dependency graph in binding order, independently
+-- of any binder hints that disappear from checked object keys.
+data ByteIndex = ByteOffset Int Int | ByteLiteral Int | ByteLookup Int
+
+data ByteSource = ByteConstant Int | ByteLocal Int
+
+byteArrayRun :: Context -> Scope -> IR.CoreExpr -> Maybe (Build Supply ())
+byteArrayRun ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) outer@(Scope locals _) root =
+  let outside n = IM.member (nameId n) locals
+      local n = L.not (outside n || IS.member (nameId n) excluded || IM.member (nameId n) roots || L.isJust (worker ctx n))
+      handle key = case IM.lookup key locals of
+        Just (Bound (LReg _) True) -> True
+        Just (Projection (LReg _) _ True) -> True
+        _ -> False
+      -- The true edge of a SmallInt test also refines aliases of the
+      -- tested register. Never use that register as a GC load base.
+      -- Two different fields of a known constructor are independent.
+      uses r binding = case binding of
+        Bound (LReg s) _ -> r == s
+        Projection (LReg s) _ _ -> r == s
+        UnboxedInt (LReg s) -> r == s
+        _ -> False
+      conflict a k =
+        a == k || case (IM.get a locals, IM.get k locals) of
+          (Projection (LReg r) i _, Projection (LReg s) j _) -> r == s && i == j
+          (Projection (LReg r) _ _, b) -> uses r b
+          (Bound (LReg r) _, b) -> uses r b
+          _ -> True
+      offset n k =
+        let key = nameId n
+            known = case IM.lookup key locals of
+              Just (UnboxedInt _) -> True
+              _ -> handle key
+         in if known && k >= 0 - 1024 && k <= 1024 then Just (ByteOffset key k) else Nothing
+      index reads ix = case ix of
+        IR.CVar n -> if IM.member (nameId n) reads then Just (ByteLookup (nameId n)) else offset n 0
+        IR.CInt n -> if n >= 0 && n < 4611686018427387904 then Just (ByteLiteral n) else Nothing
+        IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CVar n)) (IR.CInt k) -> offset n k
+        IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CInt k)) (IR.CVar n) -> offset n k
+        IR.CApp (IR.CApp (IR.CPrim PSubInt) (IR.CVar n)) (IR.CInt k) -> offset n (0 - k)
+        _ -> Nothing
+      source reads value = case value of
+        IR.CVar n -> if IM.member (nameId n) reads then Just (ByteLocal (nameId n)) else Nothing
+        IR.CInt k -> if k >= 0 && k < 256 then Just (ByteConstant k) else Nothing
+        _ -> Nothing
+      atom arg = case arg of
+        IR.CVar n -> outside n
+        IR.CInt _ -> True
+        _ -> False
+      actual arg = case arg of
+        IR.CApp (IR.CApp (IR.CPrim PAddInt) a) b -> atom a && atom b
+        IR.CApp (IR.CApp (IR.CPrim PSubInt) a) b -> atom a && atom b
+        _ -> atom arg
+      terminal expr = case IR.applications expr of
+        (IR.CPrim PIOReturn, [IR.CCon _]) -> True
+        (IR.CVar n, args) -> case worker ctx n of
+          Just f -> L.length args == L.length (A.parameters f) && L.all actual args && L.all outside (A.captures f)
+          Nothing -> False
+        _ -> False
+      -- Keep the read/write alias guard set bounded even for short
+      -- runs with many different buffers.
+      arrays xs = IS.fromList (L.map L.fst xs)
+      variable (_, ix) = case ix of
+        ByteOffset k _ -> [k]
+        _ -> []
+      gather names reads writes expr = case expr of
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) act) (IR.CLam n _ rest) ->
+          if local n
+            then case IR.applications act of
+              (IR.CPrim PReadByteArray, [IR.CVar a, i]) -> do
+                ix <- index reads i
+                if handle (nameId a) then gather (n : names) (IM.insert (nameId n) (nameId a, ix) reads) writes rest else Nothing
+              (IR.CPrim PWriteByteArray, [IR.CVar a, i, v]) -> do
+                ix <- index reads i
+                b <- source reads v
+                if handle (nameId a) then gather (n : names) reads (((nameId a, ix), b) : writes) rest else Nothing
+              _ -> Nothing
+            else Nothing
+        _ ->
+          let inputs = IM.elems reads
+              outputs = L.map L.fst writes
+              ins = arrays inputs
+              outs = arrays outputs
+              keys = IS.toList (IS.fromList (L.concatMap variable (L.append inputs outputs)))
+              clashes a = L.any (conflict a) keys
+           in if L.not (L.null writes)
+                && CG.distinctNames names
+                && terminal expr
+                && IS.size ins
+                * IS.size outs
+                <= 32
+                && L.not (L.any clashes (IS.toList (IS.union ins outs)))
+                then Just (emitByteRun locals reads (L.reverse writes) (ins, outs, keys) (lower ctx outer (DirectResult Return) expr) (lower ctx outer (DirectResult Return) root))
+                else Nothing
+   in case root of
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp (IR.CApp (IR.CPrim PReadByteArray) _) _)) _ ->
+          if Core.remainingCoreSize 512 root >= 0 then gather [] IM.empty [] root else Nothing
+        _ -> Nothing
+
+-- Split off the tag proof before shifting. Known UnboxedInt bindings
+-- already contain a signed word: check its range without reboxing it.
+-- A SmallInt plus any admitted displacement fits in a signed word.
+emitByteRun :: IntMap LocalBinding -> IntMap (Int, ByteIndex) -> [((Int, ByteIndex), ByteSource)] -> (IntSet, IntSet, [Int]) -> Build Supply () -> Build Supply () -> Build Supply ()
+emitByteRun locals reads writes (ins, outs, keys) done scalar = do
+  slow <- label
+  let require tests = case tests of
+        [] -> result ()
+        t : ts -> do
+          ok <- L.foldM (binary LI1 LAnd) t ts
+          yes <- label
+          branch ok yes slow
+          begin yes []
+      accesses = L.append (IM.elems reads) (L.map L.fst writes)
+      tag key = case IM.get key locals of
+        UnboxedInt w -> do
+          biased <- binary LI64 LAdd w (LImm 4611686018427387904)
+          ok <- compareValue LI64 LSGe biased (LImm 0)
+          result (ok, result (key, w))
+        binding -> do
+          v <- operand binding
+          bits <- cast LGc LI64 v
+          small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+          let unbox = do
+                w <- binary LI64 LAShr bits (LImm 1)
+                result (key, w)
+          result (small, unbox)
+      -- Ready values need no force but may still be immediates or
+      -- unrelated objects. ABI v10 permits a header read only after
+      -- the WHNF pointer test, and array fields only for BYTE_ARRAY.
+      handle a = do
+        arr <- operand (IM.get a locals)
+        bits <- cast LGc LI64 arr
+        low <- binary LI64 LAnd bits (LImm 15)
+        heap <- compareValue LI64 LEq low (LImm 8)
+        result (heap, (a, arr))
+      byteArray (_, arr) = do
+        kind <- load LI8 arr (0 - 8)
+        compareValue LI8 LEq kind (LImm 20)
+  tags <- L.mapM tag keys
+  handles <- L.mapM handle (IS.toList (IS.union ins outs))
+  require (L.append (L.map L.fst tags) (L.map L.fst handles))
+  let arrays = L.map L.snd handles
+  kinds <- L.mapM byteArray arrays
+  require kinds
+  bases <- L.mapM L.snd tags
+  let base = IM.fromList bases
+      plus x k = if k == 0 then result x else binary LI64 LAdd x (LImm k)
+      bounds (a, ix) = case ix of
+        ByteOffset k c -> [(a, IM.singleton k (c, c))]
+        _ -> []
+      merge (x, y) (u, v) = (L.min x u, L.max y v)
+      ranges = IM.fromListWith (IM.unionWith merge) (L.concatMap bounds accesses)
+      -- A lookup can select any cell from zero through 255.
+      literal (a, ix) = case ix of
+        ByteLiteral i -> [(a, i)]
+        ByteLookup _ -> [(a, 255)]
+        _ -> []
+      limits = IM.fromListWith L.max (L.concatMap literal accesses)
+      interval size (key, (lo, hi)) = do
+        first <- plus (IM.get key base) lo
+        last <- plus (IM.get key base) hi
+        pos <- compareValue LI64 LSGe first (LImm 0)
+        fits <- compareValue LI64 LULt last size
+        ok <- binary LI1 LAnd pos fits
+        result (ok, (key, (first, lo)))
+      prepare (a, arr) = do
+        size <- load LI64 arr 0
+        ptr <- load LPtr arr 8
+        checked <- L.mapM (interval size) (IM.toList (IM.findWithDefault IM.empty a ranges))
+        let tests = L.map L.fst checked
+        valid <- case IM.lookup a limits of
+          Nothing -> result tests
+          Just high -> do
+            fits <- compareValue LI64 LULt (LImm high) size
+            result (fits : tests)
+        result (valid, (a, (ptr, L.map L.snd checked)))
+  buffers <- L.mapM prepare arrays
+  let cells = IM.fromList (L.map L.snd buffers)
+      ptr k = L.fst (IM.get k cells)
+      disjoint a = L.mapM (\b -> compareValue LPtr LNe (ptr a) (ptr b)) (IS.toList ins)
+  separate <- L.mapM disjoint (IS.toList outs)
+  require (L.append (L.concatMap L.fst buffers) (L.concatMap (\xs -> xs) separate))
+  -- All guards precede all payload accesses. Byte arrays own their
+  -- storage, so unequal backing bases exclude write/read overlap. Build
+  -- each read chain at its first store, sharing fan-out by binder id.
+  let start (key, (cellsBase, offsets)) = do
+        let address (n, (i, delta)) = do
+              p <- E.cellAt cellsBase i True
+              result (n, (p, delta))
+        addrs <- L.mapM address offsets
+        result (key, IM.fromList addrs)
+  starts <- L.mapM start (IM.toList cells)
+  let positions = IM.fromList starts
+      address cache (a, ix) = case ix of
+        ByteOffset n k -> case IM.get n (IM.get a positions) of
+          (p, delta) -> result (p, k - delta, cache)
+        ByteLiteral k -> do
+          p <- E.cellAt (ptr a) (LImm k) True
+          result (p, 0, cache)
+        ByteLookup n -> do
+          (b, next) <- fetch cache n
+          i <- define (\r -> LUnary r LI64 (LZExt LI8) b)
+          p <- E.cellAt (ptr a) i True
+          result (p, 0, next)
+      fetch cache id = case IM.lookup id cache of
+        Just value -> result (value, cache)
+        Nothing -> do
+          (p, off, next) <- address cache (IM.get id reads)
+          b <- load LI8 p off
+          result (b, IM.insert id b next)
+      store cache (slot, value) = do
+        (p, off, next) <- address cache slot
+        (b, saved) <- case value of
+          ByteConstant k -> result (LImm k, next)
+          ByteLocal id -> fetch next id
+        emit (LStore LI8 b p off)
+        result saved
+  _ <- L.foldM store IM.empty writes
+  done
+  begin slow []
+  scalar
 
 -- Only the executing entry may consume a straight-line run. All array
 -- operands and the final transfer come from outside the run. The only
@@ -3577,7 +3812,9 @@ lowerOrdinary ctx scope dest term =
         DirectResult next -> stepIO ctx scope Nothing next True expr
         DirectWorker -> case doubleArrayRun ctx scope expr of
           Just runArray -> runArray
-          Nothing -> stepIO ctx scope Nothing Return True expr
+          Nothing -> case byteArrayRun ctx scope expr of
+            Just runBytes -> runBytes
+            Nothing -> stepIO ctx scope Nothing Return True expr
         _ ->
           if wantDouble
             then case IR.applications expr of
