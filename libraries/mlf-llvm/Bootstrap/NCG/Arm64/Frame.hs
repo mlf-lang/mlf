@@ -99,23 +99,23 @@ argumentBytes = argumentBytesFor DarwinArm64ABI
 
 -- Saved register pairs, local size, first spill offset, stack-object
 -- offsets, incoming argument bytes, and presence of a link register save.
-data Frame = Frame [(A64Reg, A64Reg)] !Int !Int !(IntMap Int) !Int !Bool
+data Frame = Frame [(A64Reg, A64Reg)] !Int !Int !(IntMap Int) !Int !Bool !FPSaves
 
 savedBytes :: Frame -> Int
-savedBytes (Frame pairs _ _ _ _ _) = 16 * L.length pairs
+savedBytes (Frame pairs _ _ _ _ _ _) = 16 * L.length pairs
 
 frameSize :: Frame -> Int
 frameSize frame = case frame of
-  Frame _ locals _ _ _ _ -> locals + savedBytes frame
+  Frame _ locals _ _ _ _ _ -> locals + savedBytes frame
 
 spillOffset :: Frame -> Int -> Int
-spillOffset (Frame _ _ base _ _ _) index = base + index * 8
+spillOffset (Frame _ _ base _ _ _ _) index = base + index * 8
 
 frameOffset :: Frame -> Int -> Maybe Int
-frameOffset (Frame _ _ _ indexes _ _) v = IM.lookup v indexes
+frameOffset (Frame _ _ _ indexes _ _ _) v = IM.lookup v indexes
 
 canTailFor :: Arm64ABI -> Frame -> [(LowType, Operand)] -> Bool
-canTailFor variant (Frame _ _ _ indexes incoming _) args =
+canTailFor variant (Frame _ _ _ indexes incoming _ _) args =
   IM.null indexes && argumentBytesFor variant args <= incoming
 
 canTail :: Frame -> [(LowType, Operand)] -> Bool
@@ -196,23 +196,27 @@ incomingBytesFor variant params =
       Arguments _ bytes -> bytes
 
 emptyFrameFor :: Arm64ABI -> [(Int, LowType)] -> Frame
-emptyFrameFor variant params = Frame [] 0 0 IM.empty (incomingBytesFor variant params) False
+emptyFrameFor variant params = Frame [] 0 0 IM.empty (incomingBytesFor variant params) False emptyFP
 
 maxDeferredOutgoingBytes :: Int
 maxDeferredOutgoingBytes = 512
 
 transientFrame :: Int -> Int -> Frame
-transientFrame outgoing mask =
-  Frame (savePairs (saveRegisters mask) True) (alignUp outgoing 16) 0 IM.empty 0 True
+transientFrame = transientFrameFP 0
+
+transientFrameFP :: Int -> Int -> Int -> Frame
+transientFrameFP maskFP outgoing mask =
+  let fp = FPSaves (alignUp outgoing 8) maskFP IM.empty
+   in Frame (savePairs (saveRegisters mask) True) (alignUp (callBase fp) 16) 0 IM.empty 0 True fp
 
 data PairCheck = PairCheck !Int !Bool
 
 -- Extract the exact saved GP bitmask directly from a transient Frame's actual
 -- register pairs and verify its outgoing stack area and (X29, X30) link pair.
 transientSavedMask :: Arm64ABI -> [(LowType, Operand)] -> Frame -> Either String Int
-transientSavedMask variant args (Frame pairs locals base offsets incoming hasLR) =
+transientSavedMask variant args (Frame pairs locals base offsets incoming hasLR (FPSaves off fps sites)) =
   let outBytes = argumentBytesFor variant args
-      expectedLocals = alignUp outBytes 16
+      expectedLocals = alignUp (alignUp outBytes 8 + 8 * popCountInt fps) 16
       addGP mask r = case r of
         X n ->
           if n >= 0 && n < 29 && andInt (bit n) general /= 0
@@ -237,7 +241,7 @@ transientSavedMask variant args (Frame pairs locals base offsets incoming hasLR)
    in if outBytes > maxDeferredOutgoingBytes
         then Left "transient frame outgoing area exceeds 512 bytes"
         else
-          if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || L.not hasLR
+          if off /= alignUp outBytes 8 || without fps (without simd preservedFP) /= 0 || L.not (IM.null sites) || locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || L.not hasLR
             then Left "invalid transient frame layout"
             else case L.foldEither step (PairCheck 0 False) pairs of
               Left err -> Left err
@@ -253,7 +257,10 @@ buildFrame :: MachineFunction -> Allocation -> Either String Frame
 buildFrame = buildFrameFor DarwinArm64ABI
 
 buildPlannedFor :: Arm64ABI -> Calls -> MachineFunction -> Allocation -> Either String Frame
-buildPlannedFor variant info (MachineFunction _ params _ blocks) (Allocation _ slots saved) =
+buildPlannedFor = buildPlannedFP IM.empty
+
+buildPlannedFP :: IntMap [Int] -> Arm64ABI -> Calls -> MachineFunction -> Allocation -> Either String Frame
+buildPlannedFP masks variant info (MachineFunction _ params _ blocks) (Allocation _ slots saved savedFP) =
   let incoming = incomingBytesFor variant params
       -- A tail callee could have an argument pointing into this frame.
       -- In that case retain the frame until the callee has returned.
@@ -268,12 +275,13 @@ buildPlannedFor variant info (MachineFunction _ params _ blocks) (Allocation _ s
         Right (Need outgoing size offsets calls) ->
           let area = alignUp outgoing 16
               base = area + alignUp size 8
-              locals = alignUp (base + slots * 8) 16
+              fp = FPSaves (base + slots * 8) savedFP masks
+              locals = alignUp (fpLimit fp) 16
               pairs = savePairs (saveRegisters saved) calls
               indexes = IM.map (\n -> area + n) offsets
            in if locals > 67108864 || slots < 0 || slots > 8388608
                 then Left "stack frame exceeds 64 MiB"
-                else Right (Frame pairs locals base indexes incoming calls)
+                else Right (Frame pairs locals base indexes incoming calls fp)
 
 buildPlanned :: Calls -> MachineFunction -> Allocation -> Either String Frame
 buildPlanned = buildPlannedFor DarwinArm64ABI
@@ -312,20 +320,43 @@ saveMore load offset pairs = case pairs of
     let op = if load then ALdp else AStp
      in op a b SP offset : saveMore load (offset + 16) more
 
+frameFP :: Frame -> FPSaves
+frameFP (Frame _ _ _ _ _ _ fp) = fp
+
+-- No DZR. Beyond signed imm7 * 8, use scalar accesses, reserving X17
+-- for large pages. X16 and the outgoing argument registers may be live.
+fpAccess :: Bool -> Int -> Int -> [A64Inst]
+fpAccess load offset mask =
+  let go rev off bits =
+        if bits == 0
+          then L.reverse rev
+          else
+            let a = D (countTrailingZerosInt bits)
+                rest = andInt bits (bits - 1)
+             in if rest /= 0 && off >= 0 && off <= 504 && remInt off 8 == 0
+                  then
+                    let b = D (countTrailingZerosInt rest)
+                        op = if load then ALdp else AStp
+                     in go (op a b SP off : rev) (off + 16) (andInt rest (rest - 1))
+                  else
+                    let next = L.foldlStrict (\xs i -> i : xs) rev (stackAccess load 64 a (X 17) off)
+                     in seq next (go next (off + 8) rest)
+   in go [] offset mask
+
 prologue :: Frame -> [A64Inst]
 prologue frame = case frame of
-  Frame pairs locals _ _ _ calls ->
+  Frame pairs locals _ _ _ calls (FPSaves off fps _) ->
     let bytes = savedBytes frame
         setup = if calls then [AAddI (X 29) SP (bytes - 16)] else []
-        body = L.append setup (adjustStack False locals)
+        body = L.append setup (L.append (adjustStack False locals) (fpAccess False off fps))
      in case pairs of
           [] -> body
           (a, b) : more -> AStpPre a b SP (0 - bytes) : L.append (saveMore False 16 more) body
 
 epilogue :: Frame -> [A64Inst]
 epilogue frame = case frame of
-  Frame pairs locals _ _ _ _ ->
+  Frame pairs locals _ _ _ _ (FPSaves off fps _) ->
     let restore = case pairs of
           [] -> []
           (a, b) : more -> L.append (saveMore True 16 more) [ALdpPost a b SP (savedBytes frame)]
-     in L.append (adjustStack True locals) restore
+     in L.append (fpAccess True off fps) (L.append (adjustStack True locals) restore)

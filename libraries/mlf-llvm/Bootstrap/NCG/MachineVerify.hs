@@ -17,6 +17,7 @@ import qualified Bootstrap.NCG.Arm64.Fixup as F
 import Bootstrap.NCG.Arm64.Frame
 import qualified Bootstrap.NCG.Arm64.Layout as Layout
 import Bootstrap.NCG.Arm64.Physical
+import Bootstrap.NCG.Defer (checkFPSite, checkNormalFP, guardedBoxes, loopFPOrder)
 import Bootstrap.NCG.Machine
 import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
@@ -266,7 +267,7 @@ verifyAnalysis = verifyAnalysisWith OptInPublicPair
 -- slot has a single physical key. Check sorted intervals against the
 -- preceding owner of that key, including zero-length intervals.
 allocationKey :: Int -> Allocation -> IntSet -> Int -> Bool -> Either String Int
-allocationKey savedAtCall (Allocation homes slots saved) across v fp =
+allocationKey savedAtCall (Allocation homes slots saved savedFP) across v fp =
   let cross = IS.member v across
       valid n mask = n >= 0 && n < 32 && andInt (bit n) mask /= 0
    in case lookupReg v homes of
@@ -283,7 +284,7 @@ allocationKey savedAtCall (Allocation homes slots saved) across v fp =
                     then Left "missing callee save"
                     else Right n
         Just (FP n) ->
-          if fp && valid n simd && L.not cross
+          if fp && valid n simd && (if valid n preservedFP then valid n savedFP else L.not cross)
             then Right (32 + n)
             else Left "invalid SIMD register assignment"
 
@@ -295,17 +296,20 @@ verifyWithSaves savedAtCall live@(Ranges _ across) allocation =
   verifyOrdered savedAtCall (orderIntervals live) across allocation
 
 verifyOrdered :: Int -> Ordered -> IntSet -> Allocation -> Either String ()
-verifyOrdered savedAtCall (Ordered _ _ ordered) across allocation@(Allocation _ slots _) =
-  if slots < 0 || slots > 8388608
-    then Left "invalid spill slot count"
+verifyOrdered savedAtCall (Ordered _ _ ordered) across allocation@(Allocation _ slots _ savedFP) =
+  if without savedFP preservedFP /= 0
+    then Left "invalid callee-saved FP mask"
     else
-      runST
-        ( stBind
-            (newSTArray (64 + slots) (0 - 1))
-            ( \ends ->
-                audit ends savedAtCall across allocation ordered
+      if slots < 0 || slots > 8388608
+        then Left "invalid spill slot count"
+        else
+          runST
+            ( stBind
+                (newSTArray (64 + slots) (0 - 1))
+                ( \ends ->
+                    audit ends savedAtCall across allocation ordered
+                )
             )
-        )
 
 data DeferredCheck = DeferredCheck !Int !IntSet !Int
 
@@ -323,7 +327,7 @@ soleReg (Ranges intervals _) d a = case virtualId d of
            )
 
 hasEntryCallFrame :: Frame -> Bool
-hasEntryCallFrame frame@(Frame pairs _ _ _ _ hasLR) =
+hasEntryCallFrame frame@(Frame pairs _ _ _ _ hasLR _) =
   hasLR
     && frameSize frame
     > 0
@@ -353,30 +357,86 @@ requiresEntryCallFrame abi frame =
 -- actual saved GP register pairs inside each emitted Frame, call results (both
 -- single and dual return, plus Arm64 redirect targets), tail calls, and full
 -- interval/alias invariants.
+-- Match the copy chain that foldTests may redirect into the call.
+-- The result itself must also be safe when no redirection takes place.
+receiveIds :: Ranges -> [(Int, LowType)] -> [MachineInst] -> [Int]
+receiveIds (Ranges intervals _) results rest =
+  let follow ids v code = case code of
+        Parallel [(dst, Reg src)] : more -> case (virtualId dst, virtualId src) of
+          (Just d, Just s) ->
+            if v == s && floating dst && floating src
+              then case lookupReg v intervals of
+                Just (Interval _ _ True 1 _) -> follow (d : ids) d more
+                _ -> ids
+              else ids
+          _ -> ids
+        _ -> ids
+   in case results of
+        [(v, LF64)] -> follow [v] v rest
+        _ -> L.map L.fst results
+
+fpCalls :: Ranges -> MachineBlock -> (Int, [(String, [Int])])
+fpCalls live (MachineBlock b body _) =
+  let go acc code = case code of
+        [] -> L.reverse acc
+        Call results target _ : rest ->
+          let name = case target of
+                Symbol sym -> sym
+                _ -> ""
+           in go ((name, receiveIds live results rest) : acc) rest
+        _ : rest -> go acc rest
+   in (b, go [] body)
+
 verifyDeferredCalls :: Arm64ABI -> MachineFunction -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
 verifyDeferredCalls abi fn live sorted alloc normalFrame transientMap =
-  if IM.null transientMap
+  if IM.null transientMap && IM.null (case frameFP normalFrame of FPSaves _ _ masks -> masks) && IS.null (fpCrossings sorted (case live of Ranges _ crossed -> crossed))
     then verifyDeferredCallsWith abi fn IM.empty live sorted alloc normalFrame transientMap
     else verifyDeferredCallsWith abi fn (callSiteLiveThrough fn) live sorted alloc normalFrame transientMap
 
 verifyDeferredCallsWith :: Arm64ABI -> MachineFunction -> IntMap [IntSet] -> Ranges -> Ordered -> Allocation -> Frame -> IntMap [Frame] -> Either String ()
-verifyDeferredCallsWith abi (MachineFunction _ params _ blocks) siteLives live@(Ranges _ across) sorted alloc@(Allocation homes slots saved) normalFrame transientMap =
+verifyDeferredCallsWith abi (MachineFunction _ params _ blocks) siteLives live@(Ranges _ across) sorted alloc@(Allocation homes slots saved savedFP) normalFrame transientMap =
   if IM.null transientMap
     then
-      if L.not (IM.null siteLives)
-        then Left "unexpected call-site liveness for non-deferred function"
-        else
-          if requiresEntryCallFrame abi normalFrame blocks && L.not (hasEntryCallFrame normalFrame)
+      let fp@(FPSaves off savedOnEntry masks) = frameFP normalFrame
+          throughFP = fpCrossings sorted across
+          ordinary = IS.difference across throughFP
+          covered =
+            if IS.null throughFP && IM.null siteLives && IM.null masks
+              then Right ()
+              else checkNormalFP homes fp across siteLives (guardedBoxes (L.map fpBlock blocks)) (L.map (fpCalls live) blocks)
+          base = spillOffset normalFrame 0
+          object i = case i of
+            FrameIndex r bytes alignment -> case virtualId r of
+              Nothing -> False
+              Just v -> case frameOffset normalFrame v of
+                Nothing -> False
+                Just pos -> pos >= 0 && pos < base && alignment > 0 && remInt pos alignment == 0 && bytes >= 0 && L.max 1 bytes <= base - pos
+            _ -> True
+          checked i = case i of
+            Call _ _ args -> argumentBytesFor abi args <= base
+            Tail _ args -> canTailFor abi normalFrame args || argumentBytesFor abi args <= base
+            _ -> object i
+          objects = (savedFP == 0 && IM.null masks) || L.all (\(MachineBlock _ body _) -> L.all checked body) blocks
+          locals = frameSize normalFrame - savedBytes normalFrame
+          limit = L.foldlStrict (\best (_, ms) -> L.foldlStrict (\m mask -> L.max m (popCountInt mask)) best ms) 0 (IM.toList masks)
+          end = off + 8 * (popCountInt savedFP + limit)
+          layout = savedOnEntry == savedFP && base >= 0 && base <= locals && remInt base 8 == 0 && off == base + 8 * slots && end <= locals && locals <= 67108864 && objects && remInt locals 16 == 0
+       in if requiresEntryCallFrame abi normalFrame blocks && L.not (hasEntryCallFrame normalFrame)
             then Left "non-deferred call requires an entry call frame"
-            else verifyOrdered 0 sorted across alloc
+            else
+              if L.not layout
+                then Left "invalid Arm64 FP save area"
+                else case covered of
+                  Left err -> Left err
+                  Right () -> verifyOrdered 0 sorted ordinary alloc
     else
       let normalOk = case normalFrame of
-            Frame [] 0 0 offsets incoming False -> IM.null offsets && incoming == incomingBytesFor abi params
+            Frame [] 0 0 offsets incoming False (FPSaves 0 0 masks) -> IM.null masks && IM.null offsets && incoming == incomingBytesFor abi params
             _ -> False
           checkLive frameMask () v = case lookupReg v homes of
             Nothing -> Left "missing register assignment"
             Just (Spill _) -> Left "deferred function cannot have spill slots"
-            Just (FP _) -> Left "transient frame cannot preserve floating-point value across call"
+            Just (FP _) -> Right ()
             Just (GP n) ->
               if andInt (bit n) frameMask /= 0
                 then Right ()
@@ -396,7 +456,7 @@ verifyDeferredCallsWith abi (MachineFunction _ params _ blocks) siteLives live@(
                     then virtualId dst
                     else Nothing
             _ -> Nothing
-       in if slots /= 0 || saved /= 0
+       in if slots /= 0 || saved /= 0 || savedFP /= 0
             then Left "deferred function must have zero spills and zero entry callee saves"
             else
               if L.not normalOk
@@ -441,25 +501,27 @@ verifyDeferredCallsWith abi (MachineFunction _ params _ blocks) siteLives live@(
                                                     case transientSavedMask abi args tmp of
                                                       Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
                                                       Right frameMask ->
-                                                        case L.foldEither (checkLive frameMask) () (IS.toList through) of
-                                                          Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
-                                                          Right () ->
-                                                            case L.foldEither (\() (r, _) -> checkResult frameMask () r) () results of
+                                                        let audit = case frameFP tmp of
+                                                              FPSaves _ mask _ -> checkFPSite homes 0 mask through (receiveIds live results rest)
+                                                         in case L.bindEither audit (\() -> L.foldEither (checkLive frameMask) () (IS.toList through)) of
                                                               Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
                                                               Right () ->
-                                                                let redirOk = case redirectTarget results rest of
-                                                                      Nothing -> Right ()
-                                                                      Just dstId -> checkResult frameMask () dstId
-                                                                 in case redirOk of
-                                                                      Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
-                                                                      Right () ->
-                                                                        walk
-                                                                          rest
-                                                                          moreFrames
-                                                                          moreLives
-                                                                          True
-                                                                          (IS.union uThrough through)
-                                                                          (orInt uMask frameMask)
+                                                                case L.foldEither (\() (r, _) -> checkResult frameMask () r) () results of
+                                                                  Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                                  Right () ->
+                                                                    let redirOk = case redirectTarget results rest of
+                                                                          Nothing -> Right ()
+                                                                          Just dstId -> checkResult frameMask () dstId
+                                                                     in case redirOk of
+                                                                          Left err -> Left ("block " ++ showInt label ++ ": " ++ err)
+                                                                          Right () ->
+                                                                            walk
+                                                                              rest
+                                                                              moreFrames
+                                                                              moreLives
+                                                                              True
+                                                                              (IS.union uThrough through)
+                                                                              (orInt uMask frameMask)
                                                   ([], _) -> Left ("block " ++ showInt label ++ ": missing transient frame for call")
                                                   (_, []) -> Left ("block " ++ showInt label ++ ": missing call-site liveness")
                                             _ -> walk rest frames lives sawCall uThrough uMask
@@ -477,7 +539,10 @@ verifyDeferredCallsWith abi (MachineFunction _ params _ blocks) siteLives live@(
                                   else
                                     if L.not (IS.isSubsetOf across unionThrough && IS.isSubsetOf unionThrough across)
                                       then Left "call-site liveness disagrees with interval crossings"
-                                      else verifyOrdered unionMask sorted across alloc
+                                      else
+                                        let throughFP = fpCrossings sorted across
+                                            auditOrder = if IS.null throughFP then sorted else loopFPOrder (L.map loopBlock blocks) sorted
+                                         in verifyOrdered unionMask auditOrder (IS.difference across throughFP) alloc
 
 audit :: forall s. STArray s Int -> Int -> IntSet -> Allocation -> [Entry] -> ST s (Either String ())
 audit ends savedAtCall across allocation entries = case entries of

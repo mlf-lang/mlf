@@ -95,10 +95,10 @@ argumentBytes cc args = case cc of
 -- normal saved sets may include RBP), locals (sub rsp, S), first spill
 -- offset, stack-object offsets, incoming argument capacity, and whether
 -- RBP is pushed as a fixed frame pointer.
-data Frame = Frame CallingConv [X64Reg] !Int !Int !(IntMap Int) !Int !Bool
+data Frame = Frame CallingConv [X64Reg] !Int !Int !(IntMap Int) !Int !Bool !FPSaves
 
 pushCount :: Frame -> Int
-pushCount (Frame _ regs _ _ _ _ hasFP) =
+pushCount (Frame _ regs _ _ _ _ hasFP _) =
   (if hasFP then 1 else 0) + L.length regs
 
 savedBytes :: Frame -> Int
@@ -109,16 +109,16 @@ savedBytes frame = 8 * pushCount frame
 -- because `call` pushed an 8-byte return address on entry.
 frameSize :: Frame -> Int
 frameSize frame = case frame of
-  Frame _ _ locals _ _ _ _ -> locals + savedBytes frame
+  Frame _ _ locals _ _ _ _ _ -> locals + savedBytes frame
 
 spillOffset :: Frame -> Int -> Int
-spillOffset (Frame _ _ _ base _ _ _) index = base + index * 8
+spillOffset (Frame _ _ _ base _ _ _ _) index = base + index * 8
 
 frameOffset :: Frame -> Int -> Maybe Int
-frameOffset (Frame _ _ _ _ indexes _ _) v = IM.lookup v indexes
+frameOffset (Frame _ _ _ _ indexes _ _ _) v = IM.lookup v indexes
 
 canTail :: Frame -> [(LowType, Operand)] -> Bool
-canTail (Frame cc _ _ _ indexes incoming _) args =
+canTail (Frame cc _ _ _ indexes incoming _ _) args =
   IM.null indexes && argumentBytes cc args <= incoming
 
 data Need = Need !Int !Int !(IntMap Int) !Bool
@@ -209,7 +209,7 @@ incomingBytes cc params = case cc of
       Arguments _ bytes -> bytes
 
 emptyFrame :: CallingConv -> [(Int, LowType)] -> Frame
-emptyFrame cc params = Frame cc [] 0 0 IM.empty (incomingBytes cc params) False
+emptyFrame cc params = Frame cc [] 0 0 IM.empty (incomingBytes cc params) False emptyFP
 
 maxDeferredOutgoingBytes :: Int
 maxDeferredOutgoingBytes = 512
@@ -224,7 +224,10 @@ buildFrame :: CallingConv -> MachineFunction -> Allocation -> Either String Fram
 buildFrame cc fn alloc = buildPlanned cc (callsIn cc fn) fn alloc
 
 buildPlanned :: CallingConv -> Calls -> MachineFunction -> Allocation -> Either String Frame
-buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots saved) =
+buildPlanned = buildPlannedFP IM.empty
+
+buildPlannedFP :: IntMap [Int] -> CallingConv -> Calls -> MachineFunction -> Allocation -> Either String Frame
+buildPlannedFP masks cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots saved savedFP) =
   let incoming = incomingBytes cc params
       capacity = if L.any hasStack blocks then 0 - 1 else incoming
       block state (MachineBlock _ body _) = L.foldEither (plan cc capacity) state body
@@ -240,7 +243,8 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
                 ABISysV64 -> outgoing
               area = alignUp minOut 16
               base = area + alignUp size 8
-              rawLocals = base + slots * 8
+              fp = FPSaves (base + slots * 8) savedFP masks
+              rawLocals = fpLimit fp
               savedRegs = saveRegisters saved
               hasFP = case cc of
                 ABISysV64 -> False
@@ -250,7 +254,7 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
               indexes = IM.map (\n -> area + n) offsets
            in if locals > 67108864 || slots < 0 || slots > 8388608
                 then Left "stack frame exceeds 64 MiB"
-                else Right (Frame cc savedRegs locals base indexes incoming hasFP)
+                else Right (Frame cc savedRegs locals base indexes incoming hasFP fp)
 
 -- Transient frame for a deferred call with optional outgoing stack area
 -- (capped at 512 bytes so Win64 never emits ___chkstk_ms inside a cold call).
@@ -259,7 +263,10 @@ buildPlanned cc info (MachineFunction _ _ params _ blocks) (Allocation _ slots s
 -- caller RBP directly during LP64 GC stack scanning and transient frames
 -- only spill live volatile GP registers.
 transientFrame :: CallingConv -> Int -> Int -> Frame
-transientFrame cc outgoing mask =
+transientFrame = transientFrameFP 0
+
+transientFrameFP :: Int -> CallingConv -> Int -> Int -> Frame
+transientFrameFP maskFP cc outgoing mask =
   let regs = saveRegisters mask
       hasFP = case cc of
         ABISysV64 -> False
@@ -267,15 +274,15 @@ transientFrame cc outgoing mask =
       minOut = case cc of
         ABIWin64 -> L.max outgoing 32
         ABISysV64 -> outgoing
-      area = alignUp minOut 16
+      fp = FPSaves (alignUp minOut 8) maskFP IM.empty
       k = (if hasFP then 1 else 0) + L.length regs
-      locals = alignedLocals area k True
-   in Frame cc regs locals 0 IM.empty 0 hasFP
+      locals = alignedLocals (callBase fp) k True
+   in Frame cc regs locals 0 IM.empty 0 hasFP fp
 
 -- Extract the exact saved GP bitmask directly from a transient Frame's actual
 -- saved register list and verify its alignment, outgoing area, and ABI rules.
 transientSavedMask :: CallingConv -> [(LowType, Operand)] -> Frame -> Either String Int
-transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incoming hasFP) =
+transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incoming hasFP (FPSaves off fps sites)) =
   let outBytes = argumentBytes cc args
       minOut = case cc of
         ABIWin64 -> L.max outBytes 32
@@ -283,7 +290,7 @@ transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incomin
       expectedHasFP = case cc of
         ABISysV64 -> False
         ABIWin64 -> True
-      expectedLocals = alignedLocals (alignUp minOut 16) ((if expectedHasFP then 1 else 0) + L.length regs) True
+      expectedLocals = alignedLocals (alignUp minOut 8 + 8 * popCountInt fps) ((if expectedHasFP then 1 else 0) + L.length regs) True
       volatileGP = without (general cc) (preserved cc)
       win64Ok = case cc of
         ABIWin64 -> locals >= 32 && locals < win64StackProbeSize
@@ -303,7 +310,7 @@ transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incomin
           if outBytes > maxDeferredOutgoingBytes
             then Left "transient frame outgoing area exceeds 512 bytes"
             else
-              if locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || hasFP /= expectedHasFP
+              if off /= alignUp minOut 8 || without fps (simd cc) /= 0 || L.not (IM.null sites) || locals /= expectedLocals || base /= 0 || L.not (IM.null offsets) || incoming /= 0 || hasFP /= expectedHasFP
                 then Left "invalid transient frame layout"
                 else
                   if remInt (8 + frameSize frame) 16 /= 0 || L.not win64Ok
@@ -312,7 +319,7 @@ transientSavedMask cc args frame@(Frame frameCC regs locals base offsets incomin
 
 -- Extract and verify the exact callee-saved GP bitmask of a normal entry Frame.
 normalSavedMask :: CallingConv -> Frame -> Either String Int
-normalSavedMask cc frame@(Frame frameCC regs _ _ _ _ hasFP) =
+normalSavedMask cc frame@(Frame frameCC regs _ _ _ _ hasFP _) =
   let pres = preserved cc
       fpOk = case cc of
         ABISysV64 -> L.not hasFP
@@ -343,8 +350,22 @@ stackAccess load bits r offset =
 win64StackProbeSize :: Int
 win64StackProbeSize = 4096
 
+frameFP :: Frame -> FPSaves
+frameFP (Frame _ _ _ _ _ _ _ fp) = fp
+
+fpAccess :: Bool -> Int -> Int -> [X64Inst]
+fpAccess load offset mask =
+  let go rev off bits =
+        if bits == 0
+          then L.reverse rev
+          else
+            let r = XMM (countTrailingZerosInt bits)
+                op = if load then XLoad else XStore
+             in go (op 64 r rsp off : rev) (off + 8) (andInt bits (bits - 1))
+   in go [] offset mask
+
 prologue :: Frame -> [X64Inst]
-prologue (Frame cc regs locals _ _ _ hasFP) =
+prologue (Frame cc regs locals _ _ _ hasFP (FPSaves off fps _)) =
   let fp = if hasFP then [XPush rbp, XMov rbp rsp] else []
       pushes = L.map XPush regs
       sub =
@@ -356,11 +377,11 @@ prologue (Frame cc regs locals _ _ _ hasFP) =
                 else [XSubI rsp locals]
             ABISysV64 -> [XSubI rsp locals]
           else []
-   in L.append fp (L.append pushes sub)
+   in L.append fp (L.append pushes (L.append sub (fpAccess False off fps)))
 
 epilogue :: Frame -> [X64Inst]
-epilogue (Frame _ regs locals _ _ _ hasFP) =
+epilogue (Frame _ regs locals _ _ _ hasFP (FPSaves off fps _)) =
   let add = if locals > 0 then [XAddI rsp locals] else []
       pops = L.map XPop (L.reverse regs)
       fp = if hasFP then [XPop rbp] else []
-   in L.append add (L.append pops fp)
+   in L.append (fpAccess True off fps) (L.append add (L.append pops fp))

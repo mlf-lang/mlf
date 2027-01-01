@@ -493,6 +493,39 @@ static void win64_abi_checks(void) {
 #endif
 }
 
+typedef double FPCalls(uint64_t *, double, double, double, int64_t);
+extern FPCalls fpDefer, fpNormal, fpHot;
+static unsigned fp_calls;
+static uint64_t fp_args[2][2];
+
+double mlf_lt_int(double a, double b) {
+    assert(fp_calls < 2);
+    memcpy(fp_args[fp_calls], &a, 8);
+    memcpy(fp_args[fp_calls++] + 1, &b, 8);
+    return a;
+}
+
+double hostFPHot(double a, double b) {
+    return mlf_lt_int(a, b);
+}
+
+static void check_fp(FPCalls *run) {
+    const uint64_t bits[] = {UINT64_C(0x8000000000000000),
+                             UINT64_C(0x7ff8000000003c51),
+                             UINT64_C(0x0000000000000001)};
+    double x[3], result;
+    uint64_t out[3] = {0};
+    memcpy(x, bits, sizeof(x));
+    fp_calls = 0;
+    result = run(out, x[0], x[1], x[2], 1);
+    assert(!fp_calls && !memcmp(&result, bits, 8));
+    result = run(out, x[0], x[1], x[2], 0);
+    assert(fp_calls == 2 && !memcmp(&result, bits + 1, 8));
+    assert(!memcmp(out, bits, sizeof(bits)));
+    assert(fp_args[0][0] == bits[1] && fp_args[0][1] == bits[0]);
+    assert(fp_args[1][0] == bits[0] && fp_args[1][1] == bits[2]);
+}
+
 extern void integer_matrix(void);
 int main(void) {
     uint64_t words[66] = {43, 18, [62] = 3, [65] = 5};
@@ -502,6 +535,9 @@ int main(void) {
     win64_abi_checks();
     assert(mixedDispatch(combineDispatch, 8.75, 3) == 97);
     assert(mixedDispatch(combineDispatch, 8.75, 4) == 85);
+    check_fp(fpDefer);
+    check_fp(fpNormal);
+    check_fp(fpHot);
     integer_matrix();
     extended();
     assert(branchCall(4, 10) == 14 && calls == 1);

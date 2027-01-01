@@ -167,7 +167,7 @@ selected (MachineFunction name params results blocks) =
   seq (stringLength name) (seq (bindings params) (seq (demandList force results) (demandList block blocks)))
 
 frame :: Frame -> ()
-frame (Frame pairs local base offsets incoming calls) =
+frame (Frame pairs local base offsets incoming calls _) =
   let saved = demandList (\(a, b) -> seq (reg a) (reg b)) pairs
       slots = L.foldlStrict (\prev (_, v) -> seq prev (force v)) () (IM.toList offsets)
    in seq saved (seq local (seq base (seq slots (seq incoming (force calls)))))
@@ -181,7 +181,7 @@ home h = case h of
 -- Both indexed tables force each element before its ST write. Forcing
 -- the frozen getter demands the full construction, including evictions.
 assigned :: Lower.Assigned -> ()
-assigned (Lower.Assigned (Ranges intervals across) (Lower.Plan (Allocation homes slots saved) normal mask transient)) =
+assigned (Lower.Assigned (Ranges intervals across) (Lower.Plan (Allocation homes slots saved savedFP) normal mask transient)) =
   let live = case intervals of
         Sparse table -> L.foldlStrict (\prev (_, x) -> seq prev (force x)) () (IM.toList table)
         Indexed _ _ get -> force get
@@ -192,7 +192,7 @@ assigned (Lower.Assigned (Ranges intervals across) (Lower.Plan (Allocation homes
       transientForced =
         L.foldlStrict (\prev (_, fs) -> seq prev (demandList frame fs)) () (IM.toList transient)
       frames = seq (frame normal) transientForced
-   in seq live (seq crossed (seq ready (seq slots (seq saved (seq mask frames)))))
+   in seq live (seq crossed (seq ready (seq slots (seq saved (seq savedFP (seq mask frames))))))
 
 -- Count accesses in the allocator's spill interval, excluding incoming,
 -- outgoing, local object and callee-save storage. Large offsets are
@@ -225,7 +225,7 @@ count low high (Counts stores loads previous page) i =
         )
 
 measure :: Lower.Assigned -> [A64Inst] -> Measured
-measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _) normal _ transient)) code =
+measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _ _) normal _ transient)) code =
   let low = spillOffset normal 0
       high = spillOffset normal slots
       maxTransient =

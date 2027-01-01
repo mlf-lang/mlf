@@ -28,6 +28,7 @@ import qualified Bootstrap.NCG.Arm64.Profile as Profile
 import qualified Bootstrap.NCG.Arm64.Select as Select
 import qualified Bootstrap.NCG.Binary as Bin
 import qualified Bootstrap.NCG.COFF as COFF
+import qualified Bootstrap.NCG.Defer as Defer
 import qualified Bootstrap.NCG.ELF as ELF
 import qualified Bootstrap.NCG.LinearScan as LS
 import Bootstrap.NCG.MachO
@@ -843,7 +844,7 @@ shrinkWrapChecks =
       x64LeafZeroSaved cc = case X86Select.selectFunction volatileLeafX64 of
         Left _ -> False
         Right m -> case X86Lower.assignMachineWith cc X86Verify.OptInPublicPair m of
-          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 0) _ _ _)) -> True
+          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 0 0) _ _ _)) -> True
           _ -> False
       armMultiPeak = case Select.selectFunction multiSiteCold of
         Left _ -> False
@@ -881,11 +882,11 @@ shrinkWrapChecks =
         Left _ -> False
         Right m ->
           let sysvOk = case X86Lower.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
-                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 saved) _ _ _)) ->
+                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ 0 saved _) _ _ _)) ->
                   andInt saved (X86Alloc.bit 5) /= 0
                 _ -> False
               winOk = case X86Lower.assignMachineWith X64.ABIWin64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
-                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved) _ _ _)) ->
+                Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved _) _ _ _)) ->
                   andInt saved (X86Alloc.bit 5) == 0
                 _ -> False
            in sysvOk && winOk
@@ -904,7 +905,7 @@ shrinkWrapChecks =
            in case searchBlocks blocks of
                 Nothing -> False
                 Just vid -> case X86Lower.assignMachineWith cc (X86Verify.StrictReturns (\_ -> Nothing)) m of
-                  Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _) _ _ _)) ->
+                  Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _ _) _ _ _)) ->
                     case X86Alloc.lookupReg vid homes of
                       Just (X86Alloc.GP _) -> L.not wantSpill
                       Just (X86Alloc.Spill _) -> wantSpill
@@ -1301,15 +1302,15 @@ prB3d2Checks =
         X64.XMov _ (X64.E 11) -> True
         _ -> False
       mkEnv cc slots entries =
-        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList entries)) slots 0
+        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList entries)) slots 0 0
             bytes = slots * 8 + (if remInt (slots * 8) 16 == 0 then 0 else 8)
-            frame = X86Frame.Frame cc [] bytes 0 IM.empty 0 False
+            frame = X86Frame.Frame cc [] bytes 0 IM.empty 0 False X86Alloc.emptyFP
          in (frame, X86Moves.Env cc alloc frame Nothing)
       validPos cc fn = case X86Select.selectFunction fn of
         Left _ -> False
         Right m -> case X86Lower.assignMachineWith cc strictPol m of
           Left _ -> False
-          Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved) _ _ transient)) ->
+          Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ _ saved _) _ _ transient)) ->
             case X86Lower.emitAssigned m assigned of
               Left _ -> False
               Right pos -> L.not (isLeft (X86Verify.verifyPositionedSaved cc saved (L.not (IM.null transient)) pos))
@@ -1443,7 +1444,7 @@ prB3d2Checks =
                   (isNothing (X86Dense.prepare cc strictPol mfn) == L.not expectDense)
                     && case X86Lower.assignMachineWith cc strictPol mfn of
                       Left _ -> False
-                      Right assigned@(X86Lower.Assigned live (X86Lower.Plan _ (X86Frame.Frame _ _ _ _ offsets _ _) _ _)) ->
+                      Right assigned@(X86Lower.Assigned live (X86Lower.Plan _ (X86Frame.Frame _ _ _ _ offsets _ _ _) _ _)) ->
                         IM.member 0 offsets
                           && L.not (IM.member dstId offsets)
                           && ( case X86Lower.foldTests live False body0 of
@@ -1473,9 +1474,9 @@ prB3d2Checks =
         Right mfn ->
           let sysvPlan = case X86Lower.assignMachineWith X64.ABISysV64 strictPol mfn of
                 Left _ -> False
-                Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _) _ _ tMap)) ->
+                Right assigned@(X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation homes _ _ _) _ _ tMap)) ->
                   case (IM.lookup 2 tMap, X86Alloc.lookupReg 3 homes, X86Lower.emitAssigned mfn assigned) of
-                    (Just [X86Frame.Frame _ savedRegs _ _ _ _ _], Just (X86Alloc.GP resReg), Right pos) ->
+                    (Just [X86Frame.Frame _ savedRegs _ _ _ _ _ _], Just (X86Alloc.GP resReg), Right pos) ->
                       let resSafe = L.not (L.any (\sr -> X86Moves.regKey sr == resReg) savedRegs)
                           afterCall xs = case xs of
                             [] -> False
@@ -1503,9 +1504,95 @@ prB3d2Checks =
       badOvfOk = isLeft (X86Verify.verifyMachine X64.ABISysV64 strictPol badOvf) && isNothing (X86Dense.prepare X64.ABISysV64 strictPol badOvf)
    in checkCC X64.ABISysV64 && checkCC X64.ABIWin64 && deferredOk && directCallOk && frameNoRedirectOk && deferredPlanOk && badOvfOk
 
+-- Mock runtime entry (as for mlf_add_int below) uses the FP ABI.
+-- Two successive calls in the cold arm. Both operands of the reversed
+-- argument shuffle survive it. The second result is dead. The first
+-- result and all three inputs must still arrive bit-for-bit in caller.c.
+fpCalls :: String -> Int -> LowFunction
+fpCalls name bytes =
+  let reserve = if bytes == 0 then [] else [LAlloca 8 bytes 16, LStore LF64 (LReg 1) (LReg 8) 0]
+      symbol = if bytes > 1024 then "hostFPHot" else "mlf_lt_int"
+      invoke dst a b = LCall [(dst, LF64)] (LSymbol symbol) [(LF64, LReg a), (LF64, LReg b)]
+   in LowFunction
+        name
+        True
+        [(0, LPtr), (1, LF64), (2, LF64), (3, LF64), (4, LI64)]
+        [LF64]
+        [ LowBlock 0 [] (L.append reserve [LCmp 5 LI64 LEq (LReg 4) (LImm 0)]) (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+          LowBlock 1 [] [invoke 6 2 1, invoke 7 1 3, LStore LF64 (LReg 1) (LReg 0) 0, LStore LF64 (LReg 2) (LReg 0) 8, LStore LF64 (LReg 3) (LReg 0) 16] (LRet [LReg 6]),
+          LowBlock 2 [] [] (LRet [LReg 1])
+        ]
+
+-- Corrupt the actual plans returned by each allocator, retaining
+-- the original CFG, full crossings and unweighted interval tables.
+checkFPPlans :: IO ()
+checkFPPlans =
+  let arm bytes = case Select.selectFunction (fpCalls "check" bytes) of
+        Left _ -> False
+        Right fn -> case assignMachine fn of
+          Right (Assigned live (Plan alloc@(A.Allocation homes slots gp saved) normal@(Frame.Frame ps n base os inc lr (LS.FPSaves off fps masks)) _ tmp)) ->
+            let bad = V.verifyDeferredCalls Frame.DarwinArm64ABI fn live (A.orderIntervals live)
+                replace fp = Frame.Frame ps n base os inc lr fp
+                reject fp = rejects (bad alloc (replace fp) tmp)
+                valid = L.not (rejects (bad alloc normal tmp))
+                corrupt = case IM.lookup 1 tmp of
+                  Just [Frame.Frame p l b o i h (LS.FPSaves at m table), second] ->
+                    let first = Frame.Frame p l b o i h (LS.FPSaves at 0 table)
+                     in popCountInt m == 3 && rejects (bad alloc normal (IM.singleton 1 [first, second])) && rejects (bad (A.Allocation homes slots gp 256) normal tmp)
+                  _ -> False
+             in valid
+                  && if bytes == 0
+                    then saved == 0 && corrupt
+                    else
+                      if bytes > 1024
+                        then popCountInt saved == 4 && reject (LS.FPSaves off 0 masks) && rejects (bad (A.Allocation homes slots gp 0) normal tmp)
+                        else case IM.lookup 1 masks of
+                          Just [m, k] -> popCountInt m == 3 && popCountInt k == 4 && reject (LS.FPSaves off fps (IM.singleton 1 [0, k])) && reject (LS.FPSaves (off - 8) fps masks)
+                          _ -> False
+          _ -> False
+      x64 cc = case X86Select.selectFunction (fpCalls "check" 528) of
+        Left _ -> False
+        Right fn -> case X86Lower.assignMachineWith cc X86Verify.OptInPublicPair fn of
+          Right (X86Lower.Assigned live (X86Lower.Plan alloc@(X86Alloc.Allocation _ _ _ 0) normal@(X86Frame.Frame abi ps n base os inc rbp (LS.FPSaves off 0 masks)) _ tmp)) ->
+            let invalid frame = rejects (X86Verify.verifyDeferredCalls cc fn live (X86Alloc.orderIntervals live) alloc frame tmp)
+                corrupt fp = invalid (X86Frame.Frame abi ps n base os inc rbp fp)
+             in L.not (invalid normal) && IM.member 1 masks && corrupt (LS.FPSaves off 0 IM.empty) && corrupt (LS.FPSaves (off - 8) 0 masks)
+          _ -> False
+      -- Neither an unconditional loop call nor a branch whose arms
+      -- both reach the boxer qualifies. An independent fast cycle does.
+      box = Defer.FPBlock 1 [0] False False ["mlf_double"] []
+      graph edges other = Defer.guardedBoxes [Defer.FPBlock 0 edges False True [] [], box, Defer.FPBlock 2 other False False [] []]
+      guards = IS.member 1 (graph [1, 2] [0]) && IS.null (graph [1] [0]) && IS.null (graph [1, 2] [1])
+      homes = LS.Sparse (IM.fromList [(0, LS.FP 0), (1, LS.FP 0)])
+      overlap = rejects (Defer.checkFPSite homes 0 1 (IS.singleton 0) [1])
+      loop edges = case Defer.loopFPOrder [Defer.LoopBlock 0 [1] (Just (IS.singleton 4)) [([], [4]), ([], [])], Defer.LoopBlock 1 edges Nothing [([4], [])], Defer.LoopBlock 2 [1] (Just (IS.singleton 4)) [([5], [4]), ([], [])]] (LS.Ordered 0 6 [LS.Entry 4 (LS.Interval 2 10 True 1 0)]) of
+        LS.Ordered _ _ [LS.Entry _ (LS.Interval _ end _ _ _)] -> end
+        _ -> 0
+      deepNoBackedge =
+        let build i acc =
+              if i < 2
+                then acc
+                else
+                  let blk = Defer.LoopBlock i [] Nothing []
+                      next = seq blk (blk : acc)
+                   in seq next (build (i - 1) next)
+            chain =
+              Defer.LoopBlock 0 [1] (Just (IS.singleton 4)) [([], [4]), ([], [])]
+                : Defer.LoopBlock 1 [] Nothing [([4], [])]
+                : build 60001 [Defer.LoopBlock 60002 [60003] Nothing [], Defer.LoopBlock 60003 [] Nothing []]
+         in case Defer.loopFPOrder chain (LS.Ordered 0 6 [LS.Entry 4 (LS.Interval 2 10 True 1 0)]) of
+              LS.Ordered _ _ [LS.Entry _ (LS.Interval _ end _ _ _)] -> end == 10
+              _ -> False
+   in if L.all arm [0, 528, 32768] && x64 X64.ABISysV64 && x64 X64.ABIWin64 && guards && overlap && loop [2] == 6 && loop [1, 2] == 10 && deepNoBackedge
+        then ioReturn ()
+        else panic "FP saves, return overlap or loop guard"
+
 commonFixture :: [LowFunction]
 commonFixture =
-  [ reverseEdge,
+  [ fpCalls "fpDefer" 0,
+    fpCalls "fpNormal" 528,
+    fpCalls "fpHot" 32768,
+    reverseEdge,
     callLoop,
     multiSiteCold,
     cyclicColdLoop,
@@ -1623,12 +1710,12 @@ frameAgrees :: LowFunction -> Bool
 frameAgrees low = case Select.selectFunction low of
   Left _ -> False
   Right machine ->
-    let alloc = A.Allocation (A.Sparse IM.empty) 3 (A.bit 19)
+    let alloc = A.Allocation (A.Sparse IM.empty) 3 (A.bit 19) 0
         offsetExists table ok key value = case IM.lookup key table of
           Nothing -> False
           Just other -> ok && value == other
      in case (Frame.buildFrame machine alloc, Frame.buildPlanned Frame.General machine alloc) of
-          (Right a@(Frame.Frame _ n base offsets incoming calls), Right b@(Frame.Frame _ m pos stack args lr)) ->
+          (Right a@(Frame.Frame _ n base offsets incoming calls _), Right b@(Frame.Frame _ m pos stack args lr _)) ->
             Frame.frameSize a
               == Frame.frameSize b
               && n
@@ -1665,13 +1752,15 @@ agree required low = case Select.selectFunction low of
       case V.verifyMachine machine of
         Left _ -> False
         Right general@(A.Ranges sparse through) ->
-          let A.Allocation homes slots saved = A.allocateOrdered sorted crossed
-              A.Allocation expected count mask = A.allocateRanges general
+          let A.Allocation homes slots saved fps = A.allocateOrdered sorted crossed
+              A.Allocation expected count mask fpMask = A.allocateRanges general
            in IS.size crossed
                 == IS.size through
                 && IS.null (IS.difference crossed through)
                 && sameTable sameRange sparse compact
                 && sameTable sameHome expected homes
+                && fps
+                == fpMask
                 && slots
                 == count
                 && saved
@@ -1809,9 +1898,9 @@ invalidMachine =
       ret = M.Return []
       make k = M.Constant (VInt k) k
       aliases = A.Ranges (A.Sparse (IM.fromList [(1, A.Interval 0 2 False 1 0), (2, A.Interval 2 3 False 1 0)])) IS.empty
-      shared = A.Allocation (A.Sparse (IM.fromList [(1, A.GP 0), (2, A.GP 0)])) 0 0
+      shared = A.Allocation (A.Sparse (IM.fromList [(1, A.GP 0), (2, A.GP 0)])) 0 0 0
       cross = A.Ranges (A.Sparse (IM.singleton 1 (A.Interval 0 8 False 1 0))) (IS.singleton 1)
-      early = A.Allocation (A.Sparse (IM.singleton 1 (A.GP 7))) 0 0
+      early = A.Allocation (A.Sparse (IM.singleton 1 (A.GP 7))) 0 0 0
    in bad [M.Native (ACSet (VW 1) CEQ), ret] []
         && bad [M.Native (AMov (VInt 1) (X 18)), ret] []
         && bad [M.Native (AMov XZR XZR), ret] []
@@ -2811,8 +2900,8 @@ largeArgStackCheck =
       types = mkTypes total []
       bindings = mkBindings (total - 1) []
       args = mkArgs (total - 1) []
-      alloc = A.Allocation (A.Indexed 0 total (\_ -> Just (A.GP 19))) 0 0
-      frame = Frame.Frame [] 64 0 IM.empty expectedBytes False
+      alloc = A.Allocation (A.Indexed 0 total (\_ -> Just (A.GP 19))) 0 0 0
+      frame = Frame.Frame [] 64 0 IM.empty expectedBytes False A.emptyFP
       checkPlaces count lastOff remaining =
         seq
           count
@@ -3105,7 +3194,7 @@ checkTouchTableCountGuard =
                                     ( \r3 ->
                                         stBind
                                           (LS.touchTable table 4 1073741824 0 0 False)
-                                          (\r4 -> stReturn (r1 && r2 && L.not r3 && L.not r4))
+                                          (\r4 -> stBind (readSTArray cells 0) (\lo -> stBind (readSTArray cells 1) (\hi -> stReturn (r1 && r2 && r3 && L.not r4 && lo == shiftLInt 11 30 + 6 && hi == shiftLInt 1073741823 32 + 4))))
                                     )
                               )
                         )
@@ -3143,7 +3232,7 @@ spillReuseChecks =
         Left _ -> False
         Right m ->
           let live = X86Alloc.ranges cc m
-              alloc@(X86Alloc.Allocation _ slots _) = X86Alloc.allocateRanges cc live
+              alloc@(X86Alloc.Allocation _ slots _ _) = X86Alloc.allocateRanges cc live
               verifyOk = L.not (L.isLeft (X86Verify.verifyAllocation cc live alloc))
               lowerOk = L.not (L.isLeft (X86Lower.lowerPositionedOptInPair cc threeWaves))
            in verifyOk && lowerOk && slots > 0 && slots <= 25
@@ -3151,7 +3240,7 @@ spillReuseChecks =
         Left _ -> False
         Right m ->
           let live = A.ranges m
-              alloc@(A.Allocation _ slots _) = A.allocateRanges live
+              alloc@(A.Allocation _ slots _ _) = A.allocateRanges live
               verifyOk = L.not (L.isLeft (V.verifyAllocation live alloc))
               lowerOk = L.not (L.isLeft (lowerPositionedFor Frame.DarwinArm64ABI threeWaves))
            in verifyOk && lowerOk && slots > 0 && slots <= 12
@@ -3172,7 +3261,7 @@ spillReuseChecks =
       retroX64Ok =
         let ivs = retroIntervals 12
             live = X86Alloc.Ranges (X86Alloc.Sparse ivs) X86Alloc.emptyCrossings
-            alloc@(X86Alloc.Allocation homes slots _) = X86Alloc.allocateRanges X64.ABISysV64 live
+            alloc@(X86Alloc.Allocation homes slots _ _) = X86Alloc.allocateRanges X64.ABISysV64 live
          in L.not (L.isLeft (X86Verify.verifyAllocation X64.ABISysV64 live alloc))
               && slots
               == 2
@@ -3182,7 +3271,7 @@ spillReuseChecks =
       retroArm64Ok =
         let ivs = retroIntervals 23
             live = A.Ranges (A.Sparse ivs) IS.empty
-            alloc@(A.Allocation homes slots _) = A.allocateRanges live
+            alloc@(A.Allocation homes slots _ _) = A.allocateRanges live
          in L.not (L.isLeft (V.verifyAllocation live alloc))
               && slots
               == 2
@@ -3193,7 +3282,7 @@ spillReuseChecks =
       -- XMovqToXmm / XMovqFromXmm and pass X86Verify.verifyPhysical on SysV64 & Win64.
       crossCycleOk cc =
         let fpScratch = X64.scratchFP cc
-            frame = X86Frame.Frame cc [] 24 0 IM.empty 0 False
+            frame = X86Frame.Frame cc [] 24 0 IM.empty 0 False X86Alloc.emptyFP
             validPhys xs = L.not (L.isLeft (X86Verify.verifyPhysical cc (L.concat [X86Frame.prologue frame, xs, X86Frame.epilogue frame, [X64.XRet]])))
             selfSpill = X86Moves.parallel fpScratch [X86Moves.Transfer (X86Frame.Stack 0) (X86Moves.At (X86Frame.Stack 0)) False]
             cycGP =
@@ -3320,8 +3409,8 @@ codegen6A2Checks =
       -- 2. XCmpI reg 0 -> XTest reg reg, direct spill load in lowerAluImm/lowerShiftImm,
       --    and 64-bit VInt XCmpRM vs 32-bit VE safety.
       mkEnv cc =
-        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList [(0, X86Alloc.GP 0), (1, X86Alloc.GP 2), (2, X86Alloc.Spill 0)])) 1 0
-            frame = X86Frame.Frame cc [] 8 0 IM.empty 0 False
+        let alloc = X86Alloc.Allocation (X86Alloc.Sparse (IM.fromList [(0, X86Alloc.GP 0), (1, X86Alloc.GP 2), (2, X86Alloc.Spill 0)])) 1 0 0
+            frame = X86Frame.Frame cc [] 8 0 IM.empty 0 False X86Alloc.emptyFP
          in X86Moves.Env cc alloc frame Nothing
       envSysV = mkEnv X64.ABISysV64
       cmpZeroOk = case X86Lower.lowerInst envSysV (X86Machine.BranchCmpImm X64.CE (X64.VInt 0) 0 1 2) of
@@ -3384,7 +3473,7 @@ codegen6A2Checks =
         Left _ -> False
         Right m -> case X86Lower.assignMachineWith X64.ABISysV64 (X86Verify.StrictReturns (\_ -> Nothing)) m of
           Left _ -> False
-          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ slots saved) _ _ _)) ->
+          Right (X86Lower.Assigned _ (X86Lower.Plan (X86Alloc.Allocation _ slots saved _) _ _ _)) ->
             slots == 0 && saved == 0 && case X86Lower.lowerPositionedOptInPair X64.ABISysV64 tightSelect7Fn of
               Left _ -> False
               Right pos ->
@@ -5945,7 +6034,18 @@ checkIndexed = do
         arm Frame.LinuxAAPCS64
         x86 X64.ABISysV64
         x86 X64.ABIWin64
-  if encoded (ALoadIdx 64 (X 0) (X 1) (X 2)) 0xf8627820
+  let fpLayout = case (Frame.fpAccess False 504 1792, Frame.fpAccess True 512 768, Frame.fpAccess True 32768 256) of
+        ([AStp (D 8) (D 9) SP 504, AStore 64 (D 10) SP 520], [ALoad 64 (D 8) SP 512, ALoad 64 (D 9) SP 520], [AAddI (X 17) SP 32768, ALoad 64 (D 8) (X 17) 0]) -> True
+        _ -> False
+  if fpLayout
+    && encoded (AStp (D 8) (D 9) SP 16) 0x6d0127e8
+    && encoded (ALdp (D 8) (D 9) SP 16) 0x6d4127e8
+    && encoded (AStpPre (D 8) (D 9) SP (0 - 16)) 0x6dbf27e8
+    && encoded (ALdpPost (D 8) (D 9) SP 16) 0x6cc127e8
+    && encoded (ALdp (D 8) (D 9) SP 504) 0x6d5fa7e8
+    && encoded (AStp (D 8) (D 9) SP (0 - 512)) 0x6d2027e8
+    && L.all invalid [AStp (D 8) (D 9) SP 512, ALdp (D 8) (D 9) SP (0 - 520), AStp (D 8) (D 9) SP 4, ALdp (D 8) (X 9) SP 8]
+    && encoded (ALoadIdx 64 (X 0) (X 1) (X 2)) 0xf8627820
     && encoded (AStoreIdx 32 (W 7) SP XZR) 0xb83f7be7
     && encoded (ALoadIdx 64 (D 0) (X 1) (X 2)) 0xfc627820
     && encoded (AStoreIdx 64 (D 31) SP XZR) 0xfc3f7bff
@@ -5972,10 +6072,11 @@ main = do
   checkDense
   checkPreseededUndefined
   checkTouchTableCountGuard
+  checkFPPlans
   checkStackMapContracts
   let funcs = L.append fixture IntegerMatrix.integerMatrix
   if eqString targetArg "aarch64-unknown-linux-gnu"
-    then case L.foldEither emitOneElf ELF.emptyObject funcs of
+    then case L.bindEither (L.foldEither emitOneElf ELF.emptyObject funcs) (ELF.addFunction "testDPairs" Exported [AStpPre (D 8) (D 9) SP (0 - 32), AStp (D 8) (D 9) SP 16, ALdp (D 8) (D 9) SP 16, ALdpPost (D 8) (D 9) SP 32, ARet]) of
       Left err -> panic err
       Right obj -> do
         result <- ELF.writeObject "generated.o" obj

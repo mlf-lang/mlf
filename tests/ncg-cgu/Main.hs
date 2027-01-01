@@ -74,7 +74,27 @@ cgu first state =
       apply = LowFunction ("mlf_c_" ++ key first) True [(0, LGc), (1, LGc), (2, LGc)] [LGc] [H.block 0 [] (LTail (LSymbol "mlf.apply.2") [(LGc, LReg 0), (LGc, LReg 1), (LGc, LReg 2)])]
       local name = Static name Local Writable 8 [Zeros 8]
       desc = Static "mlf.desc.0" Local ReadOnly 8 [Pointer "mlf.curry.step0.2" 0, Pointer worker 0, Pointer "mlf_static_empty_env" 0]
-   in stream [entry, load, work, code, apply] [local globals, local status, desc] (if first then [] else [getter (get True)])
+      -- Force a fresh thunk which runs a major collection. Both FP
+      -- operands and the tagged expected value cross the cold call.
+      live =
+        LowFunction
+          "mlf_live_fp"
+          True
+          [(0, LGc), (1, LF64), (2, LF64), (3, LGc)]
+          [LI64]
+          [ H.block 0 [LCmp 4 LGc LEq (LReg 0) (LImm 1)] (LBranch (LReg 4) (LowEdge 1 []) (LowEdge 2 [])),
+            H.block 1 [] (LRet [LImm 0]),
+            H.block
+              2
+              [ call 5 "mlf.force.deferred" [LReg 0],
+                LCmp 6 LGc LEq (LReg 5) (LReg 3),
+                LUnary 7 LI64 (LBitcast LF64) (LReg 1),
+                LUnary 8 LI64 (LBitcast LF64) (LReg 2),
+                LSelect 9 LI64 (LReg 6) (LReg 7) (LReg 8)
+              ]
+              (LRet [LReg 9])
+          ]
+   in stream (if first then [entry, load, work, code, apply, live] else [entry, load, work, code, apply]) [local globals, local status, desc] (if first then [] else [getter (get True)])
 
 glue :: Lower.NativeStream
 glue =

@@ -165,7 +165,7 @@ regPlaceXMM n = case n of
   _ -> Register (XMM n)
 
 location :: Env -> Int -> Place
-location (Env _ (Allocation homes _ _) frame _) v =
+location (Env _ (Allocation homes _ _ _) frame _) v =
   case lookupReg v homes of
     Just (GP n) -> regPlaceR n
     Just (FP n) -> regPlaceXMM n

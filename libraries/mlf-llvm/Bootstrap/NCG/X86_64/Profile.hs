@@ -197,7 +197,7 @@ selected (MachineFunction name public params results blocks) =
   seq (stringLength name) (seq public (seq (bindings params) (seq (demandList force results) (demandList block blocks))))
 
 frame :: Frame -> ()
-frame (Frame cc regs local base offsets incoming hasFP) =
+frame (Frame cc regs local base offsets incoming hasFP _) =
   let saved = demandList reg regs
       slots = L.foldlStrict (\prev (_, v) -> seq prev (force v)) () (IM.toList offsets)
    in seq cc (seq saved (seq local (seq base (seq slots (seq incoming (force hasFP))))))
@@ -209,7 +209,7 @@ home h = case h of
   Spill n -> force n
 
 assigned :: Lower.Assigned -> ()
-assigned (Lower.Assigned (Ranges intervals (Crossings acrossCall acrossDiv acrossRcx)) (Lower.Plan (Allocation homes slots saved) normal mask transient)) =
+assigned (Lower.Assigned (Ranges intervals (Crossings acrossCall acrossDiv acrossRcx)) (Lower.Plan (Allocation homes slots saved savedFP) normal mask transient)) =
   let live = case intervals of
         Sparse table -> L.foldlStrict (\prev (_, x) -> seq prev (force x)) () (IM.toList table)
         Indexed _ _ get -> force get
@@ -220,7 +220,7 @@ assigned (Lower.Assigned (Ranges intervals (Crossings acrossCall acrossDiv acros
       transientForced =
         L.foldlStrict (\prev (_, fs) -> seq prev (demandList frame fs)) () (IM.toList transient)
       frames = seq (frame normal) transientForced
-   in seq live (seq crossed (seq ready (seq slots (seq saved (seq mask frames)))))
+   in seq live (seq crossed (seq ready (seq slots (seq saved (seq savedFP (seq mask frames))))))
 
 -- Count accesses in the allocator's spill interval [low, high) off RSP.
 data Counts = Counts !Int !Int
@@ -256,7 +256,7 @@ count low high counts@(Counts stores loads) i =
         )
 
 measure :: Lower.Assigned -> [X64Inst] -> Measured
-measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _) normal _ transient)) code =
+measure (Lower.Assigned _ (Lower.Plan (Allocation _ slots _ _) normal _ transient)) code =
   let low = spillOffset normal 0
       high = spillOffset normal slots
       maxTransient =

@@ -28,7 +28,7 @@ data Transfer = Transfer Place Source
 -- Homes are always full-width. A W-register write canonicalizes the
 -- 64-bit home. An incoming narrow ABI value is normalized explicitly.
 location :: Env -> Int -> Place
-location (Env _ (Allocation homes _ _) frame _) v =
+location (Env _ (Allocation homes _ _ _) frame _) v =
   case lookupReg v homes of
     Just (GP n) -> Register (X n)
     Just (FP n) -> Register (D n)
