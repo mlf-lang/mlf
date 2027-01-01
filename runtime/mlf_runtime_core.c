@@ -166,11 +166,32 @@ void mlf_register_roots(void *low, void *high) {
 static khint_t integer_hash(MlfValue *key);
 static int integer_equal(MlfValue *a, MlfValue *b);
 KHASH_INIT(mlf_int, MlfValue *, MlfValue *, 1, integer_hash, integer_equal)
-/* Immediate keys need only pointer equality. Upgrade to the fully general
- * table on the first wide Int64 key; values retain all 64 bits in both. */
-#define tagged_hash(key) kh_int64_hash_func((uint64_t)((int64_t)(intptr_t)(key) >> 1))
-#define tagged_equal(a,b) ((a) == (b))
-KHASH_INIT(mlf_tagged, MlfValue *, MlfValue *, 1, tagged_hash, tagged_equal)
+/* Immediate keys need only pointer equality and always have bit 0 == 1, so
+ * NULL is an unambiguous empty-slot sentinel in an inline, single-array
+ * open-addressed table (zero flags array, single cache-line {key,val} load).
+ * Upgrade to the fully general khash_t(mlf_int) on the first wide Int64 key;
+ * values retain full 64-bit Int semantics in both representations. */
+static inline uint32_t small_table_hash(MlfValue *key, uint8_t shift) {
+    uint64_t u = (uint64_t)(uintptr_t)key;
+    u ^= u >> 32;
+    return (uint32_t)((u * UINT64_C(0x9E3779B97F4A7C15)) >> shift);
+}
+
+static inline uint32_t small_table_upper_bound(uint32_t cap) {
+    return (cap >> 1) + (cap >> 3); /* 62.5% max load for short linear probes */
+}
+
+static void small_table_destroy_slots(MlfObj *table) {
+    if (table->as.small_table.slots) {
+        raw_free(table->as.small_table.slots);
+        table->as.small_table.slots = NULL;
+    }
+    table->as.small_table.mask = 0u;
+    table->as.small_table.size = 0u;
+    table->as.small_table.upper_bound = 0u;
+    table->as.small_table.shift = 0u;
+    table->as.small_table.has_heap_val = 0u;
+}
 
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
@@ -2129,11 +2150,20 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
     for (size_t i = 0; i < remset_tables.count; ++i) {
         MlfObj *table = remset_tables.data[i];
         if (table->tag == SMALL_INT_TABLE) {
-            khash_t(mlf_tagged) *t = table->as.small_table;
-            for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
-                if (kh_exist(t, it)) {
-                    verify_value_not_evacuated(kh_key(t, it), "remset_tables.small.key");
-                    verify_value_not_evacuated(kh_val(t, it), "remset_tables.small.val");
+            MlfSmallIntSlot *slots = table->as.small_table.slots;
+            if (slots) {
+                uint32_t cap = table->as.small_table.mask + 1u;
+                for (uint32_t it = 0u; it < cap; ++it) {
+                    if (slots[it].key) {
+                        if (nursery_verify >= 2 &&
+                            (!small_integer(slots[it].key) ||
+                             (!table->as.small_table.has_heap_val && !small_integer(slots[it].val)))) {
+                            fprintf(stderr, "MLF_GC_VERIFY FAIL (remset_tables.small): invariant violated\n");
+                            abort();
+                        }
+                        verify_value_not_evacuated(slots[it].key, "remset_tables.small.key");
+                        verify_value_not_evacuated(slots[it].val, "remset_tables.small.val");
+                    }
                 }
             }
         } else if (table->tag == INT_TABLE) {
@@ -2687,18 +2717,16 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
         MlfObj *table = remset_tables.data[i];
         int still_pinned = 0;
         if (table->tag == SMALL_INT_TABLE) {
-            khash_t(mlf_tagged) *t = table->as.small_table;
-            for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
-                if (!kh_exist(t, it)) continue;
-                if (is_nursery_ptr(kh_key(t, it))) {
-                    MlfValue *nk = evacuate_value_ptr(kh_key(t, it));
-                    kh_key(t, it) = nk;
-                    if (is_pinned_nursery_ptr(nk)) still_pinned = 1;
-                }
-                if (is_nursery_ptr(kh_val(t, it))) {
-                    MlfValue *nv = evacuate_value_ptr(kh_val(t, it));
-                    kh_val(t, it) = nv;
-                    if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
+            MlfSmallIntSlot *slots = table->as.small_table.slots;
+            if (slots && table->as.small_table.has_heap_val) {
+                uint32_t cap = table->as.small_table.mask + 1u;
+                for (uint32_t it = 0u; it < cap; ++it) {
+                    if (!slots[it].key) continue;
+                    if (is_nursery_ptr(slots[it].val)) {
+                        MlfValue *nv = evacuate_value_ptr(slots[it].val);
+                        slots[it].val = nv;
+                        if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
+                    }
                 }
             }
         } else if (table->tag == INT_TABLE) {
@@ -3283,12 +3311,41 @@ static MLF_NOINLINE MLF_COLD void old_trace_obj_cold(MlfObj *v) {
         break;
     }
     case SMALL_INT_TABLE: {
-        khash_t(mlf_tagged) *t = v->as.small_table;
-        if (t) {
-            for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
-                if (kh_exist(t, it)) {
-                    old_mark_val_outline(kh_key(t, it));
-                    old_mark_val_outline(kh_val(t, it));
+        MlfSmallIntSlot *slots = v->as.small_table.slots;
+        if (slots) {
+            uint32_t cap = v->as.small_table.mask + 1u;
+            if (MLF_UNLIKELY(nursery_verify >= 2)) {
+                uint8_t sh = v->as.small_table.shift;
+                if (cap < 8u || (cap & (cap - 1u)) != 0u ||
+                    sh < 33u || sh > 61u ||
+                    (UINT64_C(1) << (64u - sh)) != (uint64_t)cap ||
+                    v->as.small_table.size > v->as.small_table.upper_bound ||
+                    v->as.small_table.upper_bound >= cap) {
+                    fprintf(stderr, "Runtime: FATAL SMALL_INT_TABLE header invariant violated\n");
+                    abort();
+                }
+                uint32_t occupied = 0u;
+                for (uint32_t it = 0u; it < cap; ++it) {
+                    if (!slots[it].key) continue;
+                    occupied++;
+                    if (!small_integer(slots[it].key) ||
+                        (!v->as.small_table.has_heap_val && !small_integer(slots[it].val))) {
+                        fprintf(stderr, "Runtime: FATAL SMALL_INT_TABLE has_heap_val invariant violated\n");
+                        abort();
+                    }
+                    if (v->as.small_table.has_heap_val) {
+                        old_mark_val_outline(slots[it].val);
+                    }
+                }
+                if (occupied != v->as.small_table.size) {
+                    fprintf(stderr, "Runtime: FATAL SMALL_INT_TABLE size mismatch\n");
+                    abort();
+                }
+            } else if (v->as.small_table.has_heap_val) {
+                for (uint32_t it = 0u; it < cap; ++it) {
+                    if (slots[it].key) {
+                        old_mark_val_outline(slots[it].val);
+                    }
                 }
             }
         }
@@ -3490,10 +3547,7 @@ static void old_finalize_obj_hook(void *obj) {
     if (v->tag == BIG_INTEGER) {
         mpz_clear(v->as.integer);
     } else if (v->tag == SMALL_INT_TABLE) {
-        if (v->as.small_table) {
-            kh_destroy(mlf_tagged, v->as.small_table);
-            v->as.small_table = NULL;
-        }
+        small_table_destroy_slots(v);
     } else if (v->tag == INT_TABLE) {
         if (v->as.int_table) {
             kh_destroy(mlf_int, v->as.int_table);
@@ -3921,7 +3975,7 @@ static inline size_t value_alloc_size(Tag tag) {
     case HOLE: case BUSY: case INDIRECT: case THUNK: case APPLICATION:
     case CLOSURE: case INTEGER: case BIG_INTEGER: case DOUBLE: case PRIMITIVE: case NATIVE_IO: case NATIVE_IO_VALUE:
     case INT_ARRAY: case DOUBLE_ARRAY: case BYTE_ARRAY:
-    case INT_TABLE: case SMALL_INT_TABLE: case ST_ARRAY:
+    case INT_TABLE: case ST_ARRAY:
     case ASYNC_SCOPE: case COMPLETION: case ASYNC_SUBSCRIPTION: case ASYNC_ACTION:
         return offsetof(MlfObj, as) + 2 * sizeof(void *);
     default:
@@ -6640,97 +6694,166 @@ static MlfValue *table_key(MlfValue *key) {
     return n >= SMALL_MIN && n <= SMALL_MAX ? small(n) : key;
 }
 
+static MLF_NOINLINE void small_table_grow(MlfObj *table) {
+    MlfSmallIntSlot *old_slots = table->as.small_table.slots;
+    uint32_t old_cap = old_slots ? (table->as.small_table.mask + 1u) : 0u;
+    uint32_t new_cap;
+    uint8_t new_shift;
+    if (old_cap == 0u) {
+        new_cap = 8u;
+        new_shift = 61u;
+    } else {
+        if (old_cap >= (1u << 31)) fail("integer table too large");
+        new_cap = old_cap << 1;
+        new_shift = (uint8_t)(table->as.small_table.shift - 1u);
+    }
+    MlfSmallIntSlot *new_slots = (MlfSmallIntSlot *)raw_calloc((size_t)new_cap, sizeof(MlfSmallIntSlot));
+    if (!new_slots) fail("out of memory");
+    uint32_t new_mask = new_cap - 1u;
+    if (old_slots) {
+        for (uint32_t i = 0u; i < old_cap; ++i) {
+            MlfValue *k = old_slots[i].key;
+            if (k) {
+                uint32_t idx = small_table_hash(k, new_shift);
+                while (new_slots[idx].key) idx = (idx + 1u) & new_mask;
+                new_slots[idx].key = k;
+                new_slots[idx].val = old_slots[i].val;
+            }
+        }
+        raw_free(old_slots);
+    }
+    table->as.small_table.slots = new_slots;
+    table->as.small_table.mask = new_mask;
+    table->as.small_table.upper_bound = small_table_upper_bound(new_cap);
+    table->as.small_table.shift = new_shift;
+}
+
 static void promote_table(MlfObj *table) {
-    khash_t(mlf_tagged) *old = table->as.small_table;
+    MlfSmallIntSlot *old_slots = table->as.small_table.slots;
+    uint32_t old_cap = old_slots ? (table->as.small_table.mask + 1u) : 0u;
     khash_t(mlf_int) *next = kh_init(mlf_int);
     if (!next) fail("out of memory");
-    if (kh_resize(mlf_int,next,old->n_buckets) < 0) { kh_destroy(mlf_int,next); fail("out of memory"); }
-    for (khiter_t i = kh_begin(old); i != kh_end(old); ++i) if (kh_exist(old,i)) {
-        int inserted;
-        khiter_t j = kh_put(mlf_int,next,kh_key(old,i),&inserted);
-        if (inserted < 0) { kh_destroy(mlf_int,next); fail("out of memory"); }
-        kh_val(next,j) = kh_val(old,i);
+    if (old_cap > 0u) {
+        if (kh_resize(mlf_int, next, old_cap) < 0) { kh_destroy(mlf_int, next); fail("out of memory"); }
+        for (uint32_t i = 0u; i < old_cap; ++i) if (old_slots[i].key) {
+            int inserted;
+            khiter_t j = kh_put(mlf_int, next, old_slots[i].key, &inserted);
+            if (inserted < 0) { kh_destroy(mlf_int, next); fail("out of memory"); }
+            kh_val(next, j) = old_slots[i].val;
+        }
     }
-    kh_destroy(mlf_tagged,old);
+    small_table_destroy_slots(table);
     table->as.int_table = next;
     table->tag = INT_TABLE;
 }
 
+static MlfSmallIntSlot *small_table_put_slot(MlfObj *tbl, MlfValue *key, int *inserted) {
+    MlfSmallIntSlot *slots = tbl->as.small_table.slots;
+    if (slots) {
+        uint32_t mask = tbl->as.small_table.mask;
+        uint32_t i = small_table_hash(key, tbl->as.small_table.shift);
+        for (;;) {
+            MlfValue *k = slots[i].key;
+            if (k == key) {
+                *inserted = 0;
+                return &slots[i];
+            }
+            if (!k) {
+                if (tbl->as.small_table.size < tbl->as.small_table.upper_bound) {
+                    slots[i].key = key;
+                    slots[i].val = small(0);
+                    tbl->as.small_table.size++;
+                    *inserted = 1;
+                    return &slots[i];
+                }
+                break;
+            }
+            i = (i + 1u) & mask;
+        }
+    }
+    small_table_grow(tbl);
+    slots = tbl->as.small_table.slots;
+    uint32_t mask = tbl->as.small_table.mask;
+    uint32_t i = small_table_hash(key, tbl->as.small_table.shift);
+    while (slots[i].key) i = (i + 1u) & mask;
+    slots[i].key = key;
+    slots[i].val = small(0);
+    tbl->as.small_table.size++;
+    *inserted = 1;
+    return &slots[i];
+}
+
 MlfValue *mlf_read_int_table(MlfValue *table, MlfValue *key) {
-    MlfObj *tbl = expect(table,INT_TABLE);
-    key = table_key(expect_value(key,INTEGER));
+    MlfObj *tbl = expect(table, INT_TABLE);
+    key = expect_value(key, INTEGER);
+    if (!small_integer(key)) key = table_key(key);
     if (tbl->tag == SMALL_INT_TABLE) {
         if (!small_integer(key)) return small(0);
-        khash_t(mlf_tagged) *t = tbl->as.small_table;
-        khiter_t i = kh_get(mlf_tagged,t,key);
-        return i == kh_end(t) ? small(0) : kh_val(t,i);
+        MlfSmallIntSlot *slots = tbl->as.small_table.slots;
+        if (!slots) return small(0);
+        uint32_t mask = tbl->as.small_table.mask;
+        uint32_t i = small_table_hash(key, tbl->as.small_table.shift);
+        for (;;) {
+            MlfValue *k = slots[i].key;
+            if (k == key) return slots[i].val;
+            if (!k) return small(0);
+            i = (i + 1u) & mask;
+        }
     }
     khash_t(mlf_int) *t = tbl->as.int_table;
-    khiter_t i = kh_get(mlf_int,t,key);
-    return i == kh_end(t) ? small(0) : kh_val(t,i);
+    khiter_t i = kh_get(mlf_int, t, key);
+    return i == kh_end(t) ? small(0) : kh_val(t, i);
 }
 
 MlfValue *mlf_write_int_table(MlfValue *table, MlfValue *key, MlfValue *entry) {
-    MlfValue *tbl_val = expect_value(table,INT_TABLE);
+    MlfValue *tbl_val = expect_value(table, INT_TABLE);
     MlfObj *tbl = mlf_untag(tbl_val);
-    key = table_key(expect_value(key,INTEGER));
-    entry = expect_value(entry,INTEGER);
+    key = expect_value(key, INTEGER);
+    if (!small_integer(key)) key = table_key(key);
+    entry = expect_value(entry, INTEGER);
     if (tbl->tag == SMALL_INT_TABLE) {
         if (small_integer(key)) {
-            khash_t(mlf_tagged) *t = tbl->as.small_table;
-            if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
-            int inserted;
-            khiter_t i = kh_put(mlf_tagged,t,key,&inserted);
-            if (inserted < 0) fail("out of memory");
-            kh_val(t,i) = entry;
+            int inserted = 0;
+            MlfSmallIntSlot *slot = small_table_put_slot(tbl, key, &inserted);
+            slot->val = entry;
+            if (!small_integer(entry)) tbl->as.small_table.has_heap_val = 1u;
             mlf_verify_int_table_non_nursery(key, entry);
-            TABLE_WRITTEN(tbl_val,inserted);
-            return mlf_constructor(1,0);
+            TABLE_WRITTEN(tbl_val, inserted);
+            return mlf_constructor(1, 0);
         }
         promote_table(tbl);
     }
     khash_t(mlf_int) *t = tbl->as.int_table;
     if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
     int inserted;
-    khiter_t i = kh_put(mlf_int,t,key,&inserted);
+    khiter_t i = kh_put(mlf_int, t, key, &inserted);
     if (inserted < 0) fail("out of memory");
-    kh_val(t,i) = entry;
+    kh_val(t, i) = entry;
     mlf_verify_int_table_non_nursery(key, entry);
-    TABLE_WRITTEN(tbl_val,inserted);
-    return mlf_constructor(1,0);
+    TABLE_WRITTEN(tbl_val, inserted);
+    return mlf_constructor(1, 0);
 }
 
 static inline MlfValue *add_evaluated_integers(MlfValue *a, MlfValue *b) {
     intptr_t bits;
     if (small_integer(a) && small_integer(b) &&
-        !__builtin_add_overflow((intptr_t)a,(intptr_t)b-1,&bits)) return (MlfValue *)bits;
-    return mlf_add_int(a,b);
+        !__builtin_add_overflow((intptr_t)a, (intptr_t)b - 1, &bits)) return (MlfValue *)bits;
+    return mlf_add_int(a, b);
 }
 
-/* Fused read/add/write from a checked native region. Its operands are
- * already evaluated, like the compiler's direct array loads. Return the
- * immutable previous value so later uses retain snapshot semantics. */
-MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
+static MLF_NOINLINE MlfValue *mlf_add_int_table_slow(MlfValue *table, MlfValue *key, MlfValue *delta) {
     MlfObj *tbl = mlf_untag(table);
-    key = table_key(key);
+    if (!small_integer(key)) key = table_key(key);
     if (tbl->tag == SMALL_INT_TABLE) {
         if (small_integer(key)) {
-            khash_t(mlf_tagged) *t = tbl->as.small_table;
-            /* Repeated updates need neither the insertion bookkeeping nor
-             * a resize. Keep the library's full insertion path for misses. */
             int inserted = 0;
-            khiter_t i = kh_get(mlf_tagged,t,key);
-            if (i == kh_end(t)) {
-                if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
-                i = kh_put(mlf_tagged,t,key,&inserted);
-                if (inserted < 0) fail("out of memory");
-                if (inserted) kh_val(t,i) = small(0);
-            }
-            MlfValue *old = kh_val(t,i);
-            MlfValue *sum = add_evaluated_integers(old,delta);
-            kh_val(t,i) = sum;
+            MlfSmallIntSlot *slot = small_table_put_slot(tbl, key, &inserted);
+            MlfValue *old = slot->val;
+            MlfValue *sum = add_evaluated_integers(old, delta);
+            slot->val = sum;
+            if (!small_integer(sum)) tbl->as.small_table.has_heap_val = 1u;
             mlf_verify_int_table_non_nursery(key, sum);
-            TABLE_WRITTEN(table,inserted);
+            TABLE_WRITTEN(table, inserted);
             MLF_KEEP_ALIVE(tbl);
             return old;
         }
@@ -6739,16 +6862,63 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
     khash_t(mlf_int) *t = tbl->as.int_table;
     if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
     int inserted;
-    khiter_t i = kh_put(mlf_int,t,key,&inserted);
+    khiter_t i = kh_put(mlf_int, t, key, &inserted);
     if (inserted < 0) fail("out of memory");
-    if (inserted) kh_val(t,i) = small(0);
-    MlfValue *old = kh_val(t,i);
-    MlfValue *sum = add_evaluated_integers(old,delta);
-    kh_val(t,i) = sum;
+    if (inserted) kh_val(t, i) = small(0);
+    MlfValue *old = kh_val(t, i);
+    MlfValue *sum = add_evaluated_integers(old, delta);
+    kh_val(t, i) = sum;
     mlf_verify_int_table_non_nursery(key, sum);
-    TABLE_WRITTEN(table,inserted);
+    TABLE_WRITTEN(table, inserted);
     MLF_KEEP_ALIVE(tbl);
     return old;
+}
+
+/* Fused read/add/write from a checked native region. Its operands are
+ * already evaluated, like the compiler's direct array loads. Return the
+ * immutable previous value so later uses retain snapshot semantics. */
+MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
+    MlfObj *tbl = mlf_untag(table);
+    if (MLF_LIKELY(tbl->tag == SMALL_INT_TABLE &&
+                   (((uintptr_t)key & (uintptr_t)delta) & (uintptr_t)1u) != 0u)) {
+        MlfSmallIntSlot *slots = tbl->as.small_table.slots;
+        if (MLF_LIKELY(slots != NULL)) {
+            uint32_t mask = tbl->as.small_table.mask;
+            uint32_t i0 = small_table_hash(key, tbl->as.small_table.shift);
+            MlfSmallIntSlot *s0 = &slots[i0];
+            MlfSmallIntSlot *s1 = &slots[(i0 + 1u) & mask];
+            MlfValue *k0 = s0->key;
+            MlfValue *k1 = s1->key;
+            int hit0 = (k0 == key);
+            int hit1 = (k1 == key);
+            MlfSmallIntSlot *s;
+            if (MLF_LIKELY(hit0 | hit1)) {
+                s = hit0 ? s0 : s1;
+            } else {
+                if (!k0 || !k1) return mlf_add_int_table_slow(table, key, delta);
+                uint32_t i = (i0 + 2u) & mask;
+                for (;;) {
+                    MlfValue *k = slots[i].key;
+                    if (k == key) {
+                        s = &slots[i];
+                        break;
+                    }
+                    if (!k) return mlf_add_int_table_slow(table, key, delta);
+                    i = (i + 1u) & mask;
+                }
+            }
+            MlfValue *old = s->val;
+            intptr_t bits;
+            if (MLF_LIKELY(small_integer(old) &&
+                           !__builtin_add_overflow((intptr_t)old, (intptr_t)delta - 1, &bits))) {
+                s->val = (MlfValue *)bits;
+                TABLE_WRITTEN(table, 0);
+                return old;
+            }
+            return mlf_add_int_table_slow(table, key, delta);
+        }
+    }
+    return mlf_add_int_table_slow(table, key, delta);
 }
 
 static size_t array_index(MlfValue *index, size_t length) {
@@ -6920,8 +7090,12 @@ MlfValue *mlf_put_bytes(MlfValue *array, MlfValue *start, MlfValue *size) {
 
 MlfValue *mlf_new_int_table(void) {
     MlfObj *result = value(SMALL_INT_TABLE);
-    result->as.small_table = kh_init(mlf_tagged);
-    if (!result->as.small_table) fail("out of memory");
+    result->as.small_table.slots = NULL;
+    result->as.small_table.mask = 0u;
+    result->as.small_table.size = 0u;
+    result->as.small_table.upper_bound = 0u;
+    result->as.small_table.shift = 0u;
+    result->as.small_table.has_heap_val = 0u;
     old_register_finalizer(result);
     MlfValue *val = mlf_tag_whnf(result);
     TABLE_CREATED(val);

@@ -234,11 +234,13 @@ description every time it is sequenced, including repeated getLine and array
 read/write/allocation actions. IntArray stores evaluated integer values (tagged
 or boxed Int64), DoubleArray stores unboxed doubles, and ByteArray stores unsigned
 bytes in contiguous buffers. Raw getByteLine returns a fresh byte array
-including LF, or an empty array at EOF. IntTable stores evaluated keys and
-values in khash. Tagged-key tables use pointer equality and promote all their
-entries to the general integer representation on the first large key. Values
-remain arbitrary integers in either representation. Repeated fused updates
-use khash lookup before its insertion path; no resize is needed for a hit.
+including LF, or an empty array at EOF. IntTable starts as an inline
+open-addressed hash table for tagged small-integer keys (pointer equality,
+62.5% maximum load up to 5 * 2^28 distinct small keys) and promotes all of its
+entries to the general khash integer representation on the first wide 64-bit
+key. Values remain full 64-bit integers in either representation. Existing-key
+writes and fused updates probe before growing; no resize is needed for a hit
+even at the load threshold.
 The built-in collector traces managed keys/values and reclaims unreachable tables. All indices and lengths are checked before access.
 Three-argument writes and raw slice output use dedicated tags, keeping managed
 values at 32 bytes; the collector retains all three operands until execution.
