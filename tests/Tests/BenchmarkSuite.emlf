@@ -363,7 +363,7 @@ processGroupRace directory = do
  setEnv "MLF_TEST_HOST_SUPPORT" original
 
 buildFailureCases :: [(String, IO ())]
-buildFailureCases = S.append splitRuntimeCases existingBuildFailureCases
+buildFailureCases = S.concat [splitRuntimeCases, ncgObjectBuildCases, existingBuildFailureCases]
 
 -- Each mock producer rendezvous with the other independent producers and
 -- writes distinct bytes. The link process consumes all three completed files;
@@ -440,6 +440,102 @@ splitRuntimeCases =
       group <- O.exec "" ["/bin/sh", "-c", "kill -0 -\"$1\"", "check-group", showInt (V.int "pid" stage)] "" (build ++ "/group.out") (build ++ "/group.err") 5
       H.assert (group /= 0) "failed split build left a process group alive") (V.array "stages" observed)
      unsetEnv failure) (O.words "runtime runtime-supervisor")) (O.words "ordinary stream prestarted")))
+ ))
+ ]
+
+withNcgObjectMock :: (String -> String -> IO ()) -> IO ()
+withNcgObjectMock action = H.withScratch (\directory -> do
+ exe <- getExecutablePath
+ let compiler = directory ++ "/mock"
+ O.copy exe compiler
+ setEnv "MLF_MOCK_BUILD" "1"
+ setEnv "MLF_MOCK_OBJECT_MODE" "1"
+ unsetEnv "MLF_BENCH_STREAM_LLVM"
+ unsetEnv "MLF_BENCH_STREAM_LINK"
+ unsetEnv "MLF_BENCH_SPLIT_RUNTIME"
+ unsetEnv "MLF_MOCK_ARCHIVE_MODE"
+ unsetEnv "MLF_MOCK_FAIL_FRONTEND"
+ unsetEnv "MLF_MOCK_SLEEP_FRONTEND"
+ action directory compiler
+ S.mapM_ unsetEnv (O.words "MLF_MOCK_BUILD MLF_MOCK_OBJECT_MODE MLF_MOCK_ARCHIVE_MODE MLF_MOCK_FAIL_FRONTEND MLF_MOCK_SLEEP_FRONTEND MLF_BENCH_STREAM_LINK MLF_BENCH_STREAM_LLVM MLF_BENCH_SPLIT_RUNTIME"))
+
+ncgObjectBuildCases :: [(String, IO ())]
+ncgObjectBuildCases =
+ [ ("test_ncg_object_build_prestart_link_and_split_runtime", (do
+  check "test_ncg_object_build_prestart_link_and_split_runtime" (withNcgObjectMock (\directory compiler -> do
+   -- 1. Archive mode: ordinary & prestarted link, with -i include and --target triple.
+   setEnv "MLF_MOCK_ARCHIVE_MODE" "1"
+   let archives = [directory ++ "/libmlf_runtime_core.a", directory ++ "/libmlf_runtime_sys.a"]
+   let includes = [directory ++ "/include with spaces"]
+   S.mapM_ (\prestart -> do
+    if prestart then setEnv "MLF_BENCH_STREAM_LINK" "1" else unsetEnv "MLF_BENCH_STREAM_LINK"
+    let build = directory ++ (if prestart then "/archive-prestarted" else "/archive-plain")
+    result <- B.buildObjectWithArchives build compiler compiler "x86_64-unknown-linux-gnu" (directory ++ "/Main.emlf") archives [] includes 10.0
+    (binary, sample) <- H.right result
+    let stages = V.array "stages" sample
+    let phase name = S.fromMaybe (panic ("missing ncg build stage " ++ name)) (S.find (\stage -> eqString name (V.text "phase" stage)) stages)
+    let started name = V.double 0.0 (J.get "started_seconds" (phase name))
+    let finished name = V.double 0.0 (J.get "finished_seconds" (phase name))
+    H.assert (S.eqList eqString (S.map (V.text "phase") stages) (O.words (if prestart then "frontend object-ready link" else "frontend link"))) "ncg archive stage sequence mismatch"
+    H.assert (S.eqList eqString (J.getStrings "command" (phase "frontend")) [compiler, "-i", directory ++ "/include with spaces", "--emit-object", "--object", build ++ "/program.o", "--target", "x86_64-unknown-linux-gnu", directory ++ "/Main.emlf"]) "ncg frontend argv mismatch"
+    if prestart then do
+     H.assert (S.eqList eqString (J.getStrings "command" (phase "object-ready")) ["/usr/bin/touch", build ++ "/program.o.ready"]) "ncg object-ready command mismatch"
+     H.assert (ltDouble (started "link") (finished "frontend") && S.not (ltDouble (started "object-ready") (finished "frontend"))) "ncg prestart-link ordering violated"
+     else H.assert (S.not (ltDouble (started "link") (finished "frontend"))) "ncg plain link started before frontend completed"
+    irExists <- fileExists (build ++ "/program.ll")
+    readyExists <- fileExists (build ++ "/program.o.ready")
+    obj <- readFile (build ++ "/program.o")
+    bin <- readFile binary
+    H.assert (S.not irExists && eqString obj "ncg-object" && eqString bin "binary" && (if prestart then readyExists else S.not readyExists)) "ncg archive build left program.ll or bad object/marker"
+    reused <- B.buildObjectWithArchives build compiler compiler "x86_64-unknown-linux-gnu" (directory ++ "/Main.emlf") archives [] includes 10.0
+    H.assert (S.isLeft reused) "ncg archive build accepted non-empty directory") [False, True]
+   -- 2. Fresh split runtime mode with prestart-link: per-object .ready markers.
+   unsetEnv "MLF_MOCK_ARCHIVE_MODE"
+   setEnv "MLF_BENCH_SPLIT_RUNTIME" "1"
+   setEnv "MLF_BENCH_STREAM_LINK" "1"
+   let splitBuild = directory ++ "/fresh-split-prestarted"
+   splitResult <- B.buildObjectWithRuntime "1" splitBuild compiler compiler "" (directory ++ "/Main.emlf") (directory ++ "/runtime source/runtime.c") [] [] 10.0
+   (splitBin, splitSample) <- H.right splitResult
+   let sStages = V.array "stages" splitSample
+   let sPhase name = S.fromMaybe (panic ("missing ncg split stage " ++ name)) (S.find (\stage -> eqString name (V.text "phase" stage)) sStages)
+   let sStarted name = V.double 0.0 (J.get "started_seconds" (sPhase name))
+   let sFinished name = V.double 0.0 (J.get "finished_seconds" (sPhase name))
+   H.assert (S.eqList eqString (S.map (V.text "phase") sStages) (O.words "frontend runtime runtime-supervisor runtime-ready runtime-supervisor-ready object-ready link")) "ncg split fresh stage sequence mismatch"
+   H.assert (ltDouble (sStarted "link") (sFinished "frontend")) "ncg split prestarted link did not overlap frontend"
+   S.mapM_ (\(marker, producer) -> H.assert (S.not (ltDouble (sStarted marker) (sFinished producer))) ("ncg split marker preceded producer: " ++ marker)) [("runtime-ready", "runtime"), ("runtime-supervisor-ready", "runtime-supervisor"), ("object-ready", "frontend")]
+   splitIr <- fileExists (splitBuild ++ "/program.ll")
+   markers <- S.mapM (\name -> fileExists (splitBuild ++ "/" ++ name ++ ".ready")) (O.words "runtime.o runtime-supervisor.o program.o")
+   splitContents <- readFile splitBin
+   H.assert (S.not splitIr && S.all (\p -> p) markers && eqString splitContents "binary") "ncg split fresh build missing marker or leaked program.ll"))
+ ))
+ , ("test_ncg_object_prestart_link_failure_and_timeout_reap_waiter", (do
+  check "test_ncg_object_prestart_link_failure_and_timeout_reap_waiter" (withNcgObjectMock (\directory compiler -> do
+   setEnv "MLF_MOCK_ARCHIVE_MODE" "1"
+   setEnv "MLF_BENCH_STREAM_LINK" "1"
+   let archives = [directory ++ "/libmlf_runtime_core.a", directory ++ "/libmlf_runtime_sys.a"]
+   S.mapM_ (\isFailure -> do
+    let build = directory ++ (if isFailure then "/ncg-fail" else "/ncg-timeout")
+    if isFailure then setEnv "MLF_MOCK_FAIL_FRONTEND" "1" else setEnv "MLF_MOCK_SLEEP_FRONTEND" "1"
+    result <- B.buildObjectWithArchives build compiler compiler "" (directory ++ "/Main.emlf") archives [] [] (if isFailure then 5.0 else 0.4)
+    unsetEnv "MLF_MOCK_FAIL_FRONTEND"
+    unsetEnv "MLF_MOCK_SLEEP_FRONTEND"
+    observed <- J.read (build ++ "/pipeline.json")
+    let stages = V.array "stages" observed
+    let phase name = S.fromMaybe (panic ("missing ncg failure stage " ++ name)) (S.find (\stage -> eqString name (V.text "phase" stage)) stages)
+    let expectedCode = if isFailure then 9 else 124
+    let frontendStage = phase "frontend"
+    let readyStage = phase "object-ready"
+    let linkStage = phase "link"
+    linkLaunched <- fileExists (build ++ "/link.launched")
+    readyExists <- fileExists (build ++ "/program.o.ready")
+    objExists <- fileExists (build ++ "/program.o")
+    binExists <- fileExists (build ++ "/pending-executable")
+    H.assert (V.int "exit_code" observed == expectedCode && V.int "exit_code" frontendStage == expectedCode && V.int "pid" frontendStage > 0) "unexpected ncg frontend failure/timeout exit code"
+    H.assert (linkLaunched && V.int "pid" linkStage > 0 && V.int "pid" readyStage == 0 && V.int "exit_code" readyStage == 125) "ncg prestart-link did not start waiter or started ready marker"
+    H.assert (S.isLeft result && S.not readyExists && S.not objExists && S.not binExists && V.int "remaining_children" observed == 0 && ltDouble (V.double 0.0 (J.get "wall_seconds" observed)) 3.0) "failed/timed-out ncg frontend created ready marker or leaked waiting linker"
+    S.mapM_ (\stage -> if V.int "pid" stage == 0 then return () else do
+     group <- O.exec "" ["/bin/sh", "-c", "kill -0 -\"$1\"", "check-group", showInt (V.int "pid" stage)] "" (build ++ "/group.out") (build ++ "/group.err") 5
+     H.assert (group /= 0) "failed/timed-out ncg prestart-link left a process group alive") stages) [True, False]))
  ))
  ]
 

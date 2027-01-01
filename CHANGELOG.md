@@ -11,6 +11,12 @@
   with the matching compiler and runtime. The SDK no longer needs BDWGC.
 - Use `mlf.toml` for package manifests. Convert older manifests to TOML and
   run `mlfpkg lock` for projects with remote dependencies.
+- Source files and standard input now require declarations. Replace a trailing
+  expression with `main = …`, or use `emlf --type --expr '42'` for an inline
+  expression.
+- Switch the ten-workload Benchmark Game qualification gate to direct `mlf-ncg`
+  object emission (`emlf --emit-object`) with prestarted linking and end-to-end
+  backend, argv, timing and output-tree verification.
 - Add ordered Boolean guards on binding right-hand sides and braced guard
   expressions, with a required final `otherwise` fallback. Lower guards to
   existing conditionals, preserving lazy branch selection, type checking,

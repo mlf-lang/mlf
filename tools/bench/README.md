@@ -111,11 +111,13 @@ Static migration checks (no compilation or benchmark execution) are available as
 
 Run from the repository root with a fresh output directory and no other builds
 or measured jobs running. An odd sample count of at least three is required.
-Each measured compilation uses a new directory and runtime object. MLF source
-compilation overlaps runtime compilation. LLVM compilation starts when emission
-finishes; linking waits for both objects. The full boundary includes all four
-stages. The candidate emits native LLVM using the historical -gc
-CLI spelling and links GMP against the built-in generational runtime. The runner
+Each measured compilation uses a new directory. By default (`MLF_BENCH_WORKLOAD_BACKEND=mlf-ncg`),
+the candidate emits native object files directly via `emlf --emit-object --object`
+(adding `--target` on Linux hosts) and links against verified precompiled runtime
+archives (`MLF-RUNTIME-LIBS-2`) or fresh runtime C objects. For historical LLVM
+comparisons, set `MLF_BENCH_WORKLOAD_BACKEND=llvm`: MLF source compilation
+overlaps runtime compilation, LLVM compilation starts when emission finishes,
+and linking waits for all objects. The runner
 writes GMP flags to `gmp.flags` in its output directory and records hashes of
 resolved GMP headers and libraries in `results.json` under `fingerprints`. C
 uses the manifest's unchanged flags.
@@ -214,10 +216,13 @@ runtime includes that same implementation. The benchmark reports the two C
 compilations as `runtime` and `runtime-supervisor`, including both commands,
 intervals and CPU costs. The core and supervisor also overlap source compilation;
 their combined CPU cost is counted even when their wall intervals overlap.
-With this option there are five stages in ordinary mode, six with streaming LLVM,
-and nine with a prestarted linker. The prestarted linker waits for a separate
-successful-producer marker for each of the three objects. Failure or timeout
-cancels the whole process group graph, including a blocked linker.
+With this option in legacy LLVM mode (`MLF_BENCH_WORKLOAD_BACKEND=llvm`),
+there are five stages in ordinary mode, six with streaming LLVM, and nine with
+a prestarted linker; under direct `mlf-ncg` object emission, fresh split runtime
+uses four stages in ordinary mode and seven with a prestarted linker. The
+prestarted linker waits for a separate successful-producer marker for each
+object. Failure or timeout cancels the whole process group graph, including a
+blocked linker.
 
 To avoid an intermediate bitcode file and a second LLVM process, build the
 optional LLVM C-API helper through the native MLF package manager and builder:
@@ -250,10 +255,11 @@ An optional `llc` path instead of `--single-process ...` selects the two-process
 `opt`/`llc` implementation for comparison. These configurations are generic and
 never inspect workload names or sources.
 
-With the single-process helper, start LLVM initialization while source checking
-is still running:
+With the single-process helper (legacy LLVM comparison mode), start LLVM
+initialization while source checking is still running:
 
 ```sh
+MLF_BENCH_WORKLOAD_BACKEND=llvm \
 MLF_BENCH_STREAM_LLVM=1 \
 MLF_BENCH_MLF_CLANG="$PWD/.mlf-build/backend-config/clang-mlf" \
   .mlf-build/native-bench-driver/bin/bench \
@@ -298,15 +304,20 @@ node tools/bench/configure-backend.cjs \
   --prestart-link "$PWD/.mlf-build/linker-helper/mlf-link"
 ```
 
-Use that configuration with both `MLF_BENCH_STREAM_LLVM=1` and
-`MLF_BENCH_STREAM_LINK=1`. A fresh linker process loads its libraries early,
+Use that configuration with `MLF_BENCH_WORKLOAD_BACKEND=llvm`,
+`MLF_BENCH_STREAM_LLVM=1` and `MLF_BENCH_STREAM_LINK=1` for legacy LLVM
+streaming, or omit `--single-process` and pass `MLF_BENCH_WORKLOAD_BACKEND=mlf-ncg`
+with `MLF_BENCH_STREAM_LLVM=""` and `MLF_BENCH_STREAM_LINK=1` for direct
+`mlf-ncg` object emission. A fresh linker process loads its libraries early,
 then waits for completion markers. Each marker is created by a separate stage
 only after its compiler succeeds. The linker reads the complete regular
 `runtime.o` and `program.o` files, plus `runtime-supervisor.o` when splitting is
-enabled; every object remains available for hashing. All seven stage intervals
-(nine with a split runtime) and commands, marker creation, waiting and linking
-remain inside the timed boundary. Failed producers, blocked helpers, timeout and
-process-group cleanup are covered by native tests. No object is reused.
+enabled; every object remains available for hashing. All stage intervals (3 in prestarted `mlf-ncg` precompiled-archive mode, 5 in
+prestarted `mlf-ncg` fresh-runtime mode, 7 in prestarted `mlf-ncg` split-runtime
+mode; or 7 / 9 in legacy LLVM streaming mode) and commands, marker creation,
+waiting and linking remain inside the timed boundary. Failed producers, blocked
+helpers, timeout and process-group cleanup are covered by native tests. No
+object is reused.
 
 The link process's elapsed time includes waiting. Its completion minus the
 later object-production completion is the link tail, including readiness

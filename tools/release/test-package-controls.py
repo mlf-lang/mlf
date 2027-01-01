@@ -903,19 +903,36 @@ class PackageControlsTests(unittest.TestCase):
                 'if [ "${FAIL_ON_BACKEND:-}" = "$*" ]; then exit 9; fi\nexit 0\n'
             )
             (repo / "tools/release/shared-candidate.sh").chmod(0o755)
+            emlf_calls = base / "emlf-calls.log"
             emlf = repo / ".mlf-build/bin/emlf"
-            emlf.write_text("#!/bin/sh\necho 'define i32 @main() { ret i32 0 }'\n")
+            emlf.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(emlf_calls)!r}\n"
+                'obj=""\nprev=""\nemit_obj=0\n'
+                'for a in "$@"; do\n'
+                '  if [ "$a" = "--emit-llvm-gc" ]; then echo "unexpected --emit-llvm-gc" >&2; exit 7; fi\n'
+                '  if [ "$a" = "--emit-object" ]; then emit_obj=1; fi\n'
+                '  if [ "$prev" = "--object" ]; then obj="$a"; fi\n'
+                '  prev="$a"\n'
+                'done\n'
+                'if [ "$emit_obj" -eq 1 ] && [ -n "$obj" ]; then printf "OBJ" > "$obj"; exit 0; fi\n'
+                'exit 8\n'
+            )
             emlf.chmod(0o755)
+            mlfpkg_calls = base / "mlfpkg-calls.log"
+            bench_env_log = base / "bench-env.log"
             mlfpkg = repo / ".mlf-build/bin/mlfpkg"
             mlfpkg.write_text(
-                '#!/bin/sh\n'
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(mlfpkg_calls)!r}\n"
                 'out=""\nprev=""\nfor a in "$@"; do if [ "$prev" = "--build-dir" ]; then out="$a"; fi; prev="$a"; done\n'
                 'if [ -n "$out" ]; then mkdir -p "$out/bin"\n'
-                '  for t in build-backend build-linker; do cat > "$out/bin/$t" <<\'EOF\'\n#!/bin/sh\nexit 0\nEOF\nchmod +x "$out/bin/$t"; done\n'
-                '  cat > "$out/bin/bench" <<\'EOF\'\n#!/bin/sh\nmkdir -p "$2"\nprintf "{}\\n" > "$2/results.json"\nEOF\nchmod +x "$out/bin/bench"\n'
+                '  cat > "$out/bin/build-linker" <<\'EOF\'\n#!/bin/sh\nexit 0\nEOF\nchmod +x "$out/bin/build-linker"\n'
+                f'  cat > "$out/bin/bench" <<\'EOF\'\n#!/bin/sh\nmkdir -p "$2"\n'
+                f'printf "WB=%s SL=%s SLK=%s GCS=%s NCGP=%s GCV=%s\\n" "${{MLF_BENCH_WORKLOAD_BACKEND:-}}" "${{MLF_BENCH_STREAM_LLVM:-}}" "${{MLF_BENCH_STREAM_LINK:-}}" "${{MLF_GC_STATS:-}}" "${{MLF_NCG_PROFILE:-}}" "${{MLF_GC_VERIFY:-}}" > {str(bench_env_log)!r}\n'
+                'printf \'{"runtime_mode":"precompiled-archive","workload_backend":"mlf-ncg"}\\n\' > "$2/results.json"\nEOF\nchmod +x "$out/bin/bench"\n'
                 'fi\nexit 0\n'
             )
             mlfpkg.chmod(0o755)
+            node_calls = base / "node-calls.log"
             fake_bin = base / "fake-bin"
             fake_bin.mkdir()
             for cmd, body in (
@@ -924,7 +941,7 @@ class PackageControlsTests(unittest.TestCase):
                 ("pkg-config", "echo 10.0"),
                 ("sw_vers", "echo macOS"),
                 ("sysctl", "echo ok"),
-                ("node", "exit 0"),
+                ("node", f"printf '%s\\n' \"$*\" >> {str(node_calls)!r}\nexit 0"),
             ):
                 p = fake_bin / cmd
                 p.write_text(f"#!/bin/sh\n{body}\n")
@@ -964,10 +981,11 @@ class PackageControlsTests(unittest.TestCase):
 
             base_env = clean_env(PATH=f"{fake_bin}:{os.environ['PATH']}")
             for label, extra_env, expected_lines in (
-                ("ncg", {"MLF_QUALIFICATION_BACKEND": "mlf-ncg"}, ["verify --backend=mlf-ncg", "verify --backend=mlf-ncg"]),
-                ("default-llvm", {}, ["verify --backend=llvm", "verify --backend=llvm"]),
+                ("ncg", {"MLF_QUALIFICATION_BACKEND": "mlf-ncg", "MLF_GC_STATS": "1", "MLF_NCG_PROFILE": "1", "MLF_GC_VERIFY": "1"}, ["verify --backend=mlf-ncg", "verify --backend=mlf-ncg"]),
+                ("default-ncg", {}, ["verify --backend=mlf-ncg", "verify --backend=mlf-ncg"]),
             ):
-                calls_log.unlink(missing_ok=True)
+                for log in (calls_log, emlf_calls, mlfpkg_calls, node_calls, bench_env_log):
+                    log.unlink(missing_ok=True)
                 shutil.rmtree(repo / ".mlf-build/benchmark-game", ignore_errors=True)
                 env = dict(base_env)
                 env.pop("MLF_QUALIFICATION_BACKEND", None)
@@ -975,27 +993,44 @@ class PackageControlsTests(unittest.TestCase):
                 res = subprocess.run(["bash", str(repo / "tools/release/run-benchmarks.sh")], cwd=repo, env=env, capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
                 self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), expected_lines)
+                self.assertIn("--emit-object --object", emlf_calls.read_text(encoding="utf-8"))
+                pkg_text = mlfpkg_calls.read_text(encoding="utf-8")
+                self.assertIn("--backend=mlf-ncg", pkg_text)
+                self.assertNotIn("build-backend", pkg_text)
+                node_text = node_calls.read_text(encoding="utf-8")
+                self.assertIn("--prestart-link", node_text)
+                self.assertNotIn("--single-process", node_text)
+                self.assertIn("verify-benchmarks.mjs --gate", node_text)
+                self.assertIn("gate.json.tmp", node_text)
+                self.assertEqual(bench_env_log.read_text(encoding="utf-8").strip(), "WB=mlf-ncg SL= SLK=1 GCS= NCGP= GCV=")
+                self.assertFalse((repo / ".mlf-build/benchmark-game/gate.json.tmp").exists())
+                gate = json.loads((repo / ".mlf-build/benchmark-game/gate.json").read_text(encoding="utf-8"))
+                self.assertEqual(gate["candidate_backend"], "mlf-ncg")
+                self.assertEqual(gate["workload_backend"], "mlf-ncg")
+                self.assertEqual(gate["status"], "passed")
+                self.assertTrue(gate["complete"])
 
-            # Invalid backend rejected before any verify call.
-            calls_log.unlink(missing_ok=True)
-            shutil.rmtree(repo / ".mlf-build/benchmark-game", ignore_errors=True)
-            bad = subprocess.run(
-                ["bash", str(repo / "tools/release/run-benchmarks.sh")],
-                cwd=repo, env=dict(base_env, MLF_QUALIFICATION_BACKEND="cpp-ncg"), capture_output=True, text=True,
-            )
-            self.assertEqual(bad.returncode, 2)
-            self.assertFalse(calls_log.exists())
+            # Legacy llvm and invalid backends are rejected before any verify call.
+            for rejected in ("llvm", "cpp-ncg"):
+                calls_log.unlink(missing_ok=True)
+                shutil.rmtree(repo / ".mlf-build/benchmark-game", ignore_errors=True)
+                bad = subprocess.run(
+                    ["bash", str(repo / "tools/release/run-benchmarks.sh")],
+                    cwd=repo, env=dict(base_env, MLF_QUALIFICATION_BACKEND=rejected), capture_output=True, text=True,
+                )
+                self.assertEqual(bad.returncode, 2, rejected)
+                self.assertFalse(calls_log.exists(), rejected)
 
             # Mismatch at initial verify stops before measurement.
             calls_log.unlink(missing_ok=True)
             shutil.rmtree(repo / ".mlf-build/benchmark-game", ignore_errors=True)
             mis = subprocess.run(
                 ["bash", str(repo / "tools/release/run-benchmarks.sh")],
-                cwd=repo, env=dict(base_env, MLF_QUALIFICATION_BACKEND="llvm", FAIL_ON_BACKEND="verify --backend=llvm"),
+                cwd=repo, env=dict(base_env, MLF_QUALIFICATION_BACKEND="mlf-ncg", FAIL_ON_BACKEND="verify --backend=mlf-ncg"),
                 capture_output=True, text=True,
             )
             self.assertNotEqual(mis.returncode, 0)
-            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["verify --backend=llvm"])
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["verify --backend=mlf-ncg"])
             self.assertFalse((repo / ".mlf-build/benchmark-game").exists())
 
     def test_verify_release_archives_positive_and_negatives(self):
