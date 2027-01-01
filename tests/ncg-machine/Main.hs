@@ -1587,6 +1587,54 @@ checkFPPlans =
         then ioReturn ()
         else panic "FP saves, return overlap or loop guard"
 
+-- Exercise the same cleaned expressions on every object format. The C
+-- caller evaluates the original operations using volatile runtime operands.
+fpFixture :: [LowFunction]
+fpFixture =
+  let x = LReg 0
+      two = LBits (doubleToBits 2.0)
+      scale name op a b = LowFunction name True [(0, LF64)] [LF64] [LowBlock 0 [] [LBin 1 LF64 op a b] (LRet [LReg 1])]
+      divide name n = scale name LFDiv x (LBits n)
+      branch name cmp rhs =
+        LowFunction
+          name
+          True
+          [(0, LF64), (1, LF64)]
+          [LI64]
+          [ LowBlock 0 [] [LCmp 2 LF64 cmp x rhs] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LImm 1]),
+            LowBlock 2 [] [] (LRet [LImm 0])
+          ]
+      shared = LBits 0x3f847ae147ae147b
+   in L.map
+        NCG.cleanLow
+        [ scale "fpTwiceL" LFMul two x,
+          scale "fpTwiceR" LFMul x two,
+          scale "fpTimesOne" LFMul x (LBits (doubleToBits 1.0)),
+          scale "fpPlusZero" LFAdd x (LBits 0),
+          divide "fpHalf" (doubleToBits 2.0),
+          divide "fpNegHalf" (orInt (shiftLInt 1 63) (doubleToBits 2.0)),
+          divide "fpTiny" (shiftLInt 1 52),
+          divide "fpBig" (shiftLInt 2045 52),
+          divide "fpHuge" (shiftLInt 2046 52),
+          divide "fpThree" (doubleToBits 3.0),
+          branch "fpLT" LFOLt (LReg 1),
+          branch "fpEq" LFOEq (LReg 1),
+          branch "fpSelf" LFOEq x,
+          LowFunction
+            "fpShared"
+            True
+            [(0, LF64)]
+            [LF64]
+            [LowBlock 0 [] [LBin 1 LF64 LFAdd x shared, LBin 2 LF64 LFSub (LReg 1) shared] (LRet [LReg 2])],
+          LowFunction
+            "fpZeroStep"
+            True
+            [(0, LI64)]
+            [LI64]
+            [LowBlock 0 [] [LOverflow 1 2 LSub x (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])), LowBlock 1 [] [] LTrap, LowBlock 2 [] [] (LRet [LReg 1])]
+        ]
+
 commonFixture :: [LowFunction]
 commonFixture =
   [ fpCalls "fpDefer" 0,
@@ -6001,6 +6049,120 @@ checkIndexedSlots =
         && X86Verify.writesWin64NonVolXMM (load (X64.XMM 15))
         && L.not (X86Verify.writesWin64NonVolXMM (X64.XStoreIdx 64 (X64.XMM 6) X64.rax X64.rcx))
 
+-- Include the selected words in the ELF for independent disassembly.
+fpWords :: [(Int, Int)]
+fpWords =
+  let neg n = orInt (shiftLInt 1 63) n
+   in [ (doubleToBits 4.0, 0x1e621000),
+        (doubleToBits 1.0, 0x1e6e1000),
+        (doubleToBits 0.5, 0x1e6c1000),
+        (neg (doubleToBits 2.0), 0x1e701000),
+        (neg (doubleToBits 0.125), 0x1e781000),
+        (doubleToBits 31.0, 0x1e67f000),
+        (0, 0x9e6703e0)
+      ]
+
+checkFPWords :: Bool
+checkFPWords =
+  let word (bits, expected) = case LowerMoves.constant (D 0) bits of
+        [op] -> case AEncode.encode op 0 of
+          Right n -> n == expected
+          _ -> False
+        _ -> False
+      expand imm =
+        let sign = shiftLInt (unsignedShiftRInt imm 7) 63
+            exponent = if andInt imm 64 == 0 then 1024 else 1020
+         in orInt sign (shiftLInt (exponent * 16 + andInt imm 63) 48)
+      roundTrip i =
+        if i == 256 then True else fpImm8 (expand i) == i && roundTrip (i + 1)
+      invalid op = rejects (AEncode.encode op 0)
+      fallback n = case L.reverse (LowerMoves.constant (D 7) n) of
+        AFMov (D 7) (X 8) : _ : _ -> True
+        _ -> False
+   in L.all word fpWords
+        && roundTrip 0
+        && L.all invalid [AFMovI (D 1) (0 - 1), AFMovI (D 2) 256, AFMovI (X 0) 0, AFMovI (D 32) 0]
+        && L.all fallback [shiftLInt 1 63, 1, doubleToBits 32.0, doubleToBits 0.0625, 0x3ff0000000000001]
+
+checkFPSpills :: Bool
+checkFPSpills =
+  let homes = LS.Sparse (IM.fromList [(0, LS.Spill 0), (1, LS.Spill 0), (2, LS.FP 2), (3, LS.GP 6), (4, LS.Spill 1)])
+      alloc = LS.Allocation homes 2 0 0
+      env = LowerMoves.Env Frame.LinuxAAPCS64 alloc (Frame.Frame [] 16 0 IM.empty 0 False LS.emptyFP) Nothing
+      run op = native env (M.shape op)
+      a = VFloat 0
+      b = VFloat 1
+      cmp = case run (AFCmp a b) of
+        Right [ALoad 64 (D 28) SP 0, AFCmp (D 28) (D 28)] -> True
+        _ -> False
+      mul = case run (AFMul (VFloat 2) a a) of
+        Right [ALoad 64 (D 28) SP 0, AFMul (D 2) (D 28) (D 28)] -> True
+        _ -> False
+      triple = case run (AMSub (VInt 3) (VInt 0) (VInt 4) (VInt 4)) of
+        Right [ALoad 64 (X 8) SP 0, ALoad 64 (X 9) SP 8, AMSub (X 6) (X 8) (X 9) (X 9)] -> True
+        _ -> False
+      banks = case run (AStore 64 a (VInt 1) 0) of
+        Right [ALoad 64 (D 28) SP 0, ALoad 64 (X 9) SP 0, AStore 64 (D 28) (X 9) 0] -> True
+        _ -> False
+      xenv = X86Moves.Env X64.ABISysV64 alloc (X86Frame.Frame X64.ABISysV64 [] 24 0 IM.empty 0 False LS.emptyFP) Nothing
+      x = X64.VFloat 0
+      y = X64.VFloat 2
+      f = X64.VE 3
+      self = case X86Lower.lowerFCmp xenv True f x x of
+        [X64.XLoad 64 (X64.XMM 15) _ 0, X64.XUcomisd (X64.XMM 15) (X64.XMM 15), X64.XSetCC X64.CNP (X64.E 6), X64.XMovZX8 (X64.E 6) (X64.E 6)] -> True
+        _ -> False
+      ordered = case X86Lower.lowerInst xenv (X86Machine.BranchFCmp True y x 1 2) of
+        Right [X64.XUcomisdM (X64.XMM 2) _ 0, X64.XJcc X64.CP 2, X64.XJcc X64.CE 1, X64.XJmp 2] -> True
+        _ -> False
+      lt = case X86Lower.lowerInst xenv (X86Machine.BranchFCmp False x y 1 2) of
+        Right [X64.XUcomisdM (X64.XMM 2) _ 0, X64.XJcc X64.CA 1, X64.XJmp 2] -> True
+        _ -> False
+      fold n =
+        let ranges = X86Alloc.Ranges (LS.Sparse (IM.singleton 3 (LS.Interval 0 1 False n 0))) (X86Alloc.Crossings IS.empty IS.empty IS.empty)
+         in X86Lower.foldTests ranges False [X86Machine.FCmp True f x y, X86Machine.BranchNZ f 1 2]
+      fused = case (fold 1, fold 2) of
+        ([X86Machine.BranchFCmp True _ _ 1 2], [X86Machine.FCmp True _ _ _, X86Machine.BranchNZ _ 1 2]) -> True
+        _ -> False
+      valid src edges =
+        let ret label = X86Machine.MachineBlock label [X86Machine.Return []] []
+            first = X86Machine.MachineBlock 0 [X86Machine.BranchFCmp True src y 1 2] edges
+            fn = X86Machine.MachineFunction "branch" False [(0, LF64), (2, LF64)] [] [first, ret 1, ret 2]
+            policy = X86Verify.StrictReturns (\_ -> Nothing)
+         in L.not (rejects (X86Verify.verifyMachine X64.ABISysV64 policy fn))
+   in cmp
+        && mul
+        && triple
+        && banks
+        && self
+        && ordered
+        && lt
+        && fused
+        && valid x [1, 2]
+        && L.not (valid x [2, 1])
+        && L.not (valid (X64.VInt 0) [1, 2])
+
+checkFPLiterals :: Bool
+checkFPLiterals =
+  let bits = 0x3f847ae147ae147b
+      op d n = LBin d LF64 LFAdd (LReg 0) (LBits n)
+      seg = [op 1 bits, op 2 bits, op 3 bits]
+      call = LCall [] (LSymbol "f") []
+      one body = [LowBlock 0 [] body (LRet [])]
+      count blocks armN xN =
+        let fn = LowFunction "constants" False [(0, LF64)] [] blocks
+            arm (M.MachineBlock _ code _) = L.length (L.filter (\inst -> case inst of M.Constant (VFloat _) _ -> True; _ -> False) code)
+            x64 (X86Machine.MachineBlock _ code _) = L.length (L.filter (\inst -> case inst of X86Machine.Constant (X64.VFloat _) _ -> True; _ -> False) code)
+         in case (Select.selectFunction fn, X86Select.selectFunction fn) of
+              (Right (M.MachineFunction _ _ _ bs), Right (X86Machine.MachineFunction _ _ _ _ xs)) ->
+                L.foldlStrict (\n b -> n + arm b) 0 bs == armN && L.foldlStrict (\n b -> n + x64 b) 0 xs == xN
+              _ -> False
+   in count (one seg) 1 1
+        && count (one [op 1 bits]) 1 1
+        && count (one [op 1 bits, call, op 2 bits]) 2 2
+        && count (one (L.append seg [call, op 4 bits, op 5 bits])) 2 2
+        && count [LowBlock 0 [] [op 1 bits] (LJump (LowEdge 1 [])), LowBlock 1 [] [op 2 bits] (LRet [])] 2 2
+        && count (one [op 1 0, op 2 0, op 3 (doubleToBits 1.0), op 4 (doubleToBits 1.0)]) 4 3
+
 checkIndexed :: IO ()
 checkIndexed = do
   let encoded op n = case AEncode.encode op 0 of
@@ -6062,6 +6224,9 @@ checkIndexed = do
 main :: IO ()
 main = do
   checkIndexed
+  if checkFPWords then ioReturn () else panic "FP immediate encoding"
+  if checkFPSpills then ioReturn () else panic "FP spill reuse or ordered branch"
+  if checkFPLiterals then ioReturn () else panic "FP constant live range"
   argc <- getArgCount
   targetArg <- if argc > 0 then getArg 0 else ioReturn ""
   if codegen6A2Checks && spillReuseChecks && largeArgStackCheck && abiOffsetChecks && tailChecks && indirectCheck && loopFrame && shrinkWrapChecks && prB3d2Checks && invalidMachine && longBranch && pairChecks && copyChecks && threadChecks && positionChecks
@@ -6074,9 +6239,9 @@ main = do
   checkTouchTableCountGuard
   checkFPPlans
   checkStackMapContracts
-  let funcs = L.append fixture IntegerMatrix.integerMatrix
+  let funcs = L.concat [fixture, fpFixture, IntegerMatrix.integerMatrix]
   if eqString targetArg "aarch64-unknown-linux-gnu"
-    then case L.bindEither (L.foldEither emitOneElf ELF.emptyObject funcs) (ELF.addFunction "testDPairs" Exported [AStpPre (D 8) (D 9) SP (0 - 32), AStp (D 8) (D 9) SP 16, ALdp (D 8) (D 9) SP 16, ALdpPost (D 8) (D 9) SP 32, ARet]) of
+    then case L.bindEither (L.bindEither (L.foldEither emitOneElf ELF.emptyObject funcs) (ELF.addFunction "testFPWords" Exported (L.append (L.concatMap (\(n, _) -> LowerMoves.constant (D 0) n) fpWords) [ARet]))) (ELF.addFunction "testDPairs" Exported [AStpPre (D 8) (D 9) SP (0 - 32), AStp (D 8) (D 9) SP 16, ALdp (D 8) (D 9) SP 16, ALdpPost (D 8) (D 9) SP 32, ARet]) of
       Left err -> panic err
       Right obj -> do
         result <- ELF.writeObject "generated.o" obj
@@ -6094,7 +6259,7 @@ main = do
               Right () -> ioReturn ()
         else
           if eqString targetArg "x86_64-pc-windows-gnu"
-            then case L.foldEither emitOneX86Coff COFF.emptyX86_64Object (L.append win64Fixture IntegerMatrix.integerMatrix) of
+            then case L.foldEither emitOneX86Coff COFF.emptyX86_64Object (L.concat [win64Fixture, fpFixture, IntegerMatrix.integerMatrix]) of
               Left err -> panic err
               Right obj -> do
                 result <- COFF.writeX86_64Object "generated.o" obj

@@ -618,24 +618,35 @@ lowerICmpImm env cond d a imm =
       Stack off ->
         L.concat [ca, [cmpImm xa imm, XSetCC cond (E 10), XMovZX8 (E 10) (E 10), XStore 64 r10 rsp off]]
 
--- Ordered F64 comparisons (NaN yields False):
--- LFOEq (isEq=True):  ucomisd a, b; sete r10b; setnp r11b; and r10d, r11d; movzx r10d, r10b
--- LFOLt (isEq=False): ucomisd b, a; seta r10b; movzx r10d, r10b
-lowerFCmp :: Env -> Bool -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
-lowerFCmp env@(Env cc _ _ _) isEq d a b =
-  let fpScratch = scratchFP cc
-      (lhs, rhs) = if isEq then (a, b) else (b, a)
-      (loadL, xl) = case place env lhs of
+-- UCOMISD sets ZF, PF and CF on unordered inputs. Reversing a < b
+-- makes JA sufficient. Only general equality needs a second condition.
+fCmpFlags :: Env -> Bool -> X64Reg -> X64Reg -> (Cond, [X64Inst])
+fCmpFlags env@(Env cc _ _ _) isEq a b =
+  let (lhs, rhs) = if isEq then (place env a, place env b) else (place env b, place env a)
+      (loadL, xl) = case lhs of
         Register rl -> ([], rl)
-        Stack offL -> ([XLoad 64 fpScratch rsp offL], fpScratch)
-      cmpOp = case place env rhs of
-        Register rr -> XUcomisd xl rr
-        Stack offR -> XUcomisdM xl rsp offR
-      extract =
-        if isEq
-          then [XSetCC CE (E 10), XSetCC CNP (E 11), XAnd (E 10) (E 11), XMovZX8 (E 10) (E 10)]
-          else [XSetCC CA (E 10), XMovZX8 (E 10) (E 10)]
-   in L.concat [loadL, [cmpOp], extract, storeGP env d (E 10)]
+        Stack off -> let tmp = scratchFP cc in ([XLoad 64 tmp rsp off], tmp)
+      self = same lhs rhs
+      cmp =
+        if self
+          then XUcomisd xl xl
+          else case rhs of
+            Register rr -> XUcomisd xl rr
+            Stack off -> XUcomisdM xl rsp off
+   in (if isEq then if self then CNP else CE else CA, L.append loadL [cmp])
+
+lowerFCmp :: Env -> Bool -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
+lowerFCmp env isEq d a b =
+  let (ed, store) = case place env d of
+        Register pd -> (E (regIndex pd), [])
+        Stack off -> (E 10, [XStore 64 r10 rsp off])
+      tmp = if regIndex ed == 11 then E 10 else E 11
+   in case fCmpFlags env isEq a b of
+        (cond, cmp) ->
+          let ordered = case cond of
+                CE -> [XSetCC CNP tmp, XAnd ed tmp]
+                _ -> []
+           in L.concat [cmp, [XSetCC cond ed], ordered, [XMovZX8 ed ed], store]
 
 -- Branchless conditional select for both GP and FP (using pure SSE2 + R10/R11).
 -- MOV / MOVQ / XLoad / CMOV all preserve RFLAGS from testOps.
@@ -872,6 +883,9 @@ lowerInst env@(Env _ _ frame _) inst = case inst of
     Reload xp cp -> Right (L.append cp [XTest xp xp, XJcc CNE yes, XJmp no])
   BranchOverflow op d a b yes no -> Right (lowerBranchOverflow env op d a b yes no)
   BranchOverflowImm op d a imm yes no -> Right (lowerBranchOverflowImm env op d a imm yes no)
+  BranchFCmp eq a b yes no -> case fCmpFlags env eq a b of
+    (CE, cmp) -> Right (L.append cmp [XJcc CP no, XJcc CE yes, XJmp no])
+    (cond, cmp) -> Right (L.append cmp [XJcc cond yes, XJmp no])
   BranchCmp cond a b yes no -> case lowerCmpPair env cond a b of
     (cond', cmpOps) -> Right (L.append cmpOps [XJcc cond' yes, XJmp no])
   BranchCmpImm cond a imm yes no -> case reloadGP env 0 a of
@@ -1117,6 +1131,10 @@ foldTests live hasDeferred code = L.reverse (go [] code)
         if sole live f p
           then BranchOverflowImm op d a imm yes no : acc
           else BranchNZ p yes no : OverflowImm op d f a imm : acc
+      [FCmp eq d a b, BranchNZ p yes no] ->
+        if sole live d p
+          then BranchFCmp eq a b yes no : acc
+          else BranchNZ p yes no : FCmp eq d a b : acc
       [ICmp cond d a b, BranchNZ p yes no] ->
         if sole live d p
           then BranchCmp cond a b yes no : acc
@@ -1592,6 +1610,7 @@ x64IsControlInst inst = case inst of
   BranchOverflow _ _ _ _ _ _ -> True
   BranchOverflowImm _ _ _ _ _ _ -> True
   BranchCmp _ _ _ _ _ -> True
+  BranchFCmp _ _ _ _ _ -> True
   BranchCmpImm _ _ _ _ _ -> True
   BranchTestImm _ _ _ _ _ -> True
   JumpIfEq _ _ _ -> True
@@ -1637,6 +1656,7 @@ x64AddDefs acc inst = case inst of
   BranchOverflow _ d _ _ _ _ -> x64AddDefReg acc d
   BranchOverflowImm _ d _ _ _ _ -> x64AddDefReg acc d
   BranchCmp _ _ _ _ _ -> acc
+  BranchFCmp _ _ _ _ _ -> acc
   BranchCmpImm _ _ _ _ _ -> acc
   BranchTestImm _ _ _ _ _ -> acc
   JumpIfEq _ _ _ -> acc

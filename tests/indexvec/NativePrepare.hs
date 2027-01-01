@@ -1465,7 +1465,7 @@ checkUpdate left mul arithmetic fn = do
   -- SSE2 folds it as d op stack[x]. On specialized mlf.force.deferred, the
   -- cold-call FP saver keeps x in a register on the hot path and saves/reloads
   -- it only around the out-of-line cold call, emitting register-register x op d
-  -- (dual-NaN payload selection is unspecified per docs/reference.md:1402-1405).
+  -- (dual-NaN payload selection is unspecified per IEEE-754-2008 §6.2.3 / tests/ncg-object/instructions.c:82).
   forM_ [(X64Phys.ABISysV64, 7, 0), (X64Phys.ABIWin64, 1, 32)] $ \(abi, env, slot) ->
     forM_ [("mlf.force", NCG.helperInput fn), ("mlf.force.deferred", NCG.specializedInput (Specialize.specialize fn))] $ \(forceName, input) -> do
       stream <- X64Fixup.stream <$> checked (X64Lower.lowerInput abi (X64Verify.StrictReturns (const T.Nothing)) input)

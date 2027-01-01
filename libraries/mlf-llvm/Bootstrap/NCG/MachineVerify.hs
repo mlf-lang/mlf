@@ -155,6 +155,7 @@ checkShapeWith policy returns (State ready ended targets) inst form =
                   Layout.Conditional l _ _ -> edge l False
                   Layout.Ordinary -> case i of
                     ABrk _ -> finish
+                    AFMovI d n -> if floating d && n >= 0 && n < 256 then next else Invalid "invalid FMOV immediate"
                     _ -> next
               Call result fn args ->
                 if L.not (callResults result)

@@ -120,6 +120,7 @@ instruction i = case i of
   AStp a b c d -> seq (reg a) (seq (reg b) (seq (reg c) (seq d ())))
   ALdpPost a b c d -> seq (reg a) (seq (reg b) (seq (reg c) (seq d ())))
   AStpPre a b c d -> seq (reg a) (seq (reg b) (seq (reg c) (seq d ())))
+  AFMovI a n -> seq (reg a) (seq n ())
   AFMov a b -> seq (reg a) (seq (reg b) ())
   AFAdd a b c -> seq (reg a) (seq (reg b) (seq (reg c) ()))
   AFSub a b c -> seq (reg a) (seq (reg b) (seq (reg c) ()))

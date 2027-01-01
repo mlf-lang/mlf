@@ -83,6 +83,7 @@ data MachineInst
   | BranchOverflow OverflowOp X64Reg X64Reg X64Reg Int Int
   | BranchOverflowImm OverflowOp X64Reg X64Reg Int Int Int
   | BranchCmp Cond X64Reg X64Reg Int Int
+  | BranchFCmp Bool X64Reg X64Reg Int Int
   | BranchCmpImm Cond X64Reg Int Int Int
   | BranchTestImm Cond X64Reg Int Int Int
   | JumpIfEq X64Reg X64Reg Int
@@ -201,6 +202,7 @@ operands inst = case inst of
   BranchOverflow _ d a b _ _ -> ([a, b], [d])
   BranchOverflowImm _ d a _ _ _ -> ([a], [d])
   BranchCmp _ a b _ _ -> ([a, b], [])
+  BranchFCmp _ a b _ _ -> ([a, b], [])
   BranchCmpImm _ a _ _ _ -> ([a], [])
   BranchTestImm _ a _ _ _ -> ([a], [])
   JumpIfEq a b _ -> ([a, b], [])

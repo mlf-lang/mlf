@@ -657,6 +657,10 @@ checkShortBranches =
       -- The outer jump spans 128 bytes in the wide layout. Its final
       -- displacement of 124 still uses rel32 after the inner Jcc shrinks.
       nested = encode (XJmp 9 : XJcc CE (0 - 1) : XLabel (0 - 1) : L.append (L.replicate 122 XNop) [XLabel 9, XRet])
+      -- The first JP must still skip the true result when JE inverts.
+      ordered a b =
+        let code = Layout.fallthrough [XJcc CP 2, XJcc CE 1, XJmp 2, XLabel a, XRet, XLabel b, XRet]
+         in bytesToHex (F.codeToBytes (encode code))
       mixed = encode [XLabel 0, XJcc CNE 2, XCallSym "via", XJmp 0, XLabel 1, XLabel 2, XJmpSym "end"]
       relocations = case mixed of
         F.Code 14 _ (F.Fixup 10 tailName F.RelPC32 (F.Fixup 3 callName F.RelPC32 F.NoFixups)) -> eqString tailName "end" && eqString callName "via"
@@ -670,6 +674,11 @@ checkShortBranches =
         && eqString (backward (XJcc CE 1) 126) "7480"
         && eqString (backward (XJcc CE 1) 127) "0f847bffffff"
         && eqString (bytesToHex (L.take 7 (F.codeToBytes nested))) "e97c0000007400"
+        && eqString (ordered 1 2) "7a037501c3c3"
+        && eqString (ordered 2 1) "7a027401c3c3"
+        && eqString (forward (XJcc CP 1) 128 6) "0f8a80000000"
+        && eqString (backward (XJcc CNP 1) 126) "7b80"
+        && isLeft (F.encodeFunction F.emptyCode [XJcc CP 2, XJcc CE 1, XJmp 1, XLabel 1, XRet])
         && eqString (bytesToHex (F.codeToBytes mixed)) "7507e800000000ebf7e900000000"
         && relocations
 

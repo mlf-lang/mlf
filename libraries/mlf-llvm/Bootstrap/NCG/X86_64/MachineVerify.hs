@@ -311,6 +311,7 @@ instruction policy returns st@(State ended inSwitch pendingTmp switchDefs target
                   else Invalid "invalid BranchOverflowImm operands"
               )
           BranchCmp _ a b yes no -> checkNotSwitch (if sameVGP a b then twoEdges yes no else Invalid "invalid BranchCmp")
+          BranchFCmp _ a b yes no -> checkNotSwitch (if isVFP a && isVFP b then twoEdges yes no else Invalid "invalid BranchFCmp")
           BranchCmpImm _ a imm yes no ->
             checkNotSwitch
               ( if isVGP a && (if isVInt a then fitsImm32 imm else imm >= (0 - 2147483648) && imm <= 4294967295)
