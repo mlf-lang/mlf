@@ -18,6 +18,7 @@ import qualified Bootstrap.LLVM.Codegen as CG
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Demand as D
+import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
@@ -691,11 +692,14 @@ scheduleArgs ctx scope order args =
   schedule order (L.map (evaluate ctx scope) args) (L.map (delay ctx scope) args)
 
 workerArgs :: Context -> Scope -> A.WorkerFunction -> [IR.CoreExpr] -> Build Supply [LowValue]
-workerArgs ctx scope f args =
+workerArgs = workerArgsWith False
+
+workerArgsWith :: Bool -> Context -> Scope -> A.WorkerFunction -> [IR.CoreExpr] -> Build Supply [LowValue]
+workerArgsWith eager ctx scope f args =
   let caps = A.captures f
       strict = L.append (L.map (lookupForced ctx scope) caps) (L.map (evaluate ctx scope) args)
       lazy = L.append (L.map (argument ctx scope) caps) (L.map (delay ctx scope) args)
-   in schedule (W.order f) strict lazy
+   in schedule (W.order f) strict (if eager then strict else lazy)
 
 initialize :: Context -> Scope -> String -> [(Int, Int)] -> [IR.CoreExpr] -> Build Supply LowValue
 initialize ctx scope prefix fallbacks args = do
@@ -1838,6 +1842,181 @@ directIO ctx = Core.isDirectIOActionWith (ioModes ctx)
 ioSymbol :: XName -> String
 ioSymbol n = "mlf.io.worker." ++ showInt (nameId n)
 
+readyIOSymbol :: XName -> String
+readyIOSymbol n = "mlf.io.ready." ++ showInt (nameId n)
+
+-- Restrict duplication to table operations, byte-array pipelines or a
+-- byte read feeding a worker directly. A single-buffer fold can otherwise
+-- pass a chain of suspended accumulators into the next worker. Count
+-- distinct array operands in the erased syntax: ordinary binder
+-- representations need not survive in the checked object cache key.
+readyIO :: Context -> Core.DirectIOMode -> A.WorkerFunction -> Bool
+readyIO (Context _ _ _ _ _ entry _ _) mode f = case (entry, mode) of
+  (FusedEntry _, Core.DirectIOVal) ->
+    let names = L.append (A.captures f) (A.parameters f)
+        count = L.length names
+        body = A.functionBody f
+        arrays = [PReadByteArray, PWriteByteArray, PReadDoubleArray, PWriteDoubleArray, PReadIntArray, PWriteIntArray]
+        -- A byte stage may hand off the buffers without indexing them
+        -- itself. Look for two named actions sequenced by a bind.
+        pipeline first pending = case pending of
+          [] -> False
+          IR.CApp (IR.CPrim p) (IR.CVar n) : rest ->
+            if L.elem Prim.eqPrimitive p arrays
+              then case first of
+                Nothing -> pipeline (Just n) rest
+                Just a -> if nameId a == nameId n then pipeline first rest else True
+              else pipeline first rest
+          IR.CApp (IR.CApp (IR.CPrim PIOBind) act) (IR.CLam _ _ next) : rest -> case (IR.applications act, IR.applications next) of
+            ((IR.CVar _, _ : _), (IR.CVar _, _ : _)) -> True
+            _ -> pipeline first (act : next : rest)
+          term : rest -> pipeline first (L.append (IR.subterms term) rest)
+        staged = pipeline Nothing [body]
+        traffic term = case term of
+          IR.CLet _ _ _ rest -> traffic rest
+          IR.CCase _ _ _ alts -> L.any (\(IR.CoreAlt _ rhs) -> traffic rhs) alts
+          _ -> case IR.applications term of
+            (IR.CPrim PIOBind, [act, IR.CLam _ _ rest]) -> case (IR.applications act, IR.applications rest) of
+              ((IR.CPrim PReadByteArray, _), (IR.CVar _, _ : _)) -> True
+              _ -> traffic act || traffic rest
+            (IR.CPrim PIfThenElse, [_, yes, no]) -> traffic yes || traffic no
+            (IR.CPrim PSeq, [_, rest]) -> traffic rest
+            (IR.CPrim PReadByteArray, _) -> staged
+            (IR.CPrim PWriteByteArray, _) -> staged
+            (IR.CPrim PNewIntTable, _) -> True
+            (IR.CPrim PReadIntTable, _) -> True
+            (IR.CPrim PWriteIntTable, _) -> True
+            _ -> False
+     in count
+          <= 16
+          && L.length (W.order f)
+          < count
+          && Core.remainingCoreSize 512 body
+          >= 0
+          && traffic body
+  _ -> False
+
+-- A successful peek yields the canonical handle, possibly through an
+-- indirection. Test it before any other call. On a miss use the original
+-- arguments, with precisely the original demand prefix.
+guardIO :: String -> [Int] -> [LowValue] -> Build Supply () -> Build Supply ()
+guardIO target order values fallback = do
+  slow <- label
+  let strict = IS.fromList order
+      check (i, value) =
+        if IS.member i strict
+          then result value
+          else do
+            v <- runtime "mlf_peek" [value]
+            bits <- cast LGc LI64 v
+            ok <- compareValue LI64 LNe bits (LImm 0)
+            yes <- label
+            branch ok yes slow
+            begin yes []
+            result v
+  actual <- L.mapM check (L.zip (L.range 0 (L.length values - 1)) values)
+  invoke Return target actual
+  begin slow []
+  fallback
+
+-- Copy only complete words, then the remaining bytes. Neither loop calls
+-- out or advances a pointer across a safepoint. All four native targets
+-- allow unaligned scalar loads/stores in ordinary byte array memory.
+copyChunk :: LowType -> Int -> LowValue -> LowValue -> LowValue -> LowValue -> Build Supply LowValue
+copyChunk ty width src dst count start = do
+  loop <- label
+  body <- label
+  done <- label
+  pos <- fresh
+  jump loop [start]
+  begin loop [(pos, LI64)]
+  let i = LReg pos
+  left <- binary LI64 LSub count i
+  enough <- compareValue LI64 LUGe left (LImm width)
+  branch enough body done
+  begin body []
+  from <- binary LPtr LAdd src i
+  x <- load ty from 0
+  to <- binary LPtr LAdd dst i
+  emit (LStore ty x to 0)
+  next <- binary LI64 LAdd i (LImm width)
+  jump loop [next]
+  begin done []
+  result i
+
+-- The kernel matcher checks references but raw Core can reuse a binder
+-- id. A callback must not change the meaning of an address or back edge.
+canCopyBytes :: XName -> A.WorkerFunction -> Bool
+canCopyBytes self f = case K.byteCopy self f of
+  Nothing -> False
+  Just params -> case IR.applications (A.functionBody f) of
+    (IR.CPrim PIfThenElse, [_, step, _]) -> case IR.applications step of
+      (IR.CPrim PIOBind, [_, IR.CLam cell _ rest]) -> case IR.applications rest of
+        (IR.CPrim PIOBind, [_, IR.CLam done _ _]) -> CG.distinctNames (self : cell : done : params)
+        _ -> False
+      _ -> False
+    _ -> False
+
+-- Forward iteration through overlapping cells can repeat a prefix. It
+-- is neither memmove nor a word copy. Leave it and all exceptional paths
+-- to the scalar body. Only original backing bases may cross a call.
+copyBytes :: [LowValue] -> Build Supply () -> Build Supply ()
+copyBytes values scalar = case values of
+  [source, dest, end, offset, index] -> do
+    slow <- label
+    let require test = do
+          yes <- label
+          branch test yes slow
+          begin yes []
+        small bits = define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+        untag bits = binary LI64 LAShr bits (LImm 1)
+    nb <- cast LGc LI64 end
+    ob <- cast LGc LI64 offset
+    ib <- cast LGc LI64 index
+    s1 <- small nb
+    s2 <- small ob
+    s3 <- small ib
+    both <- binary LI1 LAnd s1 s2
+    binary LI1 LAnd both s3 >>= require
+    n <- untag nb
+    o <- untag ob
+    i <- untag ib
+    srcLen <- load LI64 source 0
+    dstLen <- load LI64 dest 0
+    src <- load LPtr source 8
+    dst <- load LPtr dest 8
+    nonnegative <- compareValue LI64 LSGe i (LImm 0)
+    ordered <- compareValue LI64 LSGe n i
+    fits <- compareValue LI64 LULe n srcLen
+    validOffset <- compareValue LI64 LULe o dstLen
+    space <- binary LI64 LSub dstLen o
+    validDest <- compareValue LI64 LULe n space
+    count <- binary LI64 LSub n i
+    separate <- compareValue LPtr LNe src dst
+    same <- compareValue LI64 LEq o (LImm 0)
+    disjoint <- compareValue LI64 LUGe o count
+    eitherSafe <- binary LI1 LOr separate same
+    safe <- binary LI1 LOr eitherSafe disjoint
+    L.foldM (binary LI1 LAnd) safe [nonnegative, ordered, fits, validOffset, validDest] >>= require
+    first <- compareValue LI64 LEq i (LImm 0)
+    bases <- binary LI1 LAnd first same
+    bulk <- label
+    partial <- label
+    branch bases bulk partial
+    begin bulk []
+    _ <- runtime "memmove" [dst, src, count]
+    finish Return (LImm 12)
+    begin partial []
+    start <- binary LI64 LAdd o i
+    from <- binary LPtr LAdd src i
+    to <- binary LPtr LAdd dst start
+    tailStart <- copyChunk LI64 8 from to count (LImm 0)
+    _ <- copyChunk LI8 1 from to count tailStart
+    finish Return (LImm 12)
+    begin slow []
+    scalar
+  _ -> failure "invalid byte copy arity"
+
 -- Generate an executing entry on demand. Its signature is identical to
 -- that of the ordinary worker, but only explicitly executing callers can
 -- use it. Other callers still receive a reusable action descriptor.
@@ -1851,9 +2030,30 @@ callIO ctx@(Context _ _ _ _ _ entry _ _) scope next n f mode args = do
           FusedEntry _ -> DirectWorker
           _ -> DirectResult Return
         Core.DirectIOAct -> IOAction (Just count) Return
+      targetReady = readyIOSymbol n
+      order = W.order f
+      slots = L.range 0 (count - 1)
+      eligible = readyIO ctx mode f
+      body forced values = lower ctx (localScope names values forced) dest (A.functionBody f)
       enter values =
-        lower ctx (localScope names values (W.order f)) dest (A.functionBody f)
-      job = Job target (L.replicate count LGc) enter
+        let original = body order values
+         in if eligible then guardIO targetReady order values original else original
+      enterReady values =
+        let original = body slots values
+         in if canCopyBytes n f then copyBytes values original else original
+      enqueueIO symbol build = shareEntry symbol (Job symbol (L.replicate count LGc) build) []
+      -- schedule still evaluates the strict arguments first in entry
+      -- order. The remaining arguments cannot raise or perform effects.
+      strict = IS.fromList order
+      proven (i, arg) =
+        IS.member i strict || case arg of
+          IR.CLam _ _ _ -> True
+          IR.CPrim _ -> True
+          _ -> totalValue ctx scope arg
+      eager =
+        eligible
+          && L.all (ready ctx scope) (A.captures f)
+          && L.all proven (L.zip (L.range (L.length (A.captures f)) (count - 1)) args)
   case next of
     -- Only a fully proven recurrence can supply this destination. Retain
     -- the original boxed argument producers and demand order, then finish
@@ -1868,9 +2068,10 @@ callIO ctx@(Context _ _ _ _ _ entry _ _) scope next n f mode args = do
           L.mapM readySlot (L.zip reps vs) >>= jump header
         else failure "invalid boxed loop edge"
     _ -> do
-      shareEntry target job []
-      values <- workerArgs ctx scope f args
-      invoke next target values
+      if eligible then enqueueIO targetReady enterReady else result ()
+      if eager then result () else enqueueIO target enter
+      values <- workerArgsWith eager ctx scope f args
+      invoke next (if eager then targetReady else target) values
 
 -- One private entry per closed, saturated IO loop. The call into it is
 -- always non-tail. Its self edges use block arguments, so even a loop with
@@ -2410,6 +2611,38 @@ localDoubleRead ctx@(Context _ excluded _ _ _ _ _ (UnitInfo roots _ _ _ _ _ _)) 
               _ -> clear term
    in local name && Core.remainingCoreSize 512 body >= 0 && go (IS.singleton (nameId name)) executing body
 
+-- Only repeat variables or literal keys. The read binder must not
+-- rebind either operand, and the increment must not need the snapshot
+-- (even via an implicit worker capture). The runtime add takes evaluated
+-- handles and returns the immutable value from before the write.
+tableUpdate :: Context -> XName -> IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr -> Maybe (IR.CoreExpr, XName, IR.CoreExpr)
+tableUpdate ctx old table key body =
+  let same a b = case (a, b) of
+        (IR.CVar x, IR.CVar y) -> IR.eqXName x y && L.not (IR.eqXName x old)
+        (IR.CInt x, IR.CInt y) -> x == y
+        _ -> False
+      snapshot arg = case arg of
+        IR.CVar n -> IR.eqXName n old
+        _ -> False
+   in case IR.applications body of
+        (IR.CPrim PIOBind, [write, IR.CLam done _ rest]) -> case IR.applications write of
+          (IR.CPrim PWriteIntTable, [dest, index, value]) ->
+            if same table dest && same key index
+              then case IR.applications value of
+                (IR.CPrim PAddInt, [a, b]) ->
+                  let delta = if snapshot a then b else a
+                   in if (snapshot a || snapshot b)
+                        && Core.remainingCoreSize 128 delta
+                        >= 0
+                        && L.not (IS.member (nameId old) (Core.freeCoreIds IS.empty IS.empty delta))
+                        && L.not (L.any (IR.eqXName old) (captureNames ctx delta))
+                        then Just (delta, done, rest)
+                        else Nothing
+                _ -> Nothing
+              else Nothing
+          _ -> Nothing
+        _ -> Nothing
+
 -- A direct IO operation takes place on invocation of the continuation,
 -- never while creating the enclosing action. A continuation may hand a
 -- subsequent action back to the runtime loop for handlers and blocking IO.
@@ -2426,6 +2659,15 @@ stepIO ctx scope width next wantValue term =
                     v <- valueIn DirectResult ctx scope act
                     lower ctx (addLocal scope x v (CG.ioActionProducesWhnf act)) following body
                in case act of
+                    IR.CApp (IR.CApp (IR.CPrim PReadIntTable) table) key ->
+                      case if wantValue then tableUpdate ctx x table key body else Nothing of
+                        Just (delta, done, rest) -> do
+                          tv <- evaluate ctx scope table
+                          kv <- evaluate ctx scope key
+                          dv <- evaluate ctx scope delta
+                          old <- runtime "mlf_add_int_table" [tv, kv, dv]
+                          lower ctx (addLocal (addLocal scope x old True) done (LImm 12) True) following rest
+                        Nothing -> boxedRead
                     IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) a) i ->
                       if localDoubleRead ctx wantValue x body
                         then do
@@ -3504,7 +3746,12 @@ declarationsWithPromoted promoted ctx@(Context fs _ _ _ (NativeBindings _ factor
                   then M.insert compareString (W.peSymbol priv) (R.Signature (W.peArgTypes priv) (W.peRetTypes priv)) ordinary
                   else ordinary
               Nothing -> ordinary
-            ioEntry = if IM.member (nameId n) modes then M.insert compareString (ioSymbol n) (R.Signature args [LGc]) withPrivate else withPrivate
+            ioEntry = case IM.lookup (nameId n) modes of
+              Just (_, mode) ->
+                let add name = M.insert compareString name (R.Signature args [LGc])
+                    base = add (ioSymbol n) withPrivate
+                 in if readyIO ctx mode f then add (readyIOSymbol n) base else base
+              Nothing -> withPrivate
             loopEntry = case (entry, IM.lookup (nameId n) modes) of
               (FusedEntry _, Just (_, Core.DirectIOVal)) ->
                 let reps = loopReps ctx f
