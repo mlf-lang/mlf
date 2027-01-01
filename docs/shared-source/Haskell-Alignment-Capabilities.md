@@ -47,9 +47,13 @@ escapes currently reject surrogate code points: full Haskell `[Char]` literal
 parity requires a codepoint-preserving source path rather than a forced opaque
 text intermediate, and is not claimed by this checkpoint.
 
-The shared source parser also retains its existing adjacent-signature subset:
-nonadjacent signatures fail closed rather than silently attaching to another
-binding. Ordinary GHC accepts more declaration orders.
+Both source profiles associate signatures by name throughout a declaration
+group. A signature can name several bindings, including class methods.
+Equations for one function must still be contiguous. An intervening class,
+data or fixity declaration ends the run of equations. Both profiles also
+accept empty class and instance declarations without `where`, negative
+integer patterns in full pattern positions, and bounded `Int` ranges.
+Instance method signatures still require the MLF source profile.
 
 ## Qualification scope
 
