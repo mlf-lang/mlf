@@ -130,6 +130,7 @@ run = do
   callbackCache
   doublePrimitives
   doubleArrayWorkers
+  doubleTailWorkers
   let int = T.XCon "Int" []
       unit = T.XCon "()" []
       ioUnit = T.XCon "IO" [unit]
@@ -670,7 +671,7 @@ doubleArrayWorkers = do
       start = bind readAt x IR.RepDouble
       copy = start (write 1 (var x))
       context rep =
-        let reps = IM.fromList [(2, rep), (3, IR.RepDouble), (4, IR.RepDouble)]
+        let reps = IM.fromList [(2, rep), (3, IR.RepDouble), (4, IR.RepDouble), (6, IR.RepDouble)]
             info = Closure.UnitInfo IM.empty (A.letBodyDemands M.empty) M.empty IM.empty IM.empty M.empty reps
          in Closure.Context M.empty IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
       scope vs = Closure.localScope [a] vs [0]
@@ -679,17 +680,9 @@ doubleArrayWorkers = do
         T.Just _ -> True
         T.Nothing -> False
       lower e = checked (Closure.entryFunction "copy" False [LGc] [LGc] (\vs -> Lower.lower ctx (scope vs) Lower.DirectWorker e) Closure.initial)
-      bounds i ix test ops = case ops of
-        [LLoad len LI64 (LReg 0) 0, LUnary bits LI64 (LBitcast LGc) (LImm literal), LBin k LI64 LAShr (LReg bits1) (LImm 1), LUnary small LI1 (LTrunc LI64) (LReg bits2), LCmp ok LI64 LULt (LReg k1) (LReg len1), LBin both LI1 LAnd (LReg small1) (LReg ok1)] ->
-          [literal, k, k1, len1, bits1, bits2, small1, ok1, both] == [2 * i + 1, ix, ix, len, bits, bits, small, ok, test]
-        _ -> False
-      cell ix addr ops = case ops of
-        [LLoad ptr LPtr (LReg 0) 8, LBin off LI64 LShl (LReg k) (LImm 3), LBin dest LPtr LAdd (LReg ptr1) (LReg off1)] ->
-          [k, dest, ptr1, off1] == [ix, addr, ptr, off]
-        _ -> False
-      trap label block = case block of
-        LowBlock l [] [LCall [] (LSymbol f) []] LTrap -> l == label && H.unpack f == "mlf_bounds_failure"
-        _ -> False
+      bounds = arrayBounds 0
+      cell = arrayCell 0
+      trap = arrayTrap
       store d ix ops = case splitAt 3 ops of
         (ptr, [LStore LF64 (LReg value) (LReg addr) 0]) -> value == d && cell ix addr ptr
         _ -> False
@@ -725,30 +718,102 @@ doubleArrayWorkers = do
   let shared = IR.CLet y IR.RepDouble (op T.PSqrtDouble [var x])
       first = IR.CLet z IR.RepDouble (op T.PSubDouble [var y, IR.CDouble (-0.0)]) (write 1 (var z))
       twice = start (shared (bind first u IR.RepPtr (write 2 (var y))))
-  (LowFunction _ _ _ _ both, _) <- lower twice
-  -- The only guarded successor with these two stores is the fast arm.
-  case reverse both of
-    LowBlock lastOk [] final (LRet [LImm 12]) : err2
-      : LowBlock firstOk [] (LUnary root LF64 LFSqrt (LReg source) : LBin next LF64 LFSub (LReg left) (LBits zero) : ops) (LBranch (LReg c2) (LowEdge ok2 []) (LowEdge bad2 []))
-      : err1
-      : LowBlock fast [] initial (LBranch (LReg c1) (LowEdge ok1 []) (LowEdge bad1 []))
-      : _ -> do
-        let (saved, second) = splitAt 4 ops
-        assert "shared let runs once, after its first bounds check, preserving negative zero" $
-          firstOk == ok1
-            && lastOk == ok2
-            && trap bad1 err1
-            && trap bad2 err2
-            && left == root
-            && zero == P.doubleToBits (-0.0)
-            && or
-              [ guard == fast && v == source
-              | LowBlock _ _ xs (LBranch _ (LowEdge guard []) _) <- both,
-                LCmp _ LF64 LFOEq (LReg v) _ <- xs
-              ]
-            && or [bounds 1 k c1 initial && store next k saved | LBin k LI64 LAShr _ _ <- initial]
-            && or [bounds 2 k c2 second && store root k final | LBin k LI64 LAShr _ _ <- second]
-    _ -> fail "unexpected shared Double array control flow"
+      q = T.XName 6 "second"
+      readAgain = bind (op T.PReadDoubleArray [var a, IR.CInt 3]) q IR.RepDouble
+      mixed = start (shared (readAgain (bind (write 1 (op T.PAddDouble [var y, var q])) u IR.RepPtr (write 2 (var y)))))
+      sig s = case runtimeSignature s of
+        T.Nothing -> NativeHelpers.helperSignature s
+        answer -> answer
+      verify = checked . verifyLow sig
+      checkBounds i c xs = case [k | LBin k LI64 LAShr _ _ <- xs, bounds i k c xs] of
+        [k] -> pure k
+        _ -> fail "unexpected checked index"
+      readCell k xs = case splitAt 3 xs of
+        (ptr, LLoad v LF64 (LReg addr) 0 : LCmp ok LF64 LFOEq (LReg l) (LReg h) : more)
+          | cell k addr ptr && l == v && h == v -> pure (v, ok, more)
+        _ -> fail "expected one read followed by its ordered self-test"
+      box raw inst = case inst of
+        LCall [(r, LGc)] (LSymbol f) [(LF64, LReg d)] | d == raw && H.unpack f == "mlf_double" -> pure r
+        _ -> fail "expected box of the original read"
+      thunk value inst = case inst of
+        LCall [(r, LGc)] (LSymbol f) [(LPtr, LSymbol _), (LGc, LReg v)] | v == value && H.unpack f == "mlf.allocate.thunk.fill.1" -> pure r
+        _ -> fail "expected shared deferred value"
+      forced expected xs = case xs of
+        LCall [(r, LGc)] (LSymbol f) [(LGc, LReg t)] : LLoad d LF64 (LReg v) 0 : rest
+          | t == expected && r == v && H.unpack f == "mlf.force" -> pure (d, rest)
+        _ -> fail "expected force and unbox after the bounds check"
+  forM_ [(False, twice), (True, mixed)] $ \(two, term) -> do
+    (rawFn@(LowFunction _ _ _ _ allBlocks), _) <- lower term
+    verify rawFn
+    checkHelperPaths verify rawFn
+    (x0, q0, fast, slow, rest) <- case allBlocks of
+      LowBlock 0 [] rs (LBranch (LReg rc) (LowEdge r []) (LowEdge re [])) : rt
+        : LowBlock r1 [] xs (LBranch (LReg c) (LowEdge t []) (LowEdge e []))
+        : more -> do
+          assert "first read or trap" (r == r1 && trap re rt)
+          k <- checkBounds 0 rc rs
+          (v, ok, after) <- readCell k xs
+          if two
+            then case more of
+              err : LowBlock j [] ys (LBranch (LReg cond) (LowEdge yes []) (LowEdge no [])) : tailBlocks -> do
+                assert "second read or trap" (j == t && trap e err)
+                ix <- checkBounds 3 c after
+                (w, ordered, ops) <- readCell ix ys
+                case ops of
+                  [LBin both LI1 LAnd (LReg l) (LReg h)] | (both, l, h) == (cond, ok, ordered) -> pure (v, Just w, yes, no, tailBlocks)
+                  _ -> fail "branch must consume the conjunction of both ordered self-tests"
+              _ -> fail "missing second read"
+            else do
+              assert "branch on exactly the ordered self-test" (null after && c == ok)
+              pure (v, Nothing, t, e, more)
+      _ -> fail "unexpected read prefix"
+    case rest of
+      [ LowBlock s [] (b0 : b1 : b2 : bs) (LBranch (LReg bc) (LowEdge w []) (LowEdge be [])),
+        bt,
+        LowBlock w1 [] boxed1 (LJump (LowEdge done [LImm 12])),
+        LowBlock done1 [(_, LGc)] bs2 (LBranch (LReg bc2) (LowEdge w2 []) (LowEdge be2 [])),
+        bt2,
+        LowBlock w3 [] boxed2 (LRet [LImm 12]),
+        LowBlock f [] fs (LBranch (LReg fc) (LowEdge p []) (LowEdge fe [])),
+        ft,
+        LowBlock p1 [] (LUnary root LF64 LFSqrt (LReg source) : calc : ops) (LBranch (LReg fc2) (LowEdge p2 []) (LowEdge fe2 [])),
+        ft2,
+        LowBlock p3 [] final (LRet [LImm 12])
+        ] -> do
+          assert "both write paths and every failure edge reachable from the guard" $
+            [s, w1, done1, w3, f, p1, p3] == [slow, w, done, w2, fast, p, p2] && trap be bt && trap be2 bt2 && trap fe ft && trap fe2 ft2
+          ix <- checkBounds 1 bc bs
+          iy <- checkBounds 2 bc2 bs2
+          bx <- box x0 b0
+          saved <- case q0 of
+            Nothing -> do
+              h <- thunk bx b1
+              z0 <- thunk h b2
+              (v, ss) <- forced z0 boxed1
+              assert "slow first write consumes the dependent thunk" (store v ix ss)
+              pure h
+            Just w0 -> do
+              bw <- box w0 b1
+              h <- thunk bx b2
+              (v, ss) <- forced h boxed1
+              case ss of
+                LLoad u0 LF64 (LReg q1) 0 : LBin add LF64 LFAdd (LReg lhs) (LReg rhs) : b : LLoad d LF64 (LReg value) 0 : savedOps -> do
+                  out <- box add b
+                  assert "slow path uses both saved boxes, with no reread" ((bw, v, u0, out) == (q1, lhs, rhs, value) && store d ix savedOps)
+                _ -> fail "unexpected boxed sum"
+              pure h
+          (v2, ss2) <- forced saved boxed2
+          assert "second write reuses the same thunk" (store v2 iy ss2)
+          i <- checkBounds 1 fc fs
+          let (savedOps, second) = splitAt 4 ops
+          j <- checkBounds 2 fc2 second
+          result <- case (q0, calc) of
+            (Nothing, LBin d LF64 LFSub (LReg lhs) (LBits bits)) | lhs == root && bits == P.doubleToBits (-0.0) -> pure d
+            (Just w0, LBin d LF64 LFAdd (LReg lhs) (LReg rhs)) | lhs == root && rhs == w0 -> pure d
+            _ -> fail "unexpected fast arithmetic"
+          assert "shared dependency computed once after first write bounds and reused" $
+            source == x0 && store result i savedOps && store root j final
+      _ -> fail "unexpected shared Double array control flow"
   assert "a hint or a different slot representation cannot prove a Double" $
     all (\rep -> not (plan (context rep) copy)) [IR.RepInt, IR.RepPtr]
   let bottom = op T.PPanic [IR.CString "bottom"]
@@ -764,6 +829,404 @@ doubleArrayWorkers = do
       start (write 1 (foldl' (\d _ -> op T.PSqrtDouble [d]) (var x) [1 .. 50000 :: Int]))
     ]
     $ \term -> assert "reject unproved, escaping, conditional and deep runs" (not (plan ctx term))
+
+arrayBounds :: H.Int -> H.Int -> H.Int -> H.Int -> [LowInst] -> Bool
+arrayBounds base i ix test ops = case ops of
+  [LLoad len LI64 (LReg arr) 0, LUnary bits LI64 (LBitcast LGc) (LImm literal), LBin k LI64 LAShr (LReg bits1) (LImm 1), LUnary small LI1 (LTrunc LI64) (LReg bits2), LCmp ok LI64 LULt (LReg k1) (LReg len1), LBin both LI1 LAnd (LReg small1) (LReg ok1)] ->
+    arr == base && [literal, k, k1, len1, bits1, bits2, small1, ok1, both] == [2 * i + 1, ix, ix, len, bits, bits, small, ok, test]
+  _ -> False
+
+arrayCell :: H.Int -> H.Int -> H.Int -> [LowInst] -> Bool
+arrayCell base ix addr ops = case ops of
+  [LLoad ptr LPtr (LReg arr) 8, LBin off LI64 LShl (LReg k) (LImm 3), LBin dest LPtr LAdd (LReg ptr1) (LReg off1)] ->
+    arr == base && [k, dest, ptr1, off1] == [ix, addr, ptr, off]
+  _ -> False
+
+arrayTrap :: H.Int -> LowBlock -> Bool
+arrayTrap label block = case block of
+  LowBlock l [] [LCall [] (LSymbol f) []] LTrap -> l == label && H.unpack f == "mlf_bounds_failure"
+  _ -> False
+
+-- Only the result of the boxed equality on this counter may choose
+-- the exit edge. The decrement consumes the same incoming slot.
+counterTest :: H.Int -> H.Int -> [LowInst] -> Bool
+counterTest i cond ops = case ops of
+  [LCall [(v, LGc)] (LSymbol f) [(LGc, LReg a), (LGc, LImm 1)], LCmp r LGc LEq (LReg x) (LImm 6)] ->
+    H.unpack f == "mlf_eq_int" && (a, x, r) == (i, v, cond)
+  _ -> False
+
+decrement :: H.Int -> H.Int -> LowInst -> Bool
+decrement i next inst = case inst of
+  LCall [(r, LGc)] (LSymbol f) [(LGc, LReg a), (LGc, LImm 3)] -> H.unpack f == "mlf_sub_int" && (a, r) == (i, next)
+  _ -> False
+
+-- A wide call may spill incoming arguments. Its entire recurrence, including
+-- the rotation of simultaneously live values, stays in a single CFG.
+doubleTailWorkers :: IO ()
+doubleTailWorkers = do
+  let name i = T.XName i "slot"
+      [self, n, arg, tmp, ans] = map name [1 .. 5]
+      ds = map name [10 .. 20]
+      params = n : ds
+      var = IR.CVar
+      op p = IR.mkApp (IR.CPrim p)
+      ret x = op T.PIOReturn [x]
+      test = op T.PEqInt [var n, IR.CInt 0]
+      dec = op T.PSubInt [var n, IR.CInt 1]
+      rotate = tail ds ++ [head ds]
+      again xs = IR.mkApp (var self) (dec : xs)
+      step = op T.PIfThenElse [test, ret (IR.CInt 17), again (map var rotate)]
+      input = op T.PIntToDouble [var arg]
+      actual = var arg : replicate 11 (var tmp)
+      caller rhs args rest = IR.CLet tmp IR.RepDouble rhs (op T.PIOBind [IR.mkApp (var self) args, IR.CLam ans IR.RepInt rest])
+      use = ret (var ans)
+      context body rep captures mode =
+        let f = A.WorkerFunction params body captures (S.singleton n) (A.EntryDemand [n] True)
+            fs = M.singleton self f
+            reps = IM.fromList ([(2, IR.RepInt), (3, rep), (4, IR.RepDouble)] ++ [(IR.xNameId p, IR.RepDouble) | p <- ds])
+            info = Closure.UnitInfo IM.empty (A.letBodyDemands fs) M.empty IM.empty (IM.singleton 1 (12, mode)) M.empty reps
+         in Closure.Context fs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+      ctx = context step IR.RepInt [] Core.DirectIOVal
+      scope vs = Closure.localScope [arg] vs []
+      source = caller input actual use
+      plan c e = case Lower.loopProducer c (scope [LReg 0]) e of
+        T.Nothing -> False
+        T.Just _ -> True
+      sig s = case M.lookup H.v_compareString s (Lower.declarations ctx []) of
+        T.Nothing -> case runtimeSignature s of
+          T.Nothing -> NativeHelpers.helperSignature s
+          found -> found
+        found -> found
+      verify fn = checked (verifyLow sig fn)
+      emit vs = Lower.lower ctx (scope vs) Lower.DirectWorker source
+      loopName = H.unpack (Lower.loopSymbol self)
+  assert "closed recurrence with a proven producer" (plan ctx source)
+  (callerFn@(LowFunction _ _ _ _ cs), supply@(Closure.Supply _ jobs _ _ _ _)) <- checked (Closure.entryFunction "enter" False [LGc] [LGc] emit Closure.initial)
+  verify callerFn
+  checkHelperPaths verify callerFn
+  case cs of
+    LowBlock 0 [] [LCall [(v, LGc)] (LSymbol peek) [(LGc, LReg 0)], LUnary b LI64 (LBitcast LGc) (LReg a), LUnary c LI1 (LTrunc LI64) (LReg k)] (LBranch (LReg cond) (LowEdge ready []) (LowEdge slow [])) : more -> do
+      assert "peek, then independently test the small Int tag before any force" (H.unpack peek == "mlf_peek" && [v, b, c] == [a, k, cond])
+      case [ops | LowBlock l [] ops _ <- more, l == ready] of
+        [[LCall [(d, LF64)] (LSymbol conv) [(LGc, LReg x)], LCall [(_, LGc)] (LSymbol callee) ((LGc, LReg y) : args)]] ->
+          assert "only one coordinate computation before the typed call" $
+            H.unpack conv == "mlf_int_to_double" && H.unpack callee == loopName && x == v && y == v && length args == 11 && [i | (LF64, LReg i) <- args] == replicate 11 d
+        _ -> fail "unexpected typed call"
+      assert "miss uses only the boxed worker" $
+        [H.unpack s | LowBlock l _ ops _ <- more, l == slow, LCall _ (LSymbol s) _ <- ops, take 7 (H.unpack s) == "mlf.io."] == [H.unpack (Lower.ioSymbol self)]
+    _ -> fail "unexpected readiness guard"
+  case [(s, args, body) | Closure.Job s args body <- jobs, H.unpack s == loopName] of
+    [(symbol, types, body)] -> do
+      (fn@(LowFunction _ _ formals _ blocks), _) <- checked (Closure.entryFunction symbol False types [LGc] body supply)
+      verify fn
+      checkHelperPaths verify fn
+      case blocks of
+        [LowBlock 0 [] [] (LJump (LowEdge header vs)), LowBlock h ((i, LGc) : ps) headOps (LBranch (LReg cond) (LowEdge stop []) (LowEdge stepId [])), LowBlock end [] [] (LRet [LImm 35]), LowBlock back [] [sub] (LJump (LowEdge h1 (LReg next : xs)))] -> do
+          let regs = [r | (r, LF64) <- ps]
+          assert "all eleven LF64 arguments rotate simultaneously on one typed jump" $
+            header == h
+              && h == h1
+              && end == stop
+              && back == stepId
+              && length ps == 11
+              && length regs == 11
+              && map (typeCode . snd) formals == map typeCode (LGc : replicate 11 LF64)
+              && length vs == 12
+              && length xs == 11
+              && [r | LReg r <- vs] == map fst formals
+              && [r | LReg r <- xs] == tail regs ++ [head regs]
+              && counterTest i cond headOps
+              && decrement i next sub
+        _ -> fail "self edge must be a block jump"
+    _ -> fail "expected exactly one private loop"
+  let bottom = op T.PPanic [IR.CString "not demanded"]
+      blocked = [caller bottom actual use, caller (IR.CDouble (0 / 0)) actual use, caller input (tail actual) use, caller input actual (ret (var tmp)), caller input (var arg : bottom : drop 2 actual) use, caller (foldl' (\v _ -> op T.PSqrtDouble [v]) input [1 .. 50000 :: Int]) actual use]
+  forM_ blocked $ \term -> assert "reject missing evidence, escape, NaN, bottom and deep spines" (not (plan ctx term))
+  forM_ [context step IR.RepPtr [] Core.DirectIOVal, context step IR.RepInt [arg] Core.DirectIOVal, context step IR.RepInt [] Core.DirectIOAct, context (again (map var (tail ds))) IR.RepInt [] Core.DirectIOVal, context (op T.PIfThenElse [test, ret (var (head ds)), step]) IR.RepInt [] Core.DirectIOVal] $ \c ->
+    assert "no hints, captures, actions, partial calls or escaping doubles" (not (plan c source))
+
+  -- sqrt (intToDouble k) can produce a default NaN before the first
+  -- read of a different payload. Only the read is known WHNF in the
+  -- ordinary update callback, regardless of operand order.
+  forM_ [False, True] $ \mul -> forM_ [False, True] $ \left -> do
+    let [src, a, d, x] = map name [21 .. 24]
+        readAt = op T.PReadDoubleArray [var a, IR.CInt 0]
+        write = op T.PWriteDoubleArray [var a, IR.CInt 1, var d]
+        operands acc sample = if left then [sample, acc] else [acc, sample]
+        update = op (if mul then T.PMulDouble else T.PAddDouble) (operands (var d) (var x))
+        go = IR.mkApp (var self) [var a, dec, update]
+        expr = op T.PIfThenElse [test, write, op T.PIOBind [readAt, IR.CLam x IR.RepDouble go]]
+        work body order = A.WorkerFunction [a, n, d] body [] (S.fromList IR.compareXName order) (A.EntryDemand order True)
+        f = work expr [n]
+        fs = M.singleton self f
+        reps = IM.fromList [(2, IR.RepInt), (3, IR.RepInt), (23, IR.RepDouble), (24, IR.RepDouble), (25, IR.RepDouble), (26, IR.RepDouble), (27, IR.RepDouble), (28, IR.RepDouble), (29, IR.RepInt), (30, IR.RepDouble)]
+        info = Closure.UnitInfo IM.empty (A.letBodyDemands fs) M.empty IM.empty (IM.singleton 1 (3, Core.DirectIOVal)) M.empty reps
+        cold = Closure.Context fs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+        loop worker = Lower.doubleLoop cold self worker (Lower.loopReps cold worker)
+        check fn = do
+          let findSig s = case M.lookup H.v_compareString s (Lower.declarations cold []) of
+                T.Just decl -> T.Just decl
+                T.Nothing -> sig s
+              checkOne = checked . verifyLow findSig
+          checkOne fn
+          checkHelperPaths checkOne fn
+        seed = op T.PSqrtDouble [input]
+        start = op T.PIOBind [IR.mkApp (var self) [var src, IR.CInt 50000, seed], IR.CLam ans IR.RepPtr (ret (IR.CInt 17))]
+        produce vs = Lower.lower cold (Closure.localScope [src, arg] vs []) Lower.DirectWorker start
+        arithmetic code = case code of
+          LFMul -> mul
+          LFAdd -> not mul
+          _ -> False
+    case loop (work expr [n, d]) of
+      T.Nothing -> pure ()
+      _ -> fail "strict floating update must keep the ordinary path"
+    (producer@(LowFunction _ _ _ _ entryBlocks), _) <- checked (Closure.entryFunction "seed" False [LGc, LGc] [LGc] produce Closure.initial)
+    check producer
+    case entryBlocks of
+      LowBlock 0 [] [LCall [(k, LGc)] (LSymbol peek) [(LGc, LReg 1)], LUnary w LI64 (LBitcast LGc) (LReg p), LUnary tag LI1 (LTrunc LI64) (LReg w1)] (LBranch (LReg c) (LowEdge good []) (LowEdge miss [])) : remaining -> do
+        assert "seed uses the independently checked Int" (H.unpack peek == "mlf_peek" && [p, w1, c] == [k, w, tag] && good /= miss)
+        case [ops | LowBlock j [] ops (LRet [LImm 35]) <- remaining, j == good] of
+          [[LCall [(v, LF64)] (LSymbol conv) [(LGc, LReg i)], LUnary z LF64 LFSqrt (LReg v1), LCall [(_, LGc)] (LSymbol target) [(LGc, LReg 0), (LGc, LImm 100001), (LF64, LReg z1)]]] ->
+            assert "seed enters the LF64 slot without changing NaN bits" (H.unpack conv == "mlf_int_to_double" && H.unpack target == loopName && [i, v1, z1] == [k, v, z])
+          _ -> fail "missing computed seed"
+      _ -> fail "seed readiness guard"
+    case loop f of
+      T.Nothing -> fail "missing typed array loop"
+      T.Just (Closure.Job sym tys body) -> do
+        (fn, state@(Closure.Supply _ todo _ _ (Closure.EntryTable _ _ _ shared _ _) _)) <- checked (Closure.entryFunction sym False tys [LGc] body Closure.initial)
+        check fn
+        case (todo, M.toList shared, Lower.callbackKey cold [1] [d, x] T.Nothing update) of
+          ([Closure.Job cb [LPtr, LGc] build], [(key, cached)], T.Just expected) -> do
+            assert "only x is ready in the single interned callback" (H.unpack cb == H.unpack cached && key == expected && take 3 (reverse key) == [2, 2, 2])
+            checkReadLoop operands arithmetic (H.unpack cb) fn
+            (callback, _) <- checked (Closure.entryFunction cb False [LPtr, LGc] [LGc] build state)
+            check callback
+            checkUpdate left mul arithmetic callback
+          _ -> fail "first miss and boxed recurrence must use one callback"
+
+    -- The ordinary Int let demands d before bits. The comparison itself
+    -- does not publish that force. Losing it changes the operand kept in
+    -- the SSE2 destination of the lazy result after the non-tail call.
+    let [outerD, outerX, bits, y, other] = map name [27 .. 31]
+        after body = op T.PIOBind [op T.PReadDoubleArray [var src, IR.CInt 0], IR.CLam outerX IR.RepDouble body]
+        call k v body = op T.PIOBind [IR.mkApp (var self) [var src, k, IR.CDouble 0], IR.CLam v IR.RepPtr body]
+        combine v = op (if mul then T.PMulDouble else T.PAddDouble) (operands (var v) (var outerX))
+        choose t = op T.PIfThenElse [op T.PLtDouble [var outerD, op T.PIntToDouble [t]], call (IR.CInt 1) other (ret (var outerX)), call (IR.CInt 1) ans (ret (combine outerD))]
+        rhs = op T.PDoubleToBits [var outerX]
+        branch = choose (var bits)
+        sc = Closure.localScope [src, outerD] [LReg 0, LReg 1] []
+        accepts e = case Lower.loopProducer cold sc (after e) of
+          T.Just _ -> True
+          T.Nothing -> False
+    case A.letBodyDemands fs branch of
+      A.LetDemands demand _ -> assert "d precedes the Int binder" (map IR.xNameId (A.demandNames demand) == [27, 29])
+    assert "the same read and branches without a let still qualify" (accepts (choose rhs))
+    assert "reject a producer that skips the force before the Int let" (not (accepts (IR.CLet bits IR.RepInt rhs branch)))
+
+    -- A successful peek of the counter must not make pick eager after
+    -- the call. Both edges must capture only x as ready, never y.
+    let pick = op T.PIfThenElse [op T.PEqInt [var arg, IR.CInt 0], var outerD, var outerX]
+        resultExpr = combine y
+        guarded = after (call (var arg) ans (IR.CLet y IR.RepDouble pick (ret resultExpr)))
+        emitGuard vs = Lower.lower cold (Closure.localScope [src, outerD, arg] vs [1]) Lower.DirectWorker guarded
+    (outerFn@(LowFunction _ _ _ _ bs), Closure.Supply _ _ _ _ (Closure.EntryTable _ _ _ cache _ _) _) <- checked (Closure.entryFunction "guard" False [LGc, LGc, LGc] [LGc] emitGuard Closure.initial)
+    check outerFn
+    let calls = [(H.unpack target, args) | LowBlock _ _ ops _ <- bs, LCall _ (LSymbol target) args <- ops]
+        thunks = [H.unpack cb | ("mlf.allocate.thunk.fill.2", (LPtr, LSymbol cb) : _) <- calls]
+    case Lower.callbackKey cold [0] [outerX, y] T.Nothing resultExpr of
+      T.Just key -> case [H.unpack cb | (k, cb) <- M.toList cache, k == key] of
+        [cb] -> assert "peek must not escape into a lazy result" (length (filter ((== loopName) . fst) calls) == 1 && thunks == replicate 2 cb)
+        _ -> fail "missing result callback"
+      _ -> fail "missing result key"
+
+    -- A second miss must rebuild the deferred let with exactly the
+    -- earlier read, without promoting the accumulator or replaying IO.
+    unless (mul || left) $ do
+      let [u, y] = map name [25, 26]
+          scaled = op T.PMulDouble [var x, var d]
+          total = op T.PAddDouble [var y, var u]
+          again2 = IR.mkApp (var self) [var a, dec, total]
+          second = op T.PIOBind [op T.PReadDoubleArray [var a, IR.CInt 1], IR.CLam y IR.RepDouble again2]
+          between = IR.CLet u IR.RepDouble scaled second
+          two = op T.PIfThenElse [test, write, op T.PIOBind [readAt, IR.CLam x IR.RepDouble between]]
+      case loop (work two [n]) of
+        T.Nothing -> fail "missing two-read recurrence"
+        T.Just (Closure.Job sym tys body) -> do
+          (fn@(LowFunction _ _ _ _ bs), Closure.Supply _ cbs _ _ (Closure.EntryTable _ _ _ cache _ _) _) <- checked (Closure.entryFunction sym False tys [LGc] body Closure.initial)
+          check fn
+          let key ns e = case Lower.callbackKey cold [1] ns T.Nothing e of
+                T.Just k -> [H.unpack v | (k1, v) <- M.toList cache, k == k1]
+                _ -> []
+              reads = [(v, t, f) | LowBlock _ [] ops (LBranch (LReg c) (LowEdge t []) (LowEdge f [])) <- bs, LLoad v LF64 _ 0 : LCmp r LF64 LFOEq (LReg l) (LReg h) : [] <- [drop 3 ops], [c, v, v] == [r, l, h]]
+          case (reads, key [d, x] scaled, key [u, y] total) of
+            ([(rx, _, _), (ry, fast, miss)], [scale], [add]) -> do
+              assert "one thunk body for each expression" (length cbs == 2 && scale /= add)
+              case ([(j, a0, i, acc) | LowBlock j [(a0, LGc), (i, LGc), (acc, LF64)] _ _ <- bs], [j | LowBlock j [(_, LGc), (_, LGc), (_, LGc)] _ _ <- bs], [(ops, k) | LowBlock j [] ops k <- bs, j == miss], [(ops, k) | LowBlock j [] ops k <- bs, j == fast]) of
+                ( [(h, a0, i, acc)],
+                  [coldHead],
+                  [ ( [ LCall [(by, LGc)] (LSymbol fy) [(LF64, LReg ry1)],
+                        LCall [(bd, LGc)] (LSymbol fd) [(LF64, LReg d1)],
+                        LCall [(bx, LGc)] (LSymbol fx) [(LF64, LReg rx1)],
+                        LCall [(th, LGc)] (LSymbol f) [(LPtr, LSymbol sc), (LGc, LReg d2), (LGc, LReg x2)],
+                        sub,
+                        LCall [(sum1, LGc)] (LSymbol g) [(LPtr, LSymbol ad), (LGc, LReg t), (LGc, LReg y2)],
+                        LCall [(ni, LGc)] (LSymbol fi) [(LGc, LReg di)],
+                        LCall [(nd, LGc)] (LSymbol fs1) [(LGc, LReg s1)]
+                        ],
+                      LJump (LowEdge toCold [LReg a1, LReg n1, LReg d4])
+                      )
+                    ],
+                  [([LBin raw LF64 LFMul (LReg x3) (LReg d3), sub1, LBin final LF64 LFAdd (LReg y3) (LReg z)], LJump (LowEdge toHot [LReg a2, LReg n2, LReg d5]))]
+                  ) -> do
+                    assert "only rebox original leaves, preserve the shared thunk on the slow edge" $
+                      map H.unpack [fy, fd, fx, f, g, fi, fs1] == replicate 3 "mlf_double" ++ replicate 2 "mlf.allocate.thunk.fill.2" ++ replicate 2 "mlf.force"
+                        && map H.unpack [sc, ad] == [scale, add]
+                        && [ry1, d1, rx1, d2, x2, t, y2, s1] == [ry, acc, rx, bd, bx, th, by, sum1]
+                        && [x3, d3, y3, z] == [rx, acc, ry, raw]
+                    assert "the two-read miss carries the forced update, the hit carries the sum" $
+                      [toCold, a1, n1, d4, toHot, a2, d5] == [coldHead, a0, ni, nd, h, a0, final] && decrement i di sub && decrement i n2 sub1
+                _ -> fail "unexpected two-read recovery"
+            _ -> fail "ordinary lazy capture masks must also survive the second miss"
+
+-- Check both loop headers and every successor. In particular, tie the
+-- branch to the payload load, and both boxed jumps to the same closure.
+checkReadLoop :: (H.Int -> H.Int -> [H.Int]) -> (LowBin -> Bool) -> String -> LowFunction -> IO ()
+checkReadLoop operands arithmetic callback fn = do
+  let bounds start arr index prefix failure = case prefix of
+        LowBlock j [] (LCall [(base, LGc)] (LSymbol f) [(LGc, LReg a)] : ops) (LBranch (LReg c) (LowEdge ok []) (LowEdge bad []))
+          | j == start && a == arr && H.unpack f == "mlf.force" && arrayTrap bad failure ->
+              case [k | LBin k LI64 LAShr _ _ <- ops, arrayBounds base index k c ops] of
+                [k] -> pure (ok, base, k)
+                _ -> fail "unchecked index"
+        _ -> fail "array force or trap"
+      header isRaw start block stop trap store step err = case block of
+        LowBlock j [(a, LGc), (i, LGc), (acc, ty)] ops (LBranch (LReg cond) (LowEdge done []) (LowEdge again [])) -> do
+          assert "only a zero counter exits" (j == start && sameType ty (if isRaw then LF64 else LGc) && counterTest i cond ops)
+          (w, base, k) <- bounds done a 1 stop trap
+          case store of
+            LowBlock w1 [] writes (LRet [LImm 12]) | w == w1 -> do
+              (d, rest) <- case (isRaw, writes) of
+                (True, xs) -> pure (acc, xs)
+                (False, LCall [(r, LGc)] (LSymbol f) [(LGc, LReg v)] : LLoad z LF64 (LReg p) 0 : xs)
+                  | H.unpack f == "mlf.force" && v == acc && r == p -> pure (z, xs)
+                _ -> fail "missing boxed accumulator"
+              case splitAt 3 rest of
+                (addr, [LStore LF64 (LReg q) (LReg dest) 0]) | d == q && arrayCell base k dest addr -> pure ()
+                _ -> fail "wrong accumulator store"
+            _ -> fail "missing loop exit"
+          (r, source, ix) <- bounds again a 0 step err
+          pure (a, i, acc, r, source, ix)
+        _ -> fail "loop header or slots"
+      boxed a i acc x ops end = case (ops, end) of
+        ( [ sub,
+            LCall [(th, LGc)] (LSymbol alloc) [(LPtr, LSymbol cb), (LGc, LReg d), (LGc, LReg v)],
+            LCall [(n1, LGc)] (LSymbol f) [(LGc, LReg next)],
+            LCall [(d1, LGc)] (LSymbol g) [(LGc, LReg delayed)]
+            ],
+          LJump (LowEdge target [LReg a1, LReg n2, LReg d2])
+          ) -> do
+            assert "box callback captures, decrement and both forces feed the jump" $
+              decrement i next sub
+                && map H.unpack [alloc, cb, f, g] == ["mlf.allocate.thunk.fill.2", callback, "mlf.force", "mlf.force"]
+                && [d, v, delayed, a1, n2, d2] == [acc, x, th, a, n1, d1]
+            pure target
+        _ -> fail "boxed update or back edge"
+  case fn of
+    LowFunction
+      _
+      False
+      [(0, LGc), (1, LGc), (2, LF64)]
+      [LGc]
+      [ LowBlock 0 [] [] (LJump (LowEdge h [LReg 0, LReg 1, LReg 2])),
+        head1,
+        w1,
+        e1,
+        s1,
+        r1,
+        t1,
+        LowBlock rd [] load (LBranch (LReg c) (LowEdge yes []) (LowEdge no [])),
+        LowBlock miss [] (LCall [(x, LGc)] (LSymbol bx) [(LF64, LReg z)] : LCall [(d, LGc)] (LSymbol bd) [(LF64, LReg u)] : slow) slowEnd,
+        LowBlock fast [] [sub, LBin sum1 LF64 code (LReg l) (LReg r)] (LJump (LowEdge j [LReg a1, LReg next, LReg result])),
+        head2,
+        w2,
+        e2,
+        s2,
+        r2,
+        t2,
+        LowBlock rd2 [] load2 (LJump (LowEdge join [LReg obj])),
+        LowBlock cont [(val, LGc)] back backEnd
+        ] -> do
+        (a, i, acc, k, base, ix) <- header True h head1 w1 e1 s1 r1 t1
+        case splitAt 3 load of
+          (addr, [LLoad raw LF64 (LReg ptr) 0, LCmp ok LF64 LFOEq (LReg lo) (LReg hi)]) ->
+            assert "ordered branch, first miss and raw jump use this load" $
+              arrayCell base ix ptr addr
+                && [k, raw, raw, ok, yes, no, raw, acc] == [rd, lo, hi, c, fast, miss, z, u]
+                && map H.unpack [bx, bd] == ["mlf_double", "mlf_double"]
+                && decrement i next sub
+                && arithmetic code
+                && [l, r] == operands acc raw
+                && [j, a1, result] == [h, a, sum1]
+          _ -> fail "unexpected ordered read"
+        target <- boxed a i d x slow slowEnd
+        (b, m, acc2, k2, base2, ix2) <- header False target head2 w2 e2 s2 r2 t2
+        case splitAt 3 load2 of
+          (addr, [LLoad raw LF64 (LReg ptr) 0, LCall [(box, LGc)] (LSymbol f) [(LF64, LReg v)]]) ->
+            assert "boxed read flows to the continuation" (arrayCell base2 ix2 ptr addr && H.unpack f == "mlf_double" && [k2, raw, box, join] == [rd2, v, obj, cont])
+          _ -> fail "unexpected boxed read"
+        target2 <- boxed b m acc2 val back backEnd
+        assert "never re-enter the raw loop" (target == target2)
+    _ -> fail "array loop control flow"
+
+checkUpdate :: Bool -> Bool -> (LowBin -> Bool) -> LowFunction -> IO ()
+checkUpdate left mul arithmetic fn = do
+  case fn of
+    LowFunction
+      _
+      False
+      [(0, LPtr), (1, LGc)]
+      [LGc]
+      [LowBlock 0 [] [LLoad d LGc (LReg 0) 8, LLoad x LGc (LReg 0) 16, a, b, c, LBin out LF64 code (LReg lhs) (LReg rhs), LCall [(box, LGc)] (LSymbol wrap) [(LF64, LReg v)]] (LRet [LReg ret])] -> do
+        assert "box exactly the ordered update" (arithmetic code && H.unpack wrap == "mlf_double" && [v, ret] == [out, box])
+        case (if left then (b, c, a) else (a, b, c)) of
+          (LCall [(r, LGc)] (LSymbol f) [(LGc, LReg captured)], LLoad acc LF64 (LReg p) 0, LLoad sample LF64 (LReg q) 0) ->
+            assert "only d needs force, in source order" $
+              H.unpack f == "mlf.force" && [captured, p, q] == [d, r, x] && [lhs, rhs] == (if left then [sample, acc] else [acc, sample])
+          _ -> fail "expected one force between capture and payload loads"
+    _ -> fail "unexpected update callback"
+  -- Both x86 conventions must retain d in the destination. When x
+  -- comes first it lives in a spill slot across force d. Exchanging
+  -- these operands can select a different quiet NaN.
+  forM_ [(X64Phys.ABISysV64, 7, 0), (X64Phys.ABIWin64, 1, 32)] $ \(abi, env, slot) ->
+    forM_ [("mlf.force", NCG.helperInput fn), ("mlf.force.deferred", NCG.specializedInput (Specialize.specialize fn))] $ \(forceName, input) -> do
+      stream <- X64Fixup.stream <$> checked (X64Lower.lowerInput abi (X64Verify.StrictReturns (const T.Nothing)) input)
+      let keep i = case i of
+            X64Phys.XLoad {} -> True
+            X64Phys.XStore {} -> True
+            X64Phys.XAddSD {} -> True
+            X64Phys.XMulSD {} -> True
+            X64Phys.XAddSDM {} -> True
+            X64Phys.XMulSDM {} -> True
+            X64Phys.XMovSD {} -> True
+            X64Phys.XJmpSym {} -> True
+            _ -> False
+          op i = case i of
+            X64Phys.XAddSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> not left && not mul
+            X64Phys.XMulSD (X64Phys.XMM 0) (X64Phys.XMM 1) -> not left && mul
+            X64Phys.XAddSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && not mul && off == slot
+            X64Phys.XMulSDM (X64Phys.XMM 0) (X64Phys.R 4) off -> left && mul && off == slot
+            _ -> False
+      assert "force d remains in the physical callback" ([H.unpack f | X64Phys.XCallSym f <- stream] == [forceName])
+      case filter keep stream of
+        X64Phys.XLoad 64 (X64Phys.R 0) (X64Phys.R e) 8 : X64Phys.XLoad 64 (X64Phys.R x) (X64Phys.R e1) 16 : rest -> do
+          assert "capture d in rax and x separately" (e == env && e1 == env && x /= 0)
+          case rest of
+            [X64Phys.XLoad 64 (X64Phys.XMM t) (X64Phys.R src) 0, X64Phys.XStore 64 (X64Phys.XMM u) (X64Phys.R 4) off, X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R 0) 0, i, X64Phys.XJmpSym wrap] ->
+              assert "d op stack[x]" (left && src == x && t == u && off == slot && op i && H.unpack wrap == "mlf_double")
+            [X64Phys.XLoad 64 (X64Phys.XMM 0) (X64Phys.R 0) 0, X64Phys.XLoad 64 (X64Phys.XMM 1) (X64Phys.R src) 0, i, X64Phys.XJmpSym wrap] ->
+              assert "d op x" (not left && src == x && op i && H.unpack wrap == "mlf_double")
+            _ -> fail "unexpected SSE2 arithmetic"
+        _ -> fail "unexpected x86 capture order"
 
 -- Code sharing must not identify independent environments, hints or workers.
 callbackKeys :: IO ()
