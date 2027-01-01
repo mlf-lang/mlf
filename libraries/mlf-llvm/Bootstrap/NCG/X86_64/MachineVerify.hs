@@ -209,6 +209,7 @@ instruction policy returns st@(State ended inSwitch pendingTmp switchDefs target
                   else Invalid "invalid ShiftImm operands"
               )
           ShiftVar _ d a b -> checkNotSwitch (if sameVGP d a && sameVGP d b then next else Invalid "mismatched ShiftVar operands")
+          DivRem MDivSMulH d a b -> checkNotSwitch (if isVInt d && isVInt a && isVInt b then next else Invalid "SMulH requires i64 operands")
           DivRem _ d a b -> checkNotSwitch (if sameVGP d a && sameVGP d b then next else Invalid "mismatched DivRem operands")
           Overflow _ d f a b ->
             checkNotSwitch
@@ -874,6 +875,7 @@ writesRSP inst = case inst of
   XCqo -> False
   XCdq -> False
   XIdiv _ -> False
+  XImul1 _ -> False
   XDiv _ -> False
   XShlI d _ -> isRSPReg d
   XShrI d _ -> isRSPReg d
@@ -975,6 +977,7 @@ writtenGPMask inst = case inst of
   XCqo -> bit 2
   XCdq -> bit 2
   XIdiv _ -> orInt (bit 0) (bit 2)
+  XImul1 _ -> orInt (bit 0) (bit 2)
   XDiv _ -> orInt (bit 0) (bit 2)
   XShlI d _ -> gpBit d
   XShrI d _ -> gpBit d
@@ -1063,6 +1066,7 @@ writesWin64NonVolXMM inst = case inst of
   XCqo -> False
   XCdq -> False
   XIdiv _ -> False
+  XImul1 _ -> False
   XDiv _ -> False
   XShlI _ _ -> False
   XShrI _ _ -> False

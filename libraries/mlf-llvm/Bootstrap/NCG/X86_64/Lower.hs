@@ -333,7 +333,7 @@ lowerShiftVar env op d a amt =
                 else viaScratch
         Stack _ -> viaScratch
 
--- Signed division/remainder explicitly clobbers RAX and RDX.
+-- Signed division, remainder and high multiply clobber RAX and RDX.
 -- Load divisor into R11/E11 first so even a divisor in RAX or RDX is safe.
 lowerDivRem :: Env -> DivOp -> X64Reg -> X64Reg -> X64Reg -> [X64Inst]
 lowerDivRem env op d a b =
@@ -343,6 +343,7 @@ lowerDivRem env op d a b =
       resReg = case op of
         MDivQuot -> if w32 then E 0 else rax
         MDivRem -> if w32 then E 2 else rdx
+        MDivSMulH -> rdx
       loadB = case place env b of
         Register pb -> [XMov divisor (view b pb)]
         Stack off -> [XLoad 64 r11 rsp off]
@@ -352,7 +353,10 @@ lowerDivRem env op d a b =
            in if regKey ra == 0 then [] else [XMov dividend ra]
         Stack off -> [XLoad 64 rax rsp off]
       signExt = if w32 then XCdq else XCqo
-   in L.concat [loadB, loadA, [signExt, XIdiv divisor], storeGP env d resReg]
+      operation = case op of
+        MDivSMulH -> [XImul1 divisor]
+        _ -> [signExt, XIdiv divisor]
+   in L.concat [loadB, loadA, operation, storeGP env d resReg]
 
 -- Signed overflow arithmetic: emit pure RFLAGS-producing add/sub/imul
 -- (never XLea, never negate MOSub -2^31) and preserve OF across any

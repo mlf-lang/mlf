@@ -575,7 +575,49 @@ static void check_fp_literals(void) {
 }
 
 extern void integer_matrix(void);
+extern void divConstants(int64_t, int64_t *);
+extern void divMin(int64_t, int64_t *);
+extern void divMinusOne(int64_t, int64_t *);
+
+static void checkSignedDiv(void) {
+    static const int64_t inputs[] = {
+        INT64_MIN, INT64_MIN + 1, INT64_MIN + 2, -(INT64_C(1) << 62),
+        -279937, -279936, -279935, -139968, -61, -60, -59, -10, -7, -3, -2, -1,
+        0, 1, 2, 3, 7, 10, 59, 60, 61, 139968, 279935, 279936, 279937,
+        INT64_C(1) << 62, INT64_MAX - 1, INT64_MAX
+    };
+#define BOTH(d) (d), -(d)
+    static const int64_t divisors[] = {
+        1, BOTH(2), BOTH(4), BOTH(8), BOTH(64), BOTH(INT64_C(1) << 31),
+        BOTH(INT64_C(1) << 32), BOTH(INT64_C(1) << 62), BOTH(3), BOTH(5),
+        BOTH(7), BOTH(9), BOTH(10), BOTH(60), BOTH(139968), BOTH(279936),
+        BOTH(INT32_MAX), BOTH(INT64_C(2147483649)), BOTH((INT64_C(1) << 62) - 1),
+        BOTH((INT64_C(1) << 62) + 1), BOTH(INT64_MAX)
+    };
+#undef BOTH
+    enum { count = sizeof divisors / sizeof divisors[0] };
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; ++i) {
+        volatile int64_t x = inputs[i];
+        int64_t results[2 * count];
+        divConstants(x, results);
+        for (size_t j = 0; j < count; ++j) {
+            volatile int64_t d = divisors[j];
+            assert(results[2 * j] == x / d);
+            assert(results[2 * j + 1] == x % d);
+        }
+        volatile int64_t d = INT64_MIN;
+        divMin(x, results);
+        assert(results[0] == x / d && results[1] == x % d);
+        if (x != INT64_MIN) {
+            d = -1;
+            divMinusOne(x, results);
+            assert(results[0] == x / d && results[1] == x % d);
+        }
+    }
+}
+
 int main(void) {
+    checkSignedDiv();
     uint64_t words[66] = {43, 18, [62] = 3, [65] = 5};
     assert(pairWords(words, 71, 92) == 25);
     assert(words[62] == 3 && words[63] == 71 && words[64] == 92 && words[65] == 5);

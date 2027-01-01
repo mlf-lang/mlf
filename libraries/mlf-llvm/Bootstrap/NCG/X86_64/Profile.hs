@@ -101,6 +101,7 @@ instruction i = case i of
   XCqo -> ()
   XCdq -> ()
   XIdiv a -> reg a
+  XImul1 a -> reg a
   XDiv a -> reg a
   XShlI d n -> seq (reg d) (force n)
   XShrI d n -> seq (reg d) (force n)

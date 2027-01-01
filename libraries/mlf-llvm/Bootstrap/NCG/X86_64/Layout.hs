@@ -131,6 +131,7 @@ instEscapesRsp inst = case inst of
   XCqo -> False
   XCdq -> False
   XIdiv s -> isRspReg s
+  XImul1 s -> isRspReg s
   XDiv s -> isRspReg s
   XShlI _ _ -> False
   XShrI _ _ -> False
@@ -419,6 +420,7 @@ stepSlots inst state = case inst of
   XCqo -> killMask (shiftLInt 1 2) state
   XCdq -> killMask (shiftLInt 1 2) state
   XIdiv _ -> killMask (orInt (shiftLInt 1 0) (shiftLInt 1 2)) state
+  XImul1 _ -> killMask (orInt (shiftLInt 1 0) (shiftLInt 1 2)) state
   XDiv _ -> killMask (orInt (shiftLInt 1 0) (shiftLInt 1 2)) state
   XShlI d _ -> killReg d state
   XShrI d _ -> killReg d state

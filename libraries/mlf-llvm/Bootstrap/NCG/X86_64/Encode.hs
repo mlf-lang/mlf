@@ -763,6 +763,7 @@ encode instruction delta = case instruction of
   XCqo -> encCqo
   XCdq -> encCdq
   XIdiv r -> unaryF7 7 r
+  XImul1 r -> unaryF7 5 r
   XDiv r -> unaryF7 6 r
   XShlI r n -> shiftImm 4 r n
   XShrI r n -> shiftImm 5 r n

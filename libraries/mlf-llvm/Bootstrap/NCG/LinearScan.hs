@@ -9,7 +9,9 @@
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
 module Bootstrap.NCG.LinearScan
-  ( shareFPLiterals,
+  ( SignedDivPlan (..),
+    planSignedDiv64,
+    shareFPLiterals,
     Home (..),
     Registers (..),
     lookupReg,
@@ -74,6 +76,69 @@ import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
+
+-- Both selectors lower signed i64 division and remainder from this plan.
+-- DivMagic holds a signed multiplier, a post-shift and the coefficient
+-- of the dividend to add to the signed high half before that shift.
+data SignedDivPlan = DivOne | DivPow2 !Int !Bool | DivMagic !Int !Int !Int
+
+data DivPair = DivPair !Int !Int
+
+-- Unsigned (u / v, u % v), 0 < v < 2^63. Divide the top 63 bits
+-- with signed arithmetic, then bring down the last bit. The doubled
+-- remainder fits an unsigned word but need not fit a signed one.
+udivrem64 :: Int -> Int -> DivPair
+udivrem64 u v =
+  let half = unsignedShiftRInt u 1
+      q = shiftLInt (quotInt half v) 1
+      r = shiftLInt (remInt half v) 1 + andInt u 1
+   in if unsignedLtInt r v then DivPair q r else DivPair (q + 1) (r - v)
+
+-- One more zero bit of the numerator, with the same unsigned carry.
+doublePair :: Int -> DivPair -> DivPair
+doublePair v (DivPair q r) =
+  let qq = shiftLInt q 1
+      rr = shiftLInt r 1
+   in if unsignedLtInt rr v then DivPair qq rr else DivPair (qq + 1) (rr - v)
+
+-- Hacker's Delight, Fig. 10-1, widened to 64 bits. On entry the
+-- pairs divide 2^(p-1) by anc and |d|. Strict pairs and four arguments
+-- also keep the native Win64 loop tail-callable.
+data DivBounds = DivBounds !Int !Int !Int
+
+magicLoop :: DivBounds -> Int -> DivPair -> DivPair -> Maybe SignedDivPlan
+magicLoop bounds@(DivBounds d ad anc) p first second =
+  case doublePair anc first of
+    next1@(DivPair q1 r1) -> case doublePair ad second of
+      next2@(DivPair q2 r2) ->
+        let delta = ad - r2
+            mag = q2 + 1
+            m = if d < 0 then 0 - mag else mag
+            fix = if d > 0 && m < 0 then 1 else if d < 0 && m > 0 then 0 - 1 else 0
+         in if unsignedLtInt q1 delta || (q1 == delta && r1 == 0)
+              then if p < 127 then magicLoop bounds (p + 1) next1 next2 else Nothing
+              else Just (DivMagic m (p - 64) fix)
+
+planSignedDiv64 :: Int -> Maybe SignedDivPlan
+planSignedDiv64 d =
+  let two63 = shiftLInt 1 63
+      ad = if d < 0 then 0 - d else d
+   in if d == 0 || d == 0 - 1 || d == two63
+        then Nothing
+        else
+          if d == 1
+            then Just DivOne
+            else
+              if andInt ad (ad - 1) == 0
+                then Just (DivPow2 (countTrailingZerosInt ad) (d < 0))
+                else case udivrem64 two63 ad of
+                  second@(DivPair _ r) ->
+                    -- anc = t - 1 - t % ad for t = 2^63 + (d < 0). Reuse
+                    -- the remainder from the second pair. Only a carry in
+                    -- r + 1 changes anc, making it 2^63 (e.g. d = -3).
+                    let anc = if d < 0 && r == ad - 1 then two63 else two63 - 1 - r
+                        first = if anc == two63 then DivPair 1 0 else udivrem64 two63 anc
+                     in magicLoop (DivBounds d ad anc) 64 first second
 
 -- Reserve selector temporaries for repeated expensive binary64 literals.
 -- The first scan marks their first use by operand number. No temporary

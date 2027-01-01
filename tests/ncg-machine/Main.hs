@@ -1635,9 +1635,109 @@ fpFixture =
             [LowBlock 0 [] [LOverflow 1 2 LSub x (LImm 0)] (LBranch (LReg 2) (LowEdge 1 []) (LowEdge 2 [])), LowBlock 1 [] [] LTrap, LowBlock 2 [] [] (LRet [LReg 1])]
         ]
 
+-- Exercise adjacent variable-length expansions, with x and the output
+-- pointer live across every RAX:RDX clobber. The C caller checks the
+-- same sequence independently with volatile signed division.
+signedDivisors :: [Int]
+signedDivisors =
+  let both d = [d, 0 - d]
+      p31 = shiftLInt 1 31
+      p62 = shiftLInt 1 62
+   in 1 : L.concatMap both [2, 4, 8, 64, p31, shiftLInt 1 32, p62, 3, 5, 7, 9, 10, 60, 139968, 279936, p31 - 1, p31 + 1, p62 - 1, p62 + 1, 9223372036854775807]
+
+divResults :: String -> [Int] -> LowFunction
+divResults name divisors =
+  let pairs i ds = case ds of
+        [] -> []
+        d : rest ->
+          let q = 2 + 2 * i
+              r = q + 1
+           in LBin q LI64 LSDiv (LReg 0) (LImm d)
+                : LBin r LI64 LSRem (LReg 0) (LImm d)
+                : LStore LI64 (LReg q) (LReg 1) (16 * i)
+                : LStore LI64 (LReg r) (LReg 1) (16 * i + 8)
+                : pairs (i + 1) rest
+   in LowFunction name True [(0, LI64), (1, LPtr)] [] [LowBlock 0 [] (pairs 0 divisors) (LRet [])]
+
+divConstants :: LowFunction
+divConstants = divResults "divConstants" signedDivisors
+
+checkDivPlans :: Bool
+checkDivPlans =
+  let none d = case LS.planSignedDiv64 d of
+        Nothing -> True
+        _ -> False
+      magic d m s f = case LS.planSignedDiv64 d of
+        Just (LS.DivMagic x k a) -> x == m && k == s && a == f
+        _ -> False
+      one = case LS.planSignedDiv64 1 of
+        Just LS.DivOne -> True
+        _ -> False
+      power = case LS.planSignedDiv64 (0 - shiftLInt 1 62) of
+        Just (LS.DivPow2 62 True) -> True
+        _ -> False
+      -- Count real divides after lowering, including both operands of
+      -- the separate hardware-only cases. Never execute division by zero.
+      arm i = case i of
+        ASDiv _ _ _ -> True
+        _ -> False
+      x64 i = case i of
+        X64.XIdiv _ -> True
+        _ -> False
+      divisions n fn =
+        let a abi = case lowerFunctionFor abi fn of
+              Right code -> L.length (L.filter arm code) == n
+              Left _ -> False
+            x abi = case X86Lower.lowerFunction abi (\_ -> Nothing) fn of
+              Right code -> L.length (L.filter x64 code) == n
+              Left _ -> False
+         in L.all a [Frame.DarwinArm64ABI, Frame.LinuxAAPCS64] && L.all x [X64.ABISysV64, X64.ABIWin64]
+      special = [0, 0 - 1, shiftLInt 1 63]
+   in one
+        && power
+        && L.all none special
+        && magic (0 - 3) 6148914691236517205 1 (0 - 1)
+        && magic 279936 4318579316753219217 16 0
+        && divisions 0 divConstants
+        && L.all (\d -> divisions 2 (divResults "special" [d])) special
+
+-- In particular, three matching i32 views must not pass the more
+-- general DivRem type check.
+checkHighMultiply :: Bool
+checkHighMultiply =
+  let valid dst a b =
+        let op = X86Machine.DivRem X86Machine.MDivSMulH (dst 2) (a 0) (b 1)
+            block = X86Machine.MachineBlock 0 [op, X86Machine.Return []] []
+            fn = X86Machine.MachineFunction "high" True [(0, LI64), (1, LI64)] [] [block]
+            policy = X86Verify.StrictReturns (\_ -> Nothing)
+         in L.not (rejects (X86Verify.verifyMachine X64.ABISysV64 policy fn))
+      wide = X64.VInt
+      narrowReg = X64.VE
+   in valid wide wide wide
+        && L.not (valid narrowReg narrowReg narrowReg || valid narrowReg wide wide || valid wide narrowReg wide || valid wide wide narrowReg)
+
+-- Force a materialized dividend and adjacent wide remainder plans, then
+-- check both the returned supply and every negative definition.
+checkDivTemps :: Bool
+checkDivTemps =
+  let ops = L.map (\i -> LBin i LI64 LSRem (LImm 123) (LImm 4611686018427387905)) (indices 1 5)
+      dense n ids =
+        let ts = L.filter (\i -> i < 0) ids
+         in IS.size (IS.fromList ts) == L.length ts && L.length ts == 0 - 1 - n && L.all (\i -> i > n) ts
+      arm i = L.mapMaybe M.virtualId (L.snd (M.operands i))
+      x64 i = L.mapMaybe X86Machine.virtualId (L.snd (X86Machine.operands i))
+      a = L.foldEither (Select.selectInst (Select.Aliases IM.empty)) (Select.Body (0 - 1) []) ops
+      x = L.foldEither (X86Select.selectInst (X86Select.Aliases IM.empty)) (X86Select.Body (0 - 1) []) ops
+   in case (a, x) of
+        (Right (Select.Body na ra), Right (X86Select.Body nx rx)) -> dense na (L.concatMap arm ra) && dense nx (L.concatMap x64 rx)
+        _ -> False
+
 commonFixture :: [LowFunction]
 commonFixture =
-  [ fpCalls "fpDefer" 0,
+  [ divConstants,
+    divResults "divMinusOne" [0 - 1],
+    divResults "divMin" [shiftLInt 1 63],
+    fpCalls "fpDefer" 0,
     fpCalls "fpNormal" 528,
     fpCalls "fpHot" 32768,
     reverseEdge,
@@ -6224,6 +6324,9 @@ checkIndexed = do
 main :: IO ()
 main = do
   checkIndexed
+  if checkDivPlans then ioReturn () else panic "signed division plan or hardware fallback"
+  if checkHighMultiply then ioReturn () else panic "SMulH operand validation"
+  if checkDivTemps then ioReturn () else panic "signed division temporary supply"
   if checkFPWords then ioReturn () else panic "FP immediate encoding"
   if checkFPSpills then ioReturn () else panic "FP spill reuse or ordered branch"
   if checkFPLiterals then ioReturn () else panic "FP constant live range"

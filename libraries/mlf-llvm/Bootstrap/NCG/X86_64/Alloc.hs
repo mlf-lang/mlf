@@ -299,7 +299,7 @@ scan cc (Scan pos intervals live defined rev) i = case operands i of
           Tail _ args -> preferArgs cc 0 0 args outputs
           Return args -> preferReturns 0 0 args outputs
           DivRem MDivQuot d a _ -> preferPhys 0 d (preferPhys 0 a outputs)
-          DivRem MDivRem d a _ -> preferPhys 2 d (preferPhys 0 a outputs)
+          DivRem _ d a _ -> preferPhys 2 d (preferPhys 0 a outputs)
           ShiftVar _ _ _ amt -> preferPhys 1 amt outputs
           _ -> outputs
         clob = clobbers i

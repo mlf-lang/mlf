@@ -172,6 +172,7 @@ inspectLoop ctx@(InspectCtx cc policy returns) (InspectState pos low high state)
                 let hint = case op of
                       MDivQuot -> bit 0
                       MDivRem -> bit 2
+                      MDivSMulH -> bit 2
                     ops = writeR hint d (Crossing clobberDiv (readR b (Read pos (bit 0) a rev)))
                  in go (enlargeState nextPos low high next d) ops
               Overflow op d f a b ->

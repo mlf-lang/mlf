@@ -12,7 +12,7 @@ module Bootstrap.NCG.X86_64.Select where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
-import Bootstrap.NCG.LinearScan (shareFPLiterals)
+import Bootstrap.NCG.LinearScan (SignedDivPlan (..), planSignedDiv64, shareFPLiterals)
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
@@ -388,6 +388,67 @@ expand body@(Body tmp acc) code = case code of
   [first@(Address r _), last] -> Right (Body (afterInput tmp r) (last : first : acc))
   _ -> Right (Body (tmp - 6) (L.foldlStrict (\xs x -> x : xs) acc code))
 
+selectDiv :: Body -> Int -> LowValue -> Int -> Bool -> Either String Body
+selectDiv body@(Body tmp _) dst x d rem = case planSignedDiv64 d of
+  Nothing -> expand body (binary tmp dst LI64 (if rem then LSRem else LSDiv) x (LImm d))
+  Just plan -> Right (constantDiv body (VInt dst) x d rem plan)
+
+-- Every instruction before the result defines one fresh register.
+-- Thread the first unused id through optional steps; in particular an
+-- immediate dividend and a full-width remainder can exceed expand's six.
+constantDiv :: Body -> X64Reg -> LowValue -> Int -> Bool -> SignedDivPlan -> Body
+constantDiv (Body tmp acc) dst x d rem plan = case input tmp LI64 x of
+  Input a prefix ->
+    let start = if L.null prefix then tmp else tmp - 1
+        initial = L.foldlStrict (\xs i -> i : xs) acc prefix
+        -- Keep the block reversed, as in selectInst. A step always
+        -- consumes its id, a final instruction writes directly to dst.
+        step (Body n rev) make = Body (n - 1) (make (VInt n) : rev)
+        lastReg (Body n _) = VInt (n + 1)
+        finish (Body n rev) i = Body n (i : rev)
+        begin = Body start initial
+     in case plan of
+          DivOne -> if rem then Body tmp (Constant dst 0 : acc) else finish begin (Native (XMov dst a))
+          DivPow2 k neg ->
+            let sign = if k == 1 then begin else step begin (\r -> ShiftImm MSar r a 63)
+                bias = step sign (\r -> ShiftImm MShr r (if k == 1 then a else lastReg sign) (64 - k))
+                biased = step bias (\r -> Alu MAdd r a (lastReg bias))
+                t = lastReg biased
+                divide r = ShiftImm MSar r t k
+             in if rem
+                  then
+                    let prod =
+                          if k <= 31
+                            then step biased (\r -> AluImm MAnd r t (0 - shiftLInt 1 k))
+                            else let q = step biased divide in step q (\r -> ShiftImm MShl r (lastReg q) k)
+                     in finish prod (Alu MSub dst a (lastReg prod))
+                  else
+                    if neg
+                      then
+                        let q = step biased divide
+                            zero = step q (\r -> Constant r 0)
+                         in finish zero (Alu MSub dst (lastReg zero) (lastReg q))
+                      else finish biased (divide dst)
+          DivMagic magic shift fix ->
+            let m = step begin (\r -> Constant r magic)
+                hi = step m (\r -> DivRem MDivSMulH r a (lastReg m))
+                fixed = if fix == 0 then hi else step hi (\r -> Alu (if fix > 0 then MAdd else MSub) r (lastReg hi) a)
+                shifted = if shift == 0 then fixed else step fixed (\r -> ShiftImm MSar r (lastReg fixed) shift)
+                s = lastReg shifted
+                sign = step shifted (\r -> ShiftImm MShr r s 63)
+                quotient r = Alu MAdd r s (lastReg sign)
+             in if rem
+                  then
+                    let q = step sign quotient
+                        prod =
+                          if fitsImm32 d
+                            then step q (\r -> AluImm MMul r (lastReg q) d)
+                            else
+                              let dv = step q (\r -> Constant r d)
+                               in step dv (\r -> Alu MMul r (lastReg q) (lastReg dv))
+                     in finish prod (Alu MSub dst a (lastReg prod))
+                  else finish sign (quotient dst)
+
 selectInst :: Aliases -> Body -> LowInst -> Either String Body
 selectInst aliases body@(Body tmp _) i = case i of
   LCopy dst ty x ->
@@ -399,6 +460,8 @@ selectInst aliases body@(Body tmp _) i = case i of
               Literal n -> Constant d n
               Symbol name -> Address d name
           )
+  LBin dst LI64 LSDiv x (LImm d) -> selectDiv body dst (resolve aliases x) d False
+  LBin dst LI64 LSRem x (LImm d) -> selectDiv body dst (resolve aliases x) d True
   LBin dst ty op x y -> expand body (binary tmp dst ty op (resolve aliases x) (resolve aliases y))
   LCmp dst ty op x y -> expand body (comparison tmp dst ty op (resolve aliases x) (resolve aliases y))
   LSelect dst ty pred x y ->
