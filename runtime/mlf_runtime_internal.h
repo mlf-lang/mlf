@@ -103,7 +103,10 @@ struct MlfCompletionScope;
 struct MlfCompletion;
 struct MlfCompletionResume;
 struct kh_mlf_int_s;
-struct kh_mlf_tagged_s;
+typedef struct MlfSmallIntSlot {
+    MlfValue *key;
+    MlfValue *val;
+} MlfSmallIntSlot;
 
 typedef enum {
     HOLE, BUSY, INDIRECT, THUNK, APPLICATION, CLOSURE,
@@ -211,7 +214,14 @@ struct MlfObj {
         struct { size_t length; double *cells; } double_array;
         struct { size_t length; unsigned char *cells; } byte_array;
         struct kh_mlf_int_s *int_table;
-        struct kh_mlf_tagged_s *small_table;
+        struct {
+            MlfSmallIntSlot *slots;
+            uint32_t mask;
+            uint32_t size;
+            uint32_t upper_bound;
+            uint8_t shift;
+            uint8_t has_heap_val;
+        } small_table;
         struct { MlfValue *array, *index, *entry; } array_write;
         int boolean;
         struct { size_t length; char *bytes; size_t *indices; } string;
@@ -231,6 +241,9 @@ _Static_assert(offsetof(MlfObj, tag) == 0 && offsetof(MlfObj, flags) == 1 &&
                offsetof(MlfObj, aux) == 2 && offsetof(MlfObj, pad0) == 4 &&
                offsetof(MlfObj, as) == 8 && sizeof(MlfObj) == 32,
                "ABI v10 unified 8-byte header layout mismatch");
+_Static_assert(offsetof(MlfObj, as.small_table) +
+               sizeof(((MlfObj *)0)->as.small_table) <= sizeof(MlfObj),
+               "inline small_table header fits within 32-byte MlfObj");
 _Static_assert(offsetof(WideConstructor, header) == 0 &&
                offsetof(WideConstructor, count) == 8 &&
                offsetof(WideConstructor, fields) == 16,

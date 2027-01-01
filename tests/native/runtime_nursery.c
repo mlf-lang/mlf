@@ -6820,6 +6820,256 @@ static NOINLINE void test41_selector_queue(void) {
 }
 #endif
 
+static uint32_t t42_rd_u32(const void *base, size_t offset) {
+    uint32_t v = 0u;
+    memcpy(&v, (const char *)base + offset, sizeof v);
+    return v;
+}
+
+static uint8_t t42_rd_u8(const void *base, size_t offset) {
+    uint8_t v = 0u;
+    memcpy(&v, (const char *)base + offset, sizeof v);
+    return v;
+}
+
+static uint32_t t42_small_hash(int64_t n, uint8_t shift) {
+    uint64_t u = ((uint64_t)n << 1) | UINT64_C(1);
+    u ^= u >> 32;
+    return (uint32_t)((u * UINT64_C(0x9E3779B97F4A7C15)) >> shift);
+}
+
+static NOINLINE void test42_small_int_table_inline_edges(void) {
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+
+    MlfValue *wide_pos = mlf_integer("4611686018427387904");      /* 2^62 */
+    MlfValue *wide_neg = mlf_integer("-4611686018427387905");     /* -2^62 - 1 */
+    MlfValue *max_i64 = mlf_integer("9223372036854775807");       /* INT64_MAX */
+    MlfValue *min_i64 = mlf_integer("-9223372036854775808");      /* INT64_MIN */
+    g_roots[0] = wide_pos;
+    g_roots[1] = wide_neg;
+    g_roots[2] = max_i64;
+    g_roots[3] = min_i64;
+
+    /* 1. Empty SMALL_INT_TABLE reads, empty finalization, and empty promotions. */
+    {
+        uint64_t majors_before = mlf_gc_major_count();
+        for (int i = 0; i < 64; ++i) {
+            MlfValue *empty_ro = mlf_new_int_table();
+            void *raw = untag_val(empty_ro);
+            require(rd_ptr_at(raw, 8u) == NULL && t42_rd_u32(raw, 16u) == 0u &&
+                    t42_rd_u32(raw, 20u) == 0u && t42_rd_u32(raw, 24u) == 0u &&
+                    t42_rd_u8(raw, 29u) == 0u,
+                    "t42 empty small_table initial header");
+            require(rd_small(mlf_read_int_table(empty_ro, mk_small(i))) == 0, "t42 empty small read");
+            require(rd_small(mlf_read_int_table(empty_ro, g_roots[0])) == 0, "t42 empty wide read");
+        }
+        scrub_stack_16kb();
+        mlf_gc_collect(); /* finalizes empty SMALL_INT_TABLEs with slots == NULL */
+        if (mlf_gc_is_oldgen_active()) {
+            require(mlf_gc_major_count() > majors_before, "t42 empty table Major GC ran");
+        }
+
+        MlfValue *empty_pw = mlf_new_int_table();
+        g_roots[4] = empty_pw;
+        mlf_write_int_table(g_roots[4], g_roots[0], g_roots[2]);
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[4], g_roots[0]), g_roots[2])),
+                "t42 empty write-promote wide key");
+
+        MlfValue *empty_pa = mlf_new_int_table();
+        g_roots[5] = empty_pa;
+        require(rd_small(mlf_add_int_table(g_roots[5], g_roots[1], g_roots[3])) == 0,
+                "t42 empty add-promote miss returns 0");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[5], g_roots[1]), g_roots[3])),
+                "t42 empty add-promote stored value");
+        g_roots[4] = g_roots[5] = NULL;
+    }
+
+    /* 1b. Exact upper_bound hit-without-grow contract (cap=8, size=5 == upper_bound):
+     *     overwriting an existing key, writing/adding a boxed value, or overflowing
+     *     a small value on a hit must NEVER grow; only a true 6th-key miss grows. */
+    {
+        int64_t smax = (INT64_C(1) << 62) - 1;
+        MlfValue *tbl = mlf_new_int_table();
+        g_roots[9] = tbl;
+        for (int64_t k = 10; k < 15; ++k) {
+            require(rd_small(mlf_add_int_table(g_roots[9], mk_small(k), mk_small(k))) == 0,
+                    "t42 cap8 fill miss");
+        }
+        void *raw = untag_val(g_roots[9]);
+        void *slots_cap8 = rd_ptr_at(raw, 8u);
+        require(slots_cap8 != NULL && t42_rd_u32(raw, 16u) == 7u &&
+                t42_rd_u32(raw, 20u) == 5u && t42_rd_u32(raw, 24u) == 5u &&
+                t42_rd_u8(raw, 29u) == 0u,
+                "t42 cap8 exact upper_bound state");
+        /* Small overwrite hit at size == upper_bound */
+        mlf_write_int_table(g_roots[9], mk_small(10), mk_small(smax));
+        require(rd_ptr_at(raw, 8u) == slots_cap8 && t42_rd_u32(raw, 16u) == 7u &&
+                t42_rd_u32(raw, 20u) == 5u,
+                "t42 cap8 small overwrite hit must not grow");
+        /* Overflow slow-add hit (smax + 1 -> boxed 2^62) at size == upper_bound */
+        require(rd_small(mlf_add_int_table(g_roots[9], mk_small(10), mk_small(1))) == smax,
+                "t42 cap8 overflow hit prev");
+        require(rd_ptr_at(raw, 8u) == slots_cap8 && t42_rd_u32(raw, 16u) == 7u &&
+                t42_rd_u32(raw, 20u) == 5u && t42_rd_u8(raw, 29u) == 1u,
+                "t42 cap8 overflow slow-add hit must not grow");
+        /* Boxed-old + 0 slow-add hit at size == upper_bound */
+        require(mlf_truth(mlf_eq_int(mlf_add_int_table(g_roots[9], mk_small(10), mk_small(0)), g_roots[0])),
+                "t42 cap8 boxed-old add-zero prev");
+        require(rd_ptr_at(raw, 8u) == slots_cap8 && t42_rd_u32(raw, 16u) == 7u &&
+                t42_rd_u32(raw, 20u) == 5u,
+                "t42 cap8 boxed-old slow-add hit must not grow");
+        /* Boxed write hit at size == upper_bound */
+        mlf_write_int_table(g_roots[9], mk_small(11), g_roots[1]);
+        require(rd_ptr_at(raw, 8u) == slots_cap8 && t42_rd_u32(raw, 16u) == 7u &&
+                t42_rd_u32(raw, 20u) == 5u,
+                "t42 cap8 boxed write hit must not grow");
+        /* True 6th-key miss MUST grow cap 8 -> 16 (mask=15, size=6, upper_bound=10) */
+        require(rd_small(mlf_add_int_table(g_roots[9], mk_small(15), mk_small(99))) == 0,
+                "t42 cap8 true 6th miss");
+        require(t42_rd_u32(raw, 16u) == 15u && t42_rd_u32(raw, 20u) == 6u &&
+                t42_rd_u32(raw, 24u) == 10u,
+                "t42 cap8 true 6th miss must grow to cap 16");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[9], mk_small(10)), g_roots[0])) &&
+                mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[9], mk_small(11)), g_roots[1])) &&
+                rd_small(mlf_read_int_table(g_roots[9], mk_small(15))) == 99,
+                "t42 cap8->16 entries intact");
+        g_roots[9] = NULL;
+    }
+
+    /* 2. Wrap-around (i0 == mask, i0 == mask-1) & >=4-slot collision probe chain
+     *    in a cap-16 SMALL_INT_TABLE (shift=60, mask=15, upper_bound=10). */
+    {
+        int64_t bucket15[6];
+        int64_t bucket14[2];
+        int n15 = 0, n14 = 0;
+        for (int64_t cand = 1; (n15 < 6 || n14 < 2) && cand < 100000; ++cand) {
+            uint32_t h = t42_small_hash(cand, 60u);
+            if (h == 15u && n15 < 6) bucket15[n15++] = cand;
+            else if (h == 14u && n14 < 2) bucket14[n14++] = cand;
+        }
+        require(n15 == 6 && n14 == 2, "t42 failed to synthesize cap-16 collision keys");
+
+        MlfValue *tbl = mlf_new_int_table();
+        g_roots[6] = tbl;
+        /* Insert 8 keys so table grows 8 -> 16 (size=8 < upper_bound=10) with
+         * bucket15[0..5] wrapping from slot 15 across 0..4 (chain length >= 6). */
+        for (int i = 0; i < 6; ++i) {
+            require(rd_small(mlf_add_int_table(g_roots[6], mk_small(bucket15[i]), mk_small(10 + i))) == 0,
+                    "t42 wrap chain miss");
+        }
+        for (int i = 0; i < 2; ++i) {
+            require(rd_small(mlf_add_int_table(g_roots[6], mk_small(bucket14[i]), mk_small(100 + i))) == 0,
+                    "t42 mask-1 chain miss");
+        }
+        /* Hit every position: hit0 (slot 15), hit1 across wrap (slot 0), and
+         * deep loop (slots 1..4), plus misses on the same wrap-around chain. */
+        for (int i = 0; i < 6; ++i) {
+            MlfValue *prev = mlf_add_int_table(g_roots[6], mk_small(bucket15[i]), mk_small(1000));
+            require(rd_small(prev) == 10 + i, "t42 wrap chain hit prev");
+            require(rd_small(mlf_read_int_table(g_roots[6], mk_small(bucket15[i]))) == 1010 + i,
+                    "t42 wrap chain hit updated");
+        }
+        for (int i = 0; i < 2; ++i) {
+            MlfValue *prev = mlf_add_int_table(g_roots[6], mk_small(bucket14[i]), mk_small(2000));
+            require(rd_small(prev) == 100 + i, "t42 mask-1 hit prev");
+            require(rd_small(mlf_read_int_table(g_roots[6], mk_small(bucket14[i]))) == 2100 + i,
+                    "t42 mask-1 hit updated");
+        }
+        /* Find a 7th distinct key hashing to bucket 15 to test miss past a full
+         * wrap-around chain without modifying earlier keys. */
+        int64_t miss15 = 0;
+        for (int64_t cand = bucket15[5] + 1; cand < 100000; ++cand) {
+            if (t42_small_hash(cand, 60u) == 15u) { miss15 = cand; break; }
+        }
+        require(miss15 != 0, "t42 failed to find miss15");
+        require(rd_small(mlf_read_int_table(g_roots[6], mk_small(miss15))) == 0,
+                "t42 read miss past wrap chain");
+        require(rd_small(mlf_add_int_table(g_roots[6], mk_small(miss15), mk_small(77))) == 0,
+                "t42 add miss past wrap chain");
+        require(rd_small(mlf_read_int_table(g_roots[6], mk_small(miss15))) == 77,
+                "t42 add miss stored");
+        g_roots[6] = NULL;
+    }
+
+    /* 3. Multi-doubling growth (0 -> 8 -> ... -> 16384), pure-small GC skip
+     *    (has_heap_val == 0), overflow to boxed (has_heap_val 0 -> 1) + Major GC
+     *    under MLF_GC_VERIFY=2, and promotion preserving all entries. */
+    {
+        MlfValue *tbl_pure = mlf_new_int_table();
+        MlfValue *tbl_ovf = mlf_new_int_table();
+        g_roots[7] = tbl_pure;
+        g_roots[8] = tbl_ovf;
+
+        for (int64_t k = -5000; k < 5000; ++k) {
+            if ((k & 1) == 0) {
+                mlf_write_int_table(g_roots[7], mk_small(k), mk_small(k * 2 + 1));
+            } else {
+                require(rd_small(mlf_add_int_table(g_roots[7], mk_small(k), mk_small(k * 2 + 1))) == 0,
+                        "t42 10k growth add miss");
+            }
+        }
+        /* Pure-small table: Major GC exercises has_heap_val==0 O(1) skip + VERIFY=2 check. */
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        for (int64_t k = -5000; k < 5000; ++k) {
+            MlfValue *prev = mlf_add_int_table(g_roots[7], mk_small(k), mk_small(3));
+            require(rd_small(prev) == k * 2 + 1, "t42 10k hit prev after GC");
+            require(rd_small(mlf_read_int_table(g_roots[7], mk_small(k))) == k * 2 + 4,
+                    "t42 10k hit value");
+        }
+
+        /* Positive & negative 63-bit boundary overflow in mlf_add_int_table:
+         * has_heap_val transitions 0 -> 1 and freshly allocated OldGen INTEGERs
+         * must survive Major GC with no stack root. */
+        int64_t smax = (INT64_C(1) << 62) - 1;
+        int64_t smin = -(INT64_C(1) << 62);
+        mlf_write_int_table(g_roots[8], mk_small(1), mk_small(smax));
+        mlf_write_int_table(g_roots[8], mk_small(2), mk_small(smin));
+        mlf_gc_collect(); /* still has_heap_val == 0 */
+        require(rd_small(mlf_add_int_table(g_roots[8], mk_small(1), mk_small(1))) == smax,
+                "t42 smax+1 overflow prev");
+        require(rd_small(mlf_add_int_table(g_roots[8], mk_small(2), mk_small(-1))) == smin,
+                "t42 smin-1 overflow prev");
+        /* Drop any stack copies of the boxed results and run two Major GCs. */
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        mlf_gc_collect();
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[8], mk_small(1)), g_roots[0])),
+                "t42 smax+1 boxed value survived Major GC");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[8], mk_small(2)), g_roots[1])),
+                "t42 smin-1 boxed value survived Major GC");
+        /* Boxed -> small -> boxed round-trip retains has_heap_val == 1 safely. */
+        MlfValue *prev_b = mlf_add_int_table(g_roots[8], mk_small(1), mk_small(-1));
+        require(mlf_truth(mlf_eq_int(prev_b, g_roots[0])), "t42 boxed-1 prev");
+        require(rd_small(mlf_read_int_table(g_roots[8], mk_small(1))) == smax, "t42 boxed-1 small");
+        require(rd_small(mlf_add_int_table(g_roots[8], mk_small(1), mk_small(2))) == smax,
+                "t42 small+2 re-overflow prev");
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[8], mk_small(1)),
+                                     mlf_integer("4611686018427387905"))),
+                "t42 re-overflowed boxed value survived Major GC");
+
+        /* Promote populated 10k table with wide key + boxed value and verify all survive GC. */
+        mlf_write_int_table(g_roots[7], g_roots[3], g_roots[2]);
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[7], g_roots[3]), g_roots[2])),
+                "t42 promoted 10k table wide key");
+        for (int64_t k = -5000; k < 5000; ++k) {
+            require(rd_small(mlf_read_int_table(g_roots[7], mk_small(k))) == k * 2 + 4,
+                    "t42 promoted 10k table small key");
+        }
+        g_roots[7] = g_roots[8] = NULL;
+    }
+
+    for (int i = 0; i < 32; ++i) g_roots[i] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+}
+
 int main(int argc, char **argv) {
     mlf_require_runtime_v10_abi();
 #if defined(MLF_SELECTOR_QUEUE_TEST)
@@ -6906,6 +7156,7 @@ int main(int argc, char **argv) {
     test39_byte_array_inline_pin_promote_and_mutate();
     test40_phase1a_major_gc_indirect_shortcircuit();
     test41_selectors();
+    test42_small_int_table_inline_edges();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
