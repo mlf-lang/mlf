@@ -56,7 +56,7 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as Checked
 import Control.Exception (SomeException, bracket, evaluate, try)
 import Control.Monad (forM_, unless)
-import Data.List (foldl', isInfixOf)
+import Data.List (foldl', isInfixOf, isPrefixOf)
 import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as P
 import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
@@ -81,13 +81,16 @@ contract (chunks, workers, uses) =
 
 checkHelperPaths :: (LowFunction -> IO ()) -> LowFunction -> IO ()
 checkHelperPaths verify rawFn =
-  forM_ [NCG.helperInput rawFn, NCG.specializedInput (Specialize.specialize rawFn)] $ \input -> do
-    verify (SM.inputFunction input)
-    _ <- checked (Arm64Lower.lowerInput Arm64Frame.DarwinArm64ABI ArmVerify.OptInPublicPair input)
-    _ <- checked (Arm64Lower.lowerInput Arm64Frame.LinuxAAPCS64 ArmVerify.OptInPublicPair input)
-    _ <- checked (X64Lower.lowerInput X64Phys.ABISysV64 (X64Verify.StrictReturns (const T.Nothing)) input)
-    _ <- checked (X64Lower.lowerInput X64Phys.ABIWin64 (X64Verify.StrictReturns (const T.Nothing)) input)
-    pure ()
+  forM_ [NCG.helperInput rawFn, NCG.specializedInput (Specialize.specialize rawFn)] (checkInput verify)
+
+checkInput :: (LowFunction -> IO ()) -> SM.Input -> IO ()
+checkInput verify input = do
+  verify (SM.inputFunction input)
+  _ <- checked (Arm64Lower.lowerInput Arm64Frame.DarwinArm64ABI ArmVerify.OptInPublicPair input)
+  _ <- checked (Arm64Lower.lowerInput Arm64Frame.LinuxAAPCS64 ArmVerify.OptInPublicPair input)
+  _ <- checked (X64Lower.lowerInput X64Phys.ABISysV64 (X64Verify.StrictReturns (const T.Nothing)) input)
+  _ <- checked (X64Lower.lowerInput X64Phys.ABIWin64 (X64Verify.StrictReturns (const T.Nothing)) input)
+  pure ()
 
 assert :: String -> Bool -> IO ()
 assert label value = unless value (fail label)
@@ -131,6 +134,7 @@ run = do
   doublePrimitives
   doubleArrayWorkers
   directArrayOperands
+  readyIOWorkers
   doubleTailWorkers
   let int = T.XCon "Int" []
       unit = T.XCon "()" []
@@ -889,7 +893,7 @@ directArrayOperands = do
         verify fn
         checkHelperPaths verify fn
         let (_, clean) = NCG.cleanLowResult (Specialize.specialize fn)
-        checkHelperPaths verify clean
+        checkInput verify (NCG.specializedInput clean)
         pure fn
       direct = emit [LGc, LGc] (\vs -> Closure.localScope [arr, i] vs [0, 1]) (Lower.DirectResult Lower.Return)
       code (LowFunction _ _ _ _ bs) = [o | LowBlock _ _ ops _ <- bs, o <- ops]
@@ -926,6 +930,13 @@ directArrayOperands = do
     assert "reject escape, hidden uses, or an exhausted budget" (not (accept b))
   forM_ [IR.CLam x IR.RepPtr escape, rec x, join x, alt x, IR.CLet x IR.RepDouble one escape, bind readAt x IR.RepDouble escape] $ \b ->
     assert "a shadowed binder cannot use the read" (accept b)
+
+  let useHidden captures =
+        let f = A.WorkerFunction [i] (if null captures then var i else var x) captures S.empty (A.EntryDemand [] False)
+            fs = M.singleton y f
+            withWorker = Closure.Context fs IS.empty IM.empty M.empty N.emptyBindings (N.FusedEntry True) WW.emptyCodegenFacts info
+         in Lower.localDoubleRead withWorker True x (ret (IR.CApp (var y) (IR.CInt 0)))
+  assert "a named worker can capture an otherwise invisible read" (useHidden [] && not (useHidden [x]))
 
   let byte = put T.PWriteByteArray
   LowFunction _ _ _ _ bs <- direct (byte (var i))
@@ -965,6 +976,141 @@ directArrayOperands = do
     fn <- direct (store (convert (IR.CInt v)))
     assert "only small tags select signed conversion" $
       raw fn && length [() | LUnary _ LF64 LSIToFP _ <- code fn] == 1 && "mlf_int_to_double" `elem` calls fn
+
+-- Drive the actual entry jobs and declarations, including the miss path.
+readyIOWorkers :: IO ()
+readyIOWorkers = do
+  let [self, src, dst, end, off, ix, cell, done, delta] = [T.XName k "io" | k <- [1 .. 9]]
+      v = IR.CVar
+      op p = IR.mkApp (IR.CPrim p)
+      bind act name rep body = op T.PIOBind [act, IR.CLam name rep body]
+      ret a = op T.PIOReturn [a]
+      plus a b = op T.PAddInt [a, b]
+      params = [src, dst, end, off, ix]
+      args = map v params
+      again = IR.mkApp (v self) (take 4 args ++ [plus (v ix) (IR.CInt 1)])
+      readByte = op T.PReadByteArray [v src, v ix]
+      put address byte = op T.PWriteByteArray [v dst, address, v byte]
+      body byte written address = op T.PIfThenElse [op T.PLtInt [v ix, v end], bind readByte byte IR.RepInt (bind (put address byte) written IR.RepPtr again), ret (IR.CCon "()")]
+      worker term ps caps order = A.WorkerFunction ps term caps (S.fromList IR.compareXName order) (A.EntryDemand order False)
+      loop byte written = worker (body byte written (plus (v off) (v ix))) params [] [ix, end]
+      copy = loop cell done
+      unit = N.FusedEntry True
+      mode = Core.DirectIOVal
+      context = setup unit IM.empty
+      setup entryMode reps f =
+        let fs = M.singleton self f
+            info = Closure.UnitInfo IM.empty (A.letBodyDemands fs) M.empty IM.empty (IM.singleton 1 (Std.length (A.parameters f), mode)) M.empty reps
+         in Closure.Context fs IS.empty IM.empty (M.singleton "()" (1, 0)) N.emptyBindings entryMode WW.emptyCodegenFacts info
+      checkedFn ctx fn = do
+        let sig s = case M.lookup H.v_compareString s (Lower.declarations ctx []) of
+              T.Nothing -> case runtimeSignature s of
+                T.Nothing -> NativeHelpers.helperSignature s
+                found -> found
+              found -> found
+            verify = checked . verifyLow sig
+            (_, clean) = NCG.cleanLowResult (Specialize.specialize fn)
+        checkHelperPaths verify fn
+        checkInput verify (NCG.specializedInput clean)
+      caller f known actual = do
+        let ctx = context f
+            emit vs = Lower.callIO ctx (Closure.localScope params vs known) Lower.Return self f mode actual
+        (fn, supply) <- checked (Closure.entryFunction "caller" False (replicate 5 LGc) [LGc] emit Closure.initial)
+        checkedFn ctx fn
+        pure (fn, supply)
+      entry f supply@(Closure.Supply _ jobs _ _ _ _) name = do
+        [(s, ts, build)] <- pure [(sym, tys, b) | Closure.Job sym tys b <- jobs, H.unpack sym == name]
+        (fn, _) <- checked (Closure.entryFunction s False ts [LGc] build supply)
+        checkedFn (context f) fn
+        pure fn
+      blocks (LowFunction _ _ _ _ bs) = bs
+      code fn = [o | LowBlock _ _ ops _ <- blocks fn, o <- ops]
+      tails fn = [H.unpack name | LowBlock _ _ _ (LTail (LSymbol name) _) <- blocks fn]
+      forced fn = [r | LCall _ (LSymbol name) [(LGc, LReg r)] <- code fn, H.unpack name == "mlf.force"]
+      calls fn = [H.unpack name | LCall _ (LSymbol name) _ <- code fn]
+      hot = H.unpack (Lower.readyIOSymbol self)
+      cold = H.unpack (Lower.ioSymbol self)
+      full = [0 .. 4]
+  assert "only bounded, fused executing workers with a lazy slot" $
+    Lower.readyIO (context copy) mode copy
+      && not (Lower.readyIO (setup (N.RootEntry True [] [] [] []) IM.empty copy) mode copy)
+      && not (Lower.readyIO (context copy) Core.DirectIOAct copy)
+      && not (Lower.readyIO (context copy) mode (worker (bind (op T.PReadDoubleArray [v src, v ix]) cell IR.RepDouble (ret (v cell))) params [] []))
+      && not (Lower.readyIO (context copy) mode (worker (A.functionBody copy) params [] params))
+      && not (Lower.readyIO (context copy) mode (worker (foldl' (\b _ -> IR.CLet done IR.RepInt (IR.CInt 0) b) (A.functionBody copy) [1 .. 600 :: Int]) params [] []))
+  (unknown, jobs) <- caller copy [] args
+  assert "demand order precedes the lazy entry" (forced unknown == [4, 2] && tails unknown == [cold])
+  guarded <- entry copy jobs cold
+  let guards = [(x, y, slow) | LowBlock _ [] [LCall [(y, LGc)] (LSymbol s) [(LGc, LReg x)], LUnary bits LI64 (LBitcast LGc) (LReg r), LCmp test LI64 LNe (LReg b) (LImm 0)] (LBranch (LReg c) _ (LowEdge slow [])) <- blocks guarded, H.unpack s == "mlf_peek", r == y, b == bits, c == test]
+  case guards of
+    [(0, a, j), (1, b, k), (3, c, l)] ->
+      assert "peek only lazy slots, branch immediately, pass canonical handles, keep originals on miss" $
+        j == k
+          && k == l
+          && 0 `elem` forced guarded
+          && 1 `elem` forced guarded
+          && [[r | (LGc, LReg r) <- xs] | LowBlock _ _ _ (LTail (LSymbol name) xs) <- blocks guarded, H.unpack name == hot] == [[a, b, 2, c, 4]]
+    _ -> fail "unexpected peek dispatch"
+  ready <- entry copy jobs hot
+  assert "ready self tail, base-only bulk copy and offset word loop" $
+    tails ready == [hot]
+      && null (forced ready)
+      && "mlf_peek" `notElem` calls ready
+      && length [() | LCall _ (LSymbol s) [(LPtr, _), (LPtr, _), (LI64, _)] <- code ready, H.unpack s == "memmove"] == 1
+      && length [() | LStore LI64 _ _ 0 <- code ready] == 1
+      && length [() | LStore LI8 _ _ 0 <- code ready] == 2
+  (direct, _) <- caller copy [0, 1, 3] args
+  assert "the strict slots are evaluated in order before a direct ready transfer" (forced direct == [4, 2] && tails direct == [hot])
+  (bottom, _) <- caller copy full (take 3 args ++ [op T.PQuotInt [v off, IR.CInt 0], v ix])
+  assert "a possibly failing lazy expression stays suspended" (tails bottom == [cold])
+  let captured = worker (bind readByte cell IR.RepInt (put (v ix) cell)) (tail params) [src] [ix]
+  (miss, _) <- caller captured (tail full) (tail args)
+  (hit, _) <- caller captured full (tail args)
+  assert "all implicit captures must be ready" (tails miss == [cold] && tails hit == [hot])
+  let near = worker (body cell done (plus (v off) (IR.CInt 0))) params [] [ix, end]
+      scalar fn = "memmove" `notElem` calls fn && null [() | LStore LI64 _ _ _ <- code fn]
+  forM_ (near : [loop byte written | (byte, written) <- [(end, done), (off, done), (ix, done), (cell, end), (cell, off), (cell, ix), (cell, cell)]]) $ \f -> do
+    (_, pending) <- caller f full args
+    fn <- entry f pending hot
+    let specialized = Specialize.specialize fn
+        (_, clean) = NCG.cleanLowResult specialized
+    assert "a different address or shadowed copy binder stays scalar" (all scalar [fn, specialized, clean])
+  let reps = IM.fromList [(IR.xNameId p, IR.RepInt) | p <- tail params]
+      single = worker (bind readByte cell IR.RepInt (op T.PWriteByteArray [v src, v ix, v cell])) params [] [ix]
+      handoff = worker (bind readByte cell IR.RepInt again) params [] [ix, end]
+      forward rest = worker (bind (put (v ix) ix) done IR.RepPtr rest) params [] [ix, end]
+      stages = forward (bind (IR.mkApp (v delta) args) cell IR.RepPtr again)
+  forM_ [IM.empty, reps] $ \hints -> do
+    let eligible f = Lower.readyIO (setup unit hints f) mode f
+    assert "count distinct array operands independently of slot representations" $
+      eligible copy && eligible handoff && eligible stages && not (eligible single || eligible (forward again))
+  let ctx = context copy
+      readTable = op T.PReadIntTable [v src, v ix]
+      write t key val = bind (op T.PWriteIntTable [t, key, val]) done IR.RepPtr (ret (v cell))
+      update = write (v src) (v ix)
+      emit want body' = do
+        let exit = if want then Lower.DirectResult Lower.Return else Lower.IOAction T.Nothing Lower.Return
+            go vs = Lower.lower ctx (Closure.localScope [src, ix, delta] vs []) exit (bind readTable cell IR.RepInt body')
+        (fn, _) <- checked (Closure.entryFunction "update" False [LGc, LGc, LGc] [LGc] go Closure.initial)
+        checkedFn ctx fn
+        pure fn
+      rejects t key term = case Lower.tableUpdate ctx cell t key term of
+        T.Nothing -> True
+        _ -> False
+      sumExpr = plus (v cell) (v delta)
+  forM_ [sumExpr, plus (v delta) (v cell)] $ \expr -> do
+    fn <- emit True (update expr)
+    assert "evaluate table, key and increment in order and return the previous value" $
+      forced fn == [0, 1, 2]
+        && calls fn == replicate 3 "mlf.force" ++ ["mlf_add_int_table"]
+        && [r | LCall [(r, LGc)] (LSymbol s) _ <- code fn, H.unpack s == "mlf_add_int_table"] == [r | LowBlock _ _ _ (LRet [LReg r]) <- blocks fn]
+  descriptor <- emit False (update sumExpr)
+  assert "building the next action cannot perform an update" ("mlf_add_int_table" `notElem` calls descriptor)
+  let complex = plus (v ix) (IR.CInt 1)
+  assert "distinct, shadowed or computed keys, changed table, and dependencies on old are excluded" $
+    all (rejects (v src) (v ix)) [write (v dst) (v ix) sumExpr, write (v src) (v off) sumExpr, update (plus (v cell) (plus (v cell) (IR.CInt 1)))]
+      && rejects (v src) (v cell) (write (v src) (v cell) sumExpr)
+      && rejects (v src) complex (write (v src) complex sumExpr)
 
 -- Only the result of the boxed equality on this counter may choose
 -- the exit edge. The decrement consumes the same incoming slot.
@@ -1416,27 +1562,53 @@ callbackCache = do
       identities ty = pair id (int, id) (ty, id)
       convert v = T.XApp (T.XPrimitive T.PDoubleToBits []) (T.XApp (T.XPrimitive T.PIntToDouble []) v)
       conversions = pair (const int) (int, convert)
-      cold term count = do
+      -- Only the lazy, forwarded z changes representation. The two
+      -- checked terms have the same erased input key and one array.
+      ioPair ty =
+        let [f, a, n, z, u, b, m, w, y] = [T.XName i "arg" | i <- [1150 .. 1158]]
+            array = T.XCon "ByteArray" []
+            unit = T.XCon "()" []
+            pairTy = T.XCon "Pair" [ty, ty]
+            io t = T.XCon "IO" [t]
+            fn t = foldr T.XArrow (io t) [array, int, ty]
+            lam buf ix arg body = T.XAbs buf array (T.XAbs ix int (T.XAbs arg ty body))
+            v = T.XVarTerm
+            op p ts = foldl' T.XApp (T.XPrimitive p ts)
+            both t t' x x' = T.XApp (T.XApp (T.XConstructor "Pair" [t, t']) x) x'
+            one = T.XIntTerm 1
+            next = foldl' T.XApp (v f) [v a, op T.PSubInt [] [v n, one], v z]
+            store = op T.PWriteByteArray [] [v a, T.XIntTerm 0, one]
+            step = op T.PIOBind [unit, ty] [store, T.XAbs u unit next]
+            rhs = lam a n z (op T.PIfThenElse [io ty] [op T.PLtInt [] [v n, one], op T.PIOReturn [ty] [v z], step])
+            call = foldl' T.XApp (v f) [v b, v m, v w]
+            finish = T.XAbs y ty (op T.PIOReturn [pairTy] [both ty ty (v y) (v y)])
+            use = lam b m w (op T.PIOBind [ty, pairTy] [call, finish])
+         in T.XWithData [decl] (T.XLetRec [(f, fn ty, rhs)] (both (fn ty) (fn pairTy) (v f) use))
+      cold expected term = do
         c <- checked (Checked.check term)
         k <- checked (LLVM.checkedInputKey False c)
         unit <- LLVM.preparedNativeUnit <$> checked (LLVM.prepareChecked False c)
-        let collect _ acc (LowFunction n _ _ _ _) = T.Right (if take 13 (H.unpack n) == "mlf.callback." then acc + 1 else acc)
-        Lower.Lowered actual _ _ _ <- checked (Lower.foldNative collect (0 :: Int) unit)
-        assert ("cold callback count " ++ show (actual, count)) (actual == count)
+        let collect _ acc (LowFunction n _ _ _ _) = T.Right (H.unpack n : acc)
+        Lower.Lowered names _ _ _ <- checked (Lower.foldNative collect [] unit)
+        forM_ expected $ \(prefix, count) -> do
+          let actual = length (filter (isPrefixOf prefix) names)
+          assert ("cold entry count " ++ prefix ++ show (actual, count)) (actual == count)
         N.NativeObject bytes _ _ <- checked =<< NCG.emitObject unit
         digest <- P.byteArrayDigest bytes
         pure (c, k, bytes, digest)
+      callbacks count = cold [("mlf.callback.", count)]
+      ioWorker = cold [("mlf.io.worker.", 1), ("mlf.io.ready.", 0)] . ioPair
       verify dir hit (term, _, bytes, digest) = do
         let lower unit = if hit then fail "unexpected native cache miss" else NCG.emitObject unit
         Cache.ObjectResult obj hash reused prepared _ _ _ <-
           checked =<< Cache.emitCachedObject lower [] (H.literal (replicate 64 'a')) "callbacks" (H.literal dir) term
         assert "native cache hit level" (reused == hit && not prepared)
-        assert "cached callback digest differs from cold" (hash == digest)
-        P.byteArrayEqual obj bytes >>= assert "cached callback object differs from cold"
-      comparePair shared a@(_, k, bs, _) b@(_, k', bs', _) = do
-        assert "native callback input keys" ((k == k') == shared)
+        assert "cached object digest differs from cold" (hash == digest)
+        P.byteArrayEqual obj bytes >>= assert "cached object differs from cold"
+      comparePair shared a@(_, k, bs, h) b@(_, k', bs', h') = do
+        assert "native input keys" ((k == k') == shared)
         same <- P.byteArrayEqual bs bs'
-        assert "native cold callback objects" (same == shared)
+        assert "native cold objects and digests" (same == shared && (h == h') == shared)
         base <- getTemporaryDirectory
         forM_ [(a, b), (b, a)] $ \(first, second) ->
           bracket (openBinaryTempFile base "mlf-callbacks") (removeFile . fst) $ \(path, handle) -> do
@@ -1447,12 +1619,15 @@ callbackCache = do
               verify dir shared second
               verify dir True first
               verify dir True second
-  ii <- cold (identities int) 1
-  ib <- cold (identities bool) 1
+  ii <- callbacks 1 (identities int)
+  ib <- callbacks 1 (identities bool)
   comparePair True ii ib
-  ci <- cold (conversions (int, convert)) 1
-  cp <- cold (conversions (poly, \v -> convert (T.XTypeApp v T.XElim))) 2
+  ci <- callbacks 1 (conversions (int, convert))
+  cp <- callbacks 2 (conversions (poly, \v -> convert (T.XTypeApp v T.XElim)))
   comparePair False ci cp
+  zi <- ioWorker int
+  zs <- ioWorker (T.XCon "String" [])
+  comparePair True zi zs
 
 checkTailPadding :: IO ()
 checkTailPadding = do
