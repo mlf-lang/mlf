@@ -69,6 +69,29 @@ cell array index byte = do
   offset <- if byte then result index else binary LI64 LShl index (LImm 3)
   binary LPtr LAdd cells offset
 
+-- Only a tagged Int in [0,255] can skip the runtime's type and range
+-- checks. In particular, a pointer with a small payload is not a byte.
+numericByte :: LowValue -> Build Supply LowValue
+numericByte x = do
+  bits <- cast LGc LI64 x
+  -- Compare tagged bits first. Only the odd edge proves that shifting
+  -- yields a scalar when the other edge calls a returning helper.
+  small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+  fits <- compareValue LI64 LULt bits (LImm 512)
+  ok <- binary LI1 LAnd small fits
+  let fast = do
+        n <- binary LI64 LAShr bits (LImm 1)
+        define (\r -> LUnary r LI8 (LTrunc LI64) n)
+  choice LI8 ok fast (runtime "mlf_byte" [x])
+
+-- Keep the GC-visible base, never an interior pointer, across the value
+-- computation. Both the index check and any forcing must precede cell.
+storeCell :: LowValue -> LowValue -> LowType -> Bool -> LowValue -> Build Supply LowValue
+storeCell array index t byte value = do
+  address <- cell array index byte
+  emit (LStore t value address 0)
+  result (LImm 12)
+
 arrayOperation :: Primitive -> [Build Supply LowValue] -> Build Supply LowValue
 arrayOperation = arrayOperationWith False
 
@@ -85,12 +108,7 @@ arrayOperationWith skipStWb p args = case args of
     let read t byte = do
           address <- cell array index byte
           load t address 0
-        store t byte value = do
-          -- Reconstruct the address after the last potentially collecting
-          -- call so the GC-visible base stays live across value evaluation.
-          address <- cell array index byte
-          emit (LStore t value address 0)
-          result (LImm 12)
+        store = storeCell array index
     case (p, rest) of
       (PReadByteArray, []) -> do
         b <- read LI8 True
@@ -119,16 +137,13 @@ arrayOperationWith skipStWb p args = case args of
         store LGc False x
       (PWriteByteArray, [third]) -> do
         x <- third
-        b <- runtime "mlf_byte" [x]
+        b <- numericByte x
         store LI8 True b
-      (PWriteDoubleArray, [third]) -> do
-        x <- third
-        d <- load LF64 x 0
-        store LF64 False d
       _ -> failure "invalid direct array operation"
   _ -> failure "missing direct array operand"
 
--- Callers must prove Core.isDirectIOPrimitive, including arity. IO errors,
+-- Executing Double writes take a scalar value builder instead. All other
+-- callers must prove Core.isDirectIOPrimitive, including arity. IO errors,
 -- handlers and asynchronous actions always use the runtime's action loop.
 ioOperation :: Primitive -> [Build Supply LowValue] -> [Build Supply LowValue] -> Build Supply LowValue
 ioOperation p strict lazy =
