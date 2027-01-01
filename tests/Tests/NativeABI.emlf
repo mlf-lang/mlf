@@ -107,7 +107,7 @@ llvmFrom action directory source runtime macros objects = do
  return binary
 rawConsole :: IO ()
 rawConsole = H.withScratch (\directory -> do
- let source = "do { a <- getByteLine; n <- lengthByteArray a; putBytes a 0 n; b <- getByteLine; m <- lengthByteArray b; putBytes b 0 m; end <- getByteLine; size <- lengthByteArray end; printInt size }"
+ let source = "main = do { a <- getByteLine; n <- lengthByteArray a; putBytes a 0 n; b <- getByteLine; m <- lengthByteArray b; putBytes b 0 m; end <- getByteLine; size <- lengthByteArray end; printInt size }"
  writeFile (directory ++ "/console.emlf") source
  let inputBytes = Bytes.pack [0, 255, 128, 10, 129, 65]
  Bytes.writeFile (directory ++ "/input") inputBytes

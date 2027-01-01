@@ -318,8 +318,8 @@ def main():
         race_link.symlink_to(race_parent)
         src_alpha = race_parent / "Alpha.emlf"
         src_beta = race_parent / "Beta.emlf"
-        src_alpha.write_text('-- mlf:syntax mlf-haskell-v1\nputStrLn "alpha-build"\n', encoding="utf-8")
-        src_beta.write_text('-- mlf:syntax mlf-haskell-v1\nputStrLn "beta-build"\n', encoding="utf-8")
+        src_alpha.write_text('-- mlf:syntax mlf-haskell-v1\nmain = putStrLn "alpha-build"\n', encoding="utf-8")
+        src_beta.write_text('-- mlf:syntax mlf-haskell-v1\nmain = putStrLn "beta-build"\n', encoding="utf-8")
         for round_idx in range(3):
             shared_dir = race_parent / f"shared-build-{round_idx}"
             # Second process uses symlink + trailing slash to verify canonical parent lock alignment.
