@@ -49,25 +49,55 @@ tagSmall x = do
 indexValue :: LowValue -> LowValue -> Build Supply LowValue
 indexValue array value = do
   size <- load LI64 array 0
-  bits <- cast LGc LI64 value
-  index <- binary LI64 LAShr bits (LImm 1)
-  small <- define (\d -> LUnary d LI1 (LTrunc LI64) bits)
-  bounds <- compareValue LI64 LULt index size
-  test <- binary LI1 LAnd small bounds
+  indexWithin size value
+
+indexWithin :: LowValue -> LowValue -> Build Supply LowValue
+indexWithin size value =
+  let dynamic = do
+        bits <- cast LGc LI64 value
+        index <- binary LI64 LAShr bits (LImm 1)
+        small <- define (\d -> LUnary d LI1 (LTrunc LI64) bits)
+        bounds <- compareValue LI64 LULt index size
+        test <- binary LI1 LAnd small bounds
+        checkIndex test
+        result index
+   in case value of
+        LImm bits -> if bits >= 0 && andInt bits 1 == 1 then boundedIndex size (LImm (shiftRInt bits 1)) else dynamic
+        _ -> dynamic
+
+boundedIndex :: LowValue -> LowValue -> Build Supply LowValue
+boundedIndex size index = do
+  compareValue LI64 LULt index size >>= checkIndex
+  result index
+
+checkIndex :: LowValue -> Build Supply ()
+checkIndex test = checkIndexWith test (result ())
+
+checkIndexWith :: forall a. LowValue -> Build Supply a -> Build Supply ()
+checkIndexWith test beforeFailure = do
   valid <- label
   invalid <- label
   branch test valid invalid
   begin invalid []
+  _ <- beforeFailure
   emit (R.runtimeCall 0 "mlf_bounds_failure" [])
   close LTrap
   begin valid []
-  result index
 
 cell :: LowValue -> LowValue -> Bool -> Build Supply LowValue
 cell array index byte = do
   cells <- load LPtr array 8
-  offset <- if byte then result index else binary LI64 LShl index (LImm 3)
-  binary LPtr LAdd cells offset
+  cellAt cells index byte
+
+cellAt :: LowValue -> LowValue -> Bool -> Build Supply LowValue
+cellAt cells index byte =
+  let dynamic = do
+        offset <- if byte then result index else binary LI64 LShl index (LImm 3)
+        binary LPtr LAdd cells offset
+   in case index of
+        LImm 0 -> result cells
+        LImm k -> if k >= 0 && (byte || k < 1152921504606846976) then binary LPtr LAdd cells (LImm (if byte then k else k * 8)) else dynamic
+        _ -> dynamic
 
 -- Only a tagged Int in [0,255] can skip the runtime's type and range
 -- checks. In particular, a pointer with a small payload is not a byte.

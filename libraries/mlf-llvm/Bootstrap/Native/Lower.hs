@@ -2133,6 +2133,30 @@ loopScalar ctx calls env want expr =
               Nothing -> False
           _ -> False
 
+-- Prove closure by syntax, independently of erased parameter hints.
+-- Keep the private ABI's evaluation order and lazy slots. Only a handle
+-- already known to be in WHNF at this call can skip the callee's force.
+inlineDoubleLeaf :: Context -> A.WorkerFunction -> Bool
+inlineDoubleLeaf ctx f =
+  let ps = A.parameters f
+      inputs = IM.fromList (L.map (\p -> (nameId p, IR.RepInt)) ps)
+      body = A.functionBody f
+   in L.null (A.captures f) && Core.remainingCoreSize 128 body >= 0 && CG.distinctNames ps && loopScalar ctx False inputs IR.RepDouble body
+
+leafScope :: Context -> Scope -> W.PrivateEntry -> [IR.CoreExpr] -> Scope -> Scope
+leafScope ctx outer entry args inner =
+  let mark sc@(Scope env joins) param = case param of
+        W.PBoxedLazy i p ->
+          let known = case L.at i args of
+                Just (IR.CInt _) -> True
+                Just (IR.CVar v) -> ready ctx outer v
+                _ -> False
+           in case IM.lookup (nameId p) env of
+                Just (Bound v _) -> if known then addLocal sc p v True else sc
+                _ -> sc
+        _ -> sc
+   in L.foldlStrict mark inner (W.peParams entry)
+
 -- The caller and all back edges use the very same strict prefix. Pointers
 -- retain their original laziness. Only total, ready scalar slots can bypass
 -- delay. Do not use this proof outside the loop.
@@ -2440,9 +2464,6 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
       index expr = case expr of
         IR.CApp (IR.CApp (IR.CPrim PAddInt) a) b -> simple a && simple b
         _ -> simple expr
-      array expr = case expr of
-        IR.CVar n -> outside n
-        _ -> False
       terminal expr = case IR.applications expr of
         (IR.CPrim PIOReturn, [IR.CCon _]) -> True
         (IR.CVar n, args) -> case worker ctx n of
@@ -2456,7 +2477,9 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
         IR.CApp (IR.CApp (IR.CPrim op) a) b -> L.isJust (doubleBinOp op) && total ready a && total ready b
         _ -> False
       write ready act =
-        let check a i d = if array a && index i && total ready d then Just (a, i, d) else Nothing
+        let check a i d = case a of
+              IR.CVar n -> if outside n && index i && total ready d then Just (n, i, d) else Nothing
+              _ -> Nothing
          in case act of
               IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteDoubleArray) a) i) d -> check a i d
               IR.CLet n IR.RepDouble d (IR.CApp (IR.CApp (IR.CApp (IR.CPrim PWriteDoubleArray) a) i) (IR.CVar v)) ->
@@ -2476,8 +2499,8 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
               then Just (L.reverse acc, lower ctx outer (DirectResult Return) expr)
               else Nothing
       gather ready reads lets expr = case expr of
-        IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) a) i)) (IR.CLam n IR.RepDouble body) ->
-          if scalar n && array a && index i
+        IR.CApp (IR.CApp (IR.CPrim PIOBind) (IR.CApp (IR.CApp (IR.CPrim PReadDoubleArray) (IR.CVar a)) i)) (IR.CLam n IR.RepDouble body) ->
+          if scalar n && outside a && index i
             then gather (IS.insert (nameId n) ready) ((n, a, i) : reads) lets body
             else Nothing
         IR.CLet n IR.RepDouble d body ->
@@ -2488,22 +2511,79 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
           plan <- stores ready [] expr
           case plan of
             (steps, done) -> Just (execute (L.reverse reads) lets expr steps done)
-      checkedIndex a i = do
-        base <- evaluate ctx outer a
-        ix <- evaluate ctx outer i
-        k <- E.indexValue base ix
-        result (base, k)
-      readOne (values, ordered) (n, a, i) = do
-        at <- checkedIndex a i
-        case at of
-          (base, k) -> do
+      -- SmallInt +/- 1024 fits Int64. A wide Int stays outside the
+      -- DoubleArray length limit (2^60 - 1), even across signed wrap.
+      normalized i =
+        let offset n c = if c >= 0 - 1024 && c <= 1024 then Just (Just n, c, True) else Nothing
+         in case i of
+              IR.CInt k -> if k >= 0 && k < 4611686018427387904 then Just (Nothing, k, False) else Nothing
+              IR.CVar n -> Just (Just n, 0, False)
+              IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CVar n)) (IR.CInt k) -> offset n k
+              IR.CApp (IR.CApp (IR.CPrim PAddInt) (IR.CInt k)) (IR.CVar n) -> offset n k
+              _ -> Nothing
+      -- First use order is observable. Keep handles and scalars across
+      -- forces, but forget all raw pointers before a possible safepoint.
+      dropPointers = (IM.empty, [])
+      across n ptrs = case IM.lookup (nameId n) locals of
+        Just (Bound _ True) -> ptrs
+        Just (Projection _ _ True) -> ptrs
+        _ -> dropPointers
+      checkedIndex (arrays, indices, ptrs) a i = do
+        let key = nameId a
+        (base, size, cache) <- case IM.lookup key arrays of
+          Just (v, len) -> result (v, len, ptrs)
+          Nothing -> do
+            v <- lookupForced ctx outer a
+            len <- load LI64 v 0
+            result (v, len, across a ptrs)
+        let saved = IM.insert key (base, size) arrays
+        case normalized i of
+          Nothing -> do
+            ix <- evaluate ctx outer i
+            k <- E.indexWithin size ix
             address <- E.cell base k False
-            d <- load LF64 address 0
-            ok <- compareValue LF64 LFOEq d d
-            both <- case ordered of
-              Nothing -> result ok
-              Just prior -> binary LI1 LAnd prior ok
-            result ((n, d) : values, Just both)
+            result (address, (saved, indices, dropPointers))
+          Just (var, c, isAdd) -> do
+            (raw, next, (cells, slots)) <- case var of
+              Nothing -> result (Nothing, indices, cache)
+              Just v -> case IM.lookup (nameId v) indices of
+                Just w -> result (Just w, indices, cache)
+                Nothing -> do
+                  value <- lookupForced ctx outer v
+                  bits <- cast LGc LI64 value
+                  small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+                  -- Even x + 0 must reject a non-Int before the bounds error.
+                  -- The literal is already a value in either operand order.
+                  if isAdd
+                    then E.checkIndexWith small (runtime "mlf_add_int" [value, LImm (2 * c + 1)])
+                    else E.checkIndex small
+                  w <- binary LI64 LAShr bits (LImm 1)
+                  result (Just w, IM.insert (nameId v) w indices, across v cache)
+            let same (b, other, delta, _) =
+                  b == key && delta == c && case (var, other) of
+                    (Nothing, Nothing) -> True
+                    (Just x, Just y) -> nameId x == nameId y
+                    _ -> False
+            case L.find same slots of
+              Just (_, _, _, address) -> result (address, (saved, next, (cells, slots)))
+              Nothing -> do
+                k <- case raw of
+                  Nothing -> result (LImm c)
+                  Just w -> if c == 0 then result w else binary LI64 LAdd w (LImm c)
+                _ <- E.boundedIndex size k
+                p <- case IM.lookup key cells of
+                  Just ptr -> result ptr
+                  Nothing -> load LPtr base 8
+                address <- E.cellAt p k False
+                result (address, (saved, next, (IM.insert key p cells, (key, var, c, address) : slots)))
+      readOne (values, ordered, cache) (n, a, i) = do
+        (address, next) <- checkedIndex cache a i
+        d <- load LF64 address 0
+        ok <- compareValue LF64 LFOEq d d
+        both <- case ordered of
+          Nothing -> result ok
+          Just prior -> binary LI1 LAnd prior ok
+        result ((n, d) : values, Just both, next)
       -- A shared let is evaluated once, after the bounds check of its
       -- first demanding write. Walk definitions backwards for dependencies.
       demand (need, now, later) def@(n, rhs) =
@@ -2513,17 +2593,14 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
       bind sc (n, rhs) = do
         d <- evaluateDouble ctx sc rhs
         result (addBinding sc n (UnboxedDouble d))
-      storeOne (sc, pending) (a, i, rhs) = do
-        at <- checkedIndex a i
+      storeOne (sc, pending, cache) (a, i, rhs) = do
+        (address, next) <- checkedIndex cache a i
         case L.foldlStrict demand (Core.freeCoreIds IS.empty IS.empty rhs, [], []) pending of
           (_, now, later) -> do
             local <- L.foldM bind sc now
             d <- evaluateDouble ctx local rhs
-            case at of
-              (base, k) -> do
-                address <- E.cell base k False
-                emit (LStore LF64 d address 0)
-                result (local, L.reverse later)
+            emit (LStore LF64 d address 0)
+            result (local, L.reverse later, next)
       boxedRead sc (n, d) = do
         value <- boxDouble d
         result (addLocal sc n value True)
@@ -2531,9 +2608,9 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
       -- invalid operations can introduce only the target's default NaN.
       -- Otherwise resume the original boxed suffix, without replaying IO.
       execute reads lets suffix steps done = do
-        loaded <- L.foldM readOne ([], Nothing) reads
+        loaded <- L.foldM readOne ([], Nothing, (IM.empty, IM.empty, dropPointers)) reads
         case loaded of
-          (values, Just ok) -> do
+          (values, Just ok, cache) -> do
             fast <- label
             slow <- label
             branch ok fast slow
@@ -2542,7 +2619,7 @@ doubleArrayRun ctx@(Context _ excluded _ _ _ _ _ _) outer@(Scope locals _) root 
             lower ctx boxedScope (DirectResult Return) (L.foldlStrict (\body (n, d) -> IR.CLet n IR.RepDouble d body) suffix lets)
             begin fast []
             let raw = L.foldlStrict (\sc (n, d) -> addBinding sc n (UnboxedDouble d)) outer values
-            _ <- L.foldM storeOne (raw, lets) steps
+            _ <- L.foldM storeOne (raw, lets, cache) steps
             done
           _ -> failure "empty Double array run"
    in case root of
@@ -3378,7 +3455,11 @@ doubleOperandWith readyInts ctx scope@(Scope locals _) term =
                 (IR.CVar callee, args) -> case directDoubleWorker ctx callee args of
                   Just (f, entry) -> do
                     actual <- preparePrivateArgs ctx scope f entry args
-                    call LF64 (LSymbol (W.peSymbol entry)) actual >>= scalar stack
+                    if inlineDoubleLeaf ctx f
+                      then do
+                        inner <- checked (privateScope ctx f entry (L.map L.snd actual))
+                        evaluateDouble ctx (leafScope ctx scope entry args inner) (A.functionBody f) >>= scalar stack
+                      else call LF64 (LSymbol (W.peSymbol entry)) actual >>= scalar stack
                   Nothing -> ordinary
                 _ -> ordinary
               _ -> ordinary
