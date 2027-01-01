@@ -200,7 +200,7 @@ for suite in main processes wait-graph guards; do
 done
 if [ -z "$wanted" ]; then
  test "${#labels[@]}" -eq 32 || fail 'command coverage changed'
- test "$cases:$whitebox_cases:$source_rejections" = 31:6:5 || fail 'case coverage changed'
+ test "$cases:$whitebox_cases:$source_rejections" = 35:7:5 || fail 'case coverage changed'
 fi
 printf '{}\n' > "$work/artifacts.json"
 for file in ${artifact_files[@]+"${artifact_files[@]}"}; do
@@ -228,5 +228,5 @@ jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXAC
  observations:$observations[0],artifacts:$artifacts[0]}' > "$output/result.tmp"
 mv "$output/result.tmp" "$output/result.json"
 if [ -z "${MLF_TEST_EXACT:-}" ]; then
- echo 'Async.Task language parity passed: 31 contracts (6 white-box), 5 source rejections, inferred Outcome type.'
+ echo 'Async.Task language parity passed: 35 contracts (7 white-box), 5 source rejections, inferred Outcome type.'
 fi

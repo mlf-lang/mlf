@@ -134,11 +134,52 @@ sliding-window throughput. Choose a width below the live-fiber bound, leaving
 room for the root and other children. Logical dependency waits do not hold a
 process permit, including with jobs=1.
 
+## Racing cold tasks
+
+```haskell
+race   :: forall a b. Task a -> Task b -> Task (Either a b)
+select :: forall a. Task a -> [Task a] -> Task (Int, a)
+```
+
+`race` tags a successful result with `Left` or `Right`. `select` requires a
+first arm and returns its zero-based position and value. For example,
+`T.select (T.sleep 60000) [T.pure ()]` can return `(1, ())` as soon as the
+sleeper has been cancelled and joined. These combinators accept cold tasks.
+An arm runs in a private group, so trying to await a parent or sibling
+group's fiber fails with 105. The caller installs no additional wait edges.
+The ordinary self-await and cycle checks still report 109.
+
+Arms are admitted in input order before the first root runs. Each needs
+one live fiber, seven retained cells, four callback reservations and one
+ready slot for its root, in addition to the caller and two shared cells.
+Admission stops at the first exhausted budget (104) without traversing the
+remaining input. Previously admitted groups are cancelled and joined before
+returning the failure. Leave room for callbacks needed by the arms themselves.
+
+The first group to report a **joined** terminal outcome wins, including a
+failure or cancellation. Finishing just the root does not suffice. Drain
+callbacks run in ready-queue FIFO order. No timing order is guaranteed for
+external events. Use `capture` inside an arm to treat a recoverable failure
+as data, or around the choice to recover after all arms have joined.
+
+The winning callback immediately stops the other groups. The caller resumes
+once, after all descendants and managed processes have been reaped. A parent
+stop observed by then takes precedence over the winner. The first cleanup
+diagnostic across the arms survives even if a loser reports it late. As for
+`withScope`, it fails an otherwise successful choice or accompanies the
+primary failure or cancellation in `CleanupFailed`. Cancellation still
+propagates through `capture`. A cleanup failure retains its origin even when
+a nested choice or scope loses an outer race. An explicit `capture` that
+recovers it before a stop makes it data. Ordinary losing failures do not
+override the winner. No periodic wakeup is required.
+
 ## Process tasks and the build-engine boundary
 
 `runProcess spec` yields a `ProcessOutcome`. Nonzero exit statuses are ordinary
 data. `checkedProcess spec` deliberately turns unsuccessful exit, launch,
-cancellation, timeout or cleanup outcomes into task failures. See
+cancellation, timeout or cleanup outcomes into task failures. A nonzero
+cleanup code on a checked outcome is attached as `CleanupFailed` to its
+primary error (120 through 123), even if delivery precedes cancellation. See
 [`async-process.md`](async-process.md) for argument transport, file logs,
 platform containment, deadlines and cleanup limitations.
 
@@ -186,7 +227,7 @@ both the checked interpreter and native LLVM**, plus all **5 source rejections**
 Current `tools/release/test-async-task.sh` additionally runs
 `async-task/source-type/inferred-outcome` on `tests/async-task/typecheck.emlf`,
 verifying the inferred `IO (Async.Task.Core.Outcome Int)` of the unannotated
-public example alongside the 31 runtime contracts and 5 source rejections.
+public example alongside the 35 runtime contracts and 5 source rejections.
 The six white-box cases are included in those 30. The completed receipt records
 unchanged input hashes, checked `IO Unit` targets, literal output comparisons,
 and compiler/runtime/artifact/observation hashes. No seed surrogate was used.
@@ -216,7 +257,7 @@ guard. It has independent command watchdogs; the deliberately long sleeps must
 be cancelled well before those watchdogs. Watchdog expiry is a failure, never a
 successful timing assertion.
 
-The current 31 contracts cover heterogeneous values and closures, repeated await,
+The current 35 contracts cover heterogeneous values and closures, repeated await,
 queued/sleeping/waiting/completed cancellation, shared prerequisites, capture
 versus fail-fast, nested groups, bounded input ordering, explicit limits,
 monotonic deadlines including child joins, scope cancellation, jobs=1 logical
@@ -233,11 +274,14 @@ The added `Guards.emlf` contract checks ordered function and expression
 guards around a spawned, sleeping task and its awaited result, including
 unselected failing tasks and predicate panics. Its fixed expected output is
 `PASS guards-task-selection`; it is additional coverage beyond the 30-contract
-qualification record above. Six contracts are explicitly white-box: self-await,
+qualification record above. Four more cover joined FIFO choice, failed winners
+and partial admission, losing process cleanup, and parent stop during choice.
+Seven contracts use the white-box interface. They cover self-await,
 two live mutually awaiting fibers, injected primary-plus-cleanup failures, delayed cleanup after
 primary or parent cancellation (including recovery wrappers), and synchronous ancestor
 stop visibility before its queued notification runs, and root cancellation
-signalling and joining a suspended sibling. For those only, the
+signalling and joining a suspended sibling. The choice case checks wait edges,
+late cleanup and reservation reuse at delivery. For these cases the
 harness imports the committed `Async.Task.Core` implementation module directly.
 The public `Async.Task` module and all three public-facing suites keep all
 constructors hidden.

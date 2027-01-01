@@ -22,7 +22,19 @@ import MLF.Primitive hiding (runProcess)
 -- Only uniform IO Unit resumptions enter the runtime queue. Generic outcomes
 -- never pass through an IntTable or an ID-to-value lookup. Constructors stay
 -- private, including the resolver endpoint inside Fiber.
-data Task a = Task (Context -> (Outcome a -> IO ()) -> IO ())
+data Task a
+  = Task (Context -> (Outcome a -> IO ()) -> IO ())
+  | Composed (Context -> (Result a -> IO ()) -> IO ())
+
+-- A successful join can fail solely because of cleanup. Keep that origin
+-- through bind and nested groups until capture handles it or a fiber commits
+-- it. An ordinary failure with the same code and message is still ordinary.
+data Result a = Finished (Outcome a) | CleanupOnly AsyncError
+
+asOutcome :: forall a. Result a -> Outcome a
+asOutcome result = case result of
+  Finished outcome -> outcome
+  CleanupOnly error -> Failed error
 
 data Fiber a = Fiber Scope Int (Completion (Outcome a)) (Completion CancelReason)
 
@@ -91,7 +103,8 @@ runtimeError code operation =
 limitError :: AsyncError
 limitError = runtimeError 4 "retained completion or live fiber limit reached"
 
--- Metadata: 0 next fiber ID, 1 live fibers, 2 closed, 3 identity probe.
+-- Metadata: 0 next fiber ID, 1 live fibers, 2 closed, 3 identity probe,
+-- 4 first accepted failure came solely from cleanup.
 -- Identity is tested through a private mutable bit, without requiring pointer
 -- equality or manufacturing any typed handle. No callback runs between writes.
 sameScope :: Scope -> Scope -> IO Bool
@@ -137,12 +150,19 @@ stopAs outcome =
     Succeeded _ -> Failed (runtimeError 12 "invalid stop outcome")
 
 start :: forall a. Task a -> Context -> (Outcome a -> IO ()) -> IO ()
-start (Task action) context complete =
+start task context complete =
+  startResult task context (\result -> complete (asOutcome result))
+
+startResult :: forall a. Task a -> Context -> (Result a -> IO ()) -> IO ()
+startResult task context complete =
   do
     stop <- stopped context
+    let done = \outcome -> complete (Finished outcome)
     case stop of
-      Just outcome -> complete (stopAs outcome)
-      Nothing -> action context complete
+      Just outcome -> done (stopAs outcome)
+      Nothing -> case task of
+        Task action -> action context done
+        Composed action -> action context complete
 
 taskPure :: forall a. a -> Task a
 taskPure value = Task (\_ complete -> complete (Succeeded value))
@@ -152,16 +172,17 @@ taskMap function task = taskBind task (\value -> taskPure (function value))
 
 taskBind :: forall a b. Task a -> (a -> Task b) -> Task b
 taskBind task next =
-  Task
+  Composed
     ( \context complete ->
-        start
+        startResult
           task
           context
-          ( \outcome ->
-              case outcome of
-                Succeeded value -> start (next value) context complete
-                Failed error -> complete (Failed error)
-                Cancelled reason -> complete (Cancelled reason)
+          ( \result ->
+              case result of
+                Finished (Succeeded value) -> startResult (next value) context complete
+                Finished (Failed error) -> complete (Finished (Failed error))
+                Finished (Cancelled reason) -> complete (Finished (Cancelled reason))
+                CleanupOnly error -> complete (CleanupOnly error)
           )
     )
 
@@ -174,18 +195,20 @@ capture :: forall a. Task a -> Task (Outcome a)
 capture task =
   Task
     ( \context complete ->
-        start
+        startResult
           task
           context
-          ( \outcome ->
-              case outcome of
+          ( \result ->
+              case asOutcome result of
                 Succeeded value -> complete (Succeeded (Succeeded value))
                 Failed error ->
                   do
                     stop <- stopped context
                     case stop of
                       Nothing -> complete (Succeeded (Failed error))
-                      Just external -> complete (preserveCleanup external error)
+                      Just external -> case result of
+                        CleanupOnly diagnostic -> complete (attachCleanup external diagnostic)
+                        Finished _ -> complete (preserveCleanup external error)
                 Cancelled reason -> complete (Cancelled reason)
           )
     )
@@ -195,31 +218,36 @@ capture task =
 preserveCleanup :: forall a. Outcome () -> AsyncError -> Outcome a
 preserveCleanup external original =
   case original of
-    CleanupFailed _ cleanup ->
-      Failed
-        ( CleanupFailed
-            ( case external of
-                Failed primary -> primary
-                Cancelled (CancelReason code message) ->
-                  AsyncError 122 ("task cancelled (" ++ (showInt code ++ ("): " ++ message)))
-                Succeeded _ -> runtimeError 12 "invalid external stop"
-            )
-            cleanup
-        )
+    CleanupFailed _ cleanup -> attachCleanup external cleanup
     _ -> stopAs external
 
-finish :: forall a. Context -> Completion (Outcome a) -> Outcome a -> IO ()
-finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ _ shared cleanup _ _)) identity _) cell outcome =
+attachCleanup :: forall a. Outcome () -> AsyncError -> Outcome a
+attachCleanup external cleanup =
+  Failed
+    ( CleanupFailed
+        ( case external of
+            Failed primary -> primary
+            Cancelled (CancelReason code message) ->
+              AsyncError 122 ("task cancelled (" ++ (showInt code ++ ("): " ++ message)))
+            Succeeded _ -> runtimeError 12 "invalid external stop"
+        )
+        cleanup
+    )
+
+finish :: forall a. Context -> Completion (Outcome a) -> Result a -> IO ()
+finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ _ shared cleanup _ _)) identity _) cell result =
   do
+    let outcome = asOutcome result
     accepted <- asyncResolveCompletion cell outcome
     if (accepted == 0)
       then do
         writeIntTable edges identity 0
         total <- readIntArray shared 0
         writeIntArray shared 0 (total - 1)
-        case outcome of
-          Failed (CleanupFailed _ error) ->
-            ioBind (asyncResolveCompletion cleanup error) (\_ -> unit)
+        let record = \error -> ioBind (asyncResolveCompletion cleanup error) (\_ -> unit)
+        case result of
+          CleanupOnly error -> record error
+          Finished (Failed (CleanupFailed _ error)) -> record error
           _ -> unit
         active <- readIntArray metadata 1
         writeIntArray metadata 1 (active - 1)
@@ -227,7 +255,15 @@ finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ 
           then ioBind (asyncResolveCompletion drained ()) (\_ -> unit)
           else unit
         case outcome of
-          Failed error -> signalStop shared failure error
+          Failed error -> do
+            first <- asyncResolveCompletion failure error
+            if first == 0
+              then do
+                case result of
+                  CleanupOnly _ -> writeIntArray metadata 4 1
+                  Finished _ -> unit
+                writeIntArray shared 1 1
+              else unit
           Cancelled reason ->
             if (identity == 0)
               then signalStop shared scopeStop reason
@@ -235,7 +271,7 @@ finish (Context (Scope _ metadata edges failure scopeStop drained _ (Limits _ _ 
           _ -> unit
       else unit
 
-launch :: forall a. Scope -> Task a -> (Either AsyncError (Fiber a) -> IO ()) -> IO ()
+launch :: forall a b. Scope -> Task a -> (Either AsyncError (Fiber a) -> IO b) -> IO b
 launch scope task complete =
   case scope of
     Scope queue metadata _ _ _ _ _ (Limits maximum _ _ shared _ _ _) ->
@@ -262,7 +298,7 @@ launch scope task complete =
                               writeIntArray shared 0 (total + 1)
                               let context = Context scope identity stop
                               queued <-
-                                asyncEnqueue queue (start task context (finish context cell))
+                                asyncEnqueue queue (startResult task context (finish context cell))
                               status <- asyncSubscriptionStatus queued
                               if (status == 0)
                                 then complete (Right (Fiber scope identity cell stop))
@@ -270,7 +306,7 @@ launch scope task complete =
                                   finish
                                     context
                                     cell
-                                    (Failed (runtimeError status "cannot enqueue fiber"))
+                                    (Finished (Failed (runtimeError status "cannot enqueue fiber")))
                                   complete (Left (runtimeError status "cannot enqueue fiber"))
                         )
                         (complete (Left limitError))
@@ -584,17 +620,10 @@ processStopped stoppedOutcome processOutcome =
   if (P.cleanupError processOutcome == 0)
     then stopAs stoppedOutcome
     else
-      let primary =
-            case stoppedOutcome of
-              Failed error -> error
-              Cancelled (CancelReason code message) ->
-                AsyncError 122 ("task cancelled (" ++ (showInt code ++ ("): " ++ message)))
-              Succeeded _ -> runtimeError 12 "invalid process stop outcome"
-       in Failed
-            ( P.CleanupFailed
-                primary
-                (AsyncError (P.cleanupError processOutcome) "process cleanup failed")
-            )
+      attachCleanup stoppedOutcome (processDiagnostic processOutcome)
+
+processDiagnostic :: P.ProcessOutcome -> AsyncError
+processDiagnostic outcome = AsyncError (P.cleanupError outcome) "process cleanup failed"
 
 clockMilliseconds :: IO (Either AsyncError Int)
 clockMilliseconds =
@@ -972,39 +1001,24 @@ runProcess specification =
     )
 
 checkedProcess :: P.ProcessSpec -> Task P.ProcessOutcome
-checkedProcess specification =
-  taskBind
-    (runProcess specification)
-    ( \outcome ->
-        case outcome of
-          P.Exited code cleanup ->
-            if ((code == 0) && (cleanup == 0))
-              then taskPure outcome
-              else
-                taskFail
-                  ( AsyncError
-                      120
-                      ( "process failed: exit "
-                          ++ (showInt code ++ (", cleanup " ++ showInt cleanup))
-                      )
-                  )
-          P.LaunchFailed code cleanup ->
-            taskFail
-              ( AsyncError
-                  121
-                  ( "process launch failed: "
-                      ++ (showInt code ++ (", cleanup " ++ showInt cleanup))
-                  )
-              )
-          P.Cancelled reason cleanup ->
-            taskFail
-              ( AsyncError
-                  122
-                  ("process cancelled: " ++ (showInt reason ++ (", cleanup " ++ showInt cleanup)))
-              )
-          P.TimedOut cleanup ->
-            taskFail (AsyncError 123 ("process timed out; cleanup " ++ showInt cleanup))
-    )
+checkedProcess specification = taskBind (runProcess specification) checkedOutcome
+
+-- A terminal event may be dispatched before another arm's drain requests a
+-- stop. Keep its cleanup structured on this path just as in processStopped.
+checkedOutcome :: P.ProcessOutcome -> Task P.ProcessOutcome
+checkedOutcome outcome =
+  let cleanup = P.cleanupError outcome
+      reject = \code message ->
+        let primary = AsyncError code (message ++ showInt cleanup)
+         in taskFail (if cleanup == 0 then primary else CleanupFailed primary (processDiagnostic outcome))
+   in case outcome of
+        P.Exited code _ ->
+          if ((code == 0) && (cleanup == 0))
+            then taskPure outcome
+            else reject 120 ("process failed: exit " ++ (showInt code ++ ", cleanup "))
+        P.LaunchFailed code _ -> reject 121 ("process launch failed: " ++ (showInt code ++ ", cleanup "))
+        P.Cancelled reason _ -> reject 122 ("process cancelled: " ++ (showInt reason ++ ", cleanup "))
+        P.TimedOut _ -> reject 123 "process timed out; cleanup "
 
 -- Run drains every started fiber, even after the root returns. Failure and
 -- cancellation wake suspended waits through reserved callbacks. The process
@@ -1063,25 +1077,30 @@ hasCleanup error wanted =
       )
     _ -> False
 
-withCleanup :: forall a b. Completion AsyncError -> Outcome a -> (Outcome a -> IO b) -> IO b
-withCleanup cleanup outcome complete =
+-- Only the group that accepted the original failure owns the provenance
+-- bit. A parent stop takes its own path and keeps the primary cause.
+groupResult :: forall a b. IntArray -> Outcome a -> (Result a -> IO b) -> IO b
+groupResult metadata outcome complete =
+  case outcome of
+    Failed error -> do
+      only <- readIntArray metadata 4
+      if only == 1 then complete (CleanupOnly error) else complete (Finished outcome)
+    _ -> complete (Finished outcome)
+
+withCleanup :: forall a b. Completion AsyncError -> Result a -> (Result a -> IO b) -> IO b
+withCleanup cleanup result complete =
   asyncReadCompletion
     cleanup
-    ( \error ->
-        complete
-          ( Failed
-              ( case outcome of
-                  Failed primary ->
-                    if hasCleanup primary error then primary else CleanupFailed primary error
-                  Cancelled (CancelReason code message) ->
-                    CleanupFailed
-                      (AsyncError 122 ("task cancelled (" ++ (showInt code ++ ("): " ++ message))))
-                      error
-                  Succeeded _ -> error
-              )
-          )
+    ( \error -> case result of
+        Finished (Failed primary) ->
+          if hasCleanup primary error
+            then complete result
+            else complete (Finished (Failed (CleanupFailed primary error)))
+        Finished (Cancelled reason) ->
+          complete (Finished (attachCleanup (Cancelled reason) error))
+        _ -> complete (CleanupOnly error)
     )
-    (complete outcome)
+    (complete result)
 
 closeNested ::
   forall a.
@@ -1089,13 +1108,13 @@ closeNested ::
   Scope ->
   Completion (Fiber a) ->
   Completion [AsyncSubscription] ->
-  (Outcome a -> IO ()) ->
+  (Result a -> IO ()) ->
   IO ()
-closeNested parent scope rootFiber subscriptions callback =
+closeNested parent scope rootFiber subscriptions joined =
   case scope of
-    Scope _ metadata _ failure scopeStop _ _ (Limits _ _ _ _ cleanup _ _) ->
+    Scope _ metadata _ failure scopeStop _ _ _ ->
       do
-        let complete = \outcome -> withCleanup cleanup outcome callback
+        let complete = \outcome -> joined (Finished outcome)
         asyncReadCompletion subscriptions dropSubscriptions unit
         writeIntArray metadata 2 1
         external <- stopped parent
@@ -1104,7 +1123,7 @@ closeNested parent scope rootFiber subscriptions callback =
           Nothing ->
             asyncReadCompletion
               failure
-              (\error -> complete (Failed error))
+              (\error -> groupResult metadata (Failed error) joined)
               ( asyncReadCompletion
                   scopeStop
                   (\reason -> complete (Cancelled reason))
@@ -1137,144 +1156,209 @@ withTimeout milliseconds task =
     then taskFail (runtimeError 1 "invalid task deadline")
     else scoped (Just milliseconds) task
 
+-- Admission is synchronous. Success promises one queued drain notification,
+-- even if cancellation precedes the first turn of the new root. Failure
+-- withdraws every reservation, including a drain queued by a failed launch.
+openNested ::
+  forall a.
+  Context ->
+  Maybe Int ->
+  Completion AsyncError ->
+  Task a ->
+  (Result a -> IO ()) ->
+  IO (Either AsyncError Scope)
+openNested parent timeout cleanup task joined =
+  case parent of
+    Context (Scope queue _ _ _ _ _ processes (Limits maximum jobs pending shared _ _ state)) _ _ ->
+      let rejected = ioReturn (Left limitError)
+       in asyncNewCompletion
+            queue
+            ( \failure ->
+                asyncNewCompletion
+                  queue
+                  ( \scopeStop ->
+                      asyncNewCompletion
+                        queue
+                        ( \drained ->
+                            asyncNewCompletion
+                              queue
+                              ( \root ->
+                                  asyncNewCompletion
+                                    queue
+                                    ( \subscriptions -> do
+                                        metadata <- newIntArray 5 0
+                                        edges <- newIntTable
+                                        let limits = Limits maximum jobs pending shared cleanup (Just parent) state
+                                        let scope = Scope queue metadata edges failure scopeStop drained processes limits
+                                        let finished = closeNested parent scope root subscriptions joined
+                                        registered <- watchNested parent scope timeout finished
+                                        let reject = \error -> do
+                                              dropSubscriptions registered
+                                              writeIntArray metadata 2 1
+                                              ioReturn (Left error)
+                                        asyncResolveCompletion subscriptions registered
+                                        status <- subscriptionsOK registered
+                                        if status /= 0
+                                          then reject (runtimeError status "cannot reserve nested scope callbacks")
+                                          else
+                                            launch
+                                              scope
+                                              task
+                                              ( \result -> case result of
+                                                  Left error -> reject error
+                                                  Right fiber -> do
+                                                    asyncResolveCompletion root fiber
+                                                    ioReturn (Right scope)
+                                              )
+                                    )
+                                    rejected
+                              )
+                              rejected
+                        )
+                        rejected
+                  )
+                  rejected
+            )
+            rejected
+
+watchNested :: Context -> Scope -> Maybe Int -> IO () -> IO [AsyncSubscription]
+watchNested
+  (Context (Scope _ _ _ outerFailure outerStop _ _ _) _ parentStop)
+  (Scope queue _ _ failure scopeStop drained _ (Limits _ _ _ shared _ _ _))
+  timeout
+  finished = do
+    let stop = \reason -> ioBind (asyncResolveCompletion scopeStop reason) (\_ -> unit)
+    failed <- asyncSubscribeCompletion outerFailure (\error -> ioBind (asyncResolveCompletion failure error) (\_ -> unit))
+    stoppedScope <- asyncSubscribeCompletion outerStop stop
+    stoppedParent <- asyncSubscribeCompletion parentStop stop
+    closed <- asyncSubscribeCompletion drained (\_ -> finished)
+    timers <- case timeout of
+      Nothing -> ioReturn []
+      Just milliseconds -> do
+        timer <- asyncDelay queue milliseconds (signalStop shared failure (AsyncError 124 "task deadline expired"))
+        ioReturn [timer]
+    ioReturn (failed : stoppedScope : stoppedParent : closed : timers)
+
 scoped :: forall a. Maybe Int -> Task a -> Task a
 scoped timeout task =
-  Task
+  Composed
+    ( \parent complete -> case parent of
+        Context (Scope queue _ _ _ _ _ _ _) _ _ ->
+          asyncNewCompletion
+            queue
+            ( \cleanup -> do
+                result <- openNested parent timeout cleanup task (\outcome -> withCleanup cleanup outcome complete)
+                case result of
+                  Left error -> complete (Finished (Failed error))
+                  Right _ -> unit
+            )
+            (complete (Finished (Failed limitError)))
+    )
+
+-- Each arm owns a real nested group. Only its joined outcome may decide the
+-- choice. No fiber waits on a list of fibers or gains another wait edge.
+-- Share the first cleanup diagnostic, even if its arm is the last to drain.
+data Choice a
+  = Choice
+      Context
+      (Completion (Result a))
+      (Completion AsyncError)
+      (STArray IOWorld (Int, [(Int, Completion CancelReason)]))
+      (Result a -> IO ())
+
+stopOthers :: IntArray -> Int -> [(Int, Completion CancelReason)] -> IO ()
+stopOthers shared winner arms =
+  case arms of
+    [] -> unit
+    (index, stop) : rest -> do
+      if index == winner
+        then unit
+        else signalStop shared stop (CancelReason 0 "choice settled")
+      stopOthers shared winner rest
+
+joinedArm :: forall a. Choice a -> Int -> Result a -> IO ()
+joinedArm (Choice parent winner cleanup state complete) index outcome = do
+  first <- asyncResolveCompletion winner outcome
+  current <- stToIO (readSTArray state 0)
+  case current of
+    (count, arms) -> do
+      let left = count - 1
+      seq left (stToIO (writeSTArray state 0 (left, [])))
+      if first == 0
+        then case parent of
+          Context (Scope _ _ _ _ _ _ _ (Limits _ _ _ shared _ _ _)) _ _ ->
+            stopOthers shared index arms
+        else unit
+      if left == 0
+        then do
+          external <- stopped parent
+          let deliver = \result -> withCleanup cleanup result complete
+          case external of
+            Just stop -> deliver (Finished (stopAs stop))
+            Nothing -> asyncReadCompletion winner deliver (complete (Finished (Failed (runtimeError 9 "choice has no result"))))
+        else unit
+
+-- Never walk the whole input up front. Each step consumes a bounded root
+-- and callback budget before touching the tail. No scheduler step can run
+-- during admission. Count a rejection as one already joined failed arm so
+-- rollback uses the same reserved callbacks and needs no additional slot.
+admitArms ::
+  forall a.
+  Choice a ->
+  Int ->
+  [(Int, Completion CancelReason)] ->
+  [Task a] ->
+  IO ()
+admitArms choice index arms tasks =
+  case choice of
+    Choice parent _ cleanup state _ ->
+      case tasks of
+        [] -> stToIO (writeSTArray state 0 (index, arms))
+        task : rest -> do
+          result <- openNested parent Nothing cleanup task (joinedArm choice index)
+          let next = index + 1
+          case result of
+            Left error -> do
+              seq next (stToIO (writeSTArray state 0 (next, arms)))
+              joinedArm choice index (Finished (Failed error))
+            Right (Scope _ _ _ _ stop _ _ _) ->
+              let more = (index, stop) : arms
+               in seq next (seq more (admitArms choice next more rest))
+
+choose :: forall a. Task a -> [Task a] -> Task a
+choose first rest =
+  Composed
     ( \parent complete ->
         case parent of
-          Context (Scope queue _ _ outerFailure outerStop _ processes (Limits maximum jobs pending shared _ _ state)) _ parentStop ->
-            asyncNewCompletion
-              queue
-              ( \cleanup ->
-                  asyncNewCompletion
-                    queue
-                    ( \failure ->
-                        asyncNewCompletion
-                          queue
-                          ( \scopeStop ->
-                              asyncNewCompletion
-                                queue
-                                ( \drained ->
-                                    asyncNewCompletion
-                                      queue
-                                      ( \rootFiber ->
-                                          asyncNewCompletion
-                                            queue
-                                            ( \subscriptions ->
-                                                do
-                                                  metadata <- newIntArray 4 0
-                                                  edges <- newIntTable
-                                                  let scope =
-                                                        Scope
-                                                          queue
-                                                          metadata
-                                                          edges
-                                                          failure
-                                                          scopeStop
-                                                          drained
-                                                          processes
-                                                          ( Limits
-                                                              maximum
-                                                              jobs
-                                                              pending
-                                                              shared
-                                                              cleanup
-                                                              (Just parent)
-                                                              state
-                                                          )
-                                                  failed <-
-                                                    asyncSubscribeCompletion
-                                                      outerFailure
-                                                      ( \error ->
-                                                          ioBind
-                                                            (asyncResolveCompletion failure error)
-                                                            (\_ -> unit)
-                                                      )
-                                                  stoppedScope <-
-                                                    asyncSubscribeCompletion
-                                                      outerStop
-                                                      ( \reason ->
-                                                          ioBind
-                                                            (asyncResolveCompletion scopeStop reason)
-                                                            (\_ -> unit)
-                                                      )
-                                                  stoppedParent <-
-                                                    asyncSubscribeCompletion
-                                                      parentStop
-                                                      ( \reason ->
-                                                          ioBind
-                                                            (asyncResolveCompletion scopeStop reason)
-                                                            (\_ -> unit)
-                                                      )
-                                                  finished <-
-                                                    asyncSubscribeCompletion
-                                                      drained
-                                                      ( \_ ->
-                                                          closeNested
-                                                            parent
-                                                            scope
-                                                            rootFiber
-                                                            subscriptions
-                                                            complete
-                                                      )
-                                                  timers <-
-                                                    case timeout of
-                                                      Nothing -> ioReturn []
-                                                      Just milliseconds ->
-                                                        do
-                                                          timer <-
-                                                            asyncDelay
-                                                              queue
-                                                              milliseconds
-                                                              (signalStop shared failure (AsyncError 124 "task deadline expired"))
-                                                          ioReturn [timer]
-                                                  let registered =
-                                                        failed : stoppedScope : stoppedParent : finished : timers
-                                                  asyncResolveCompletion subscriptions registered
-                                                  status <- subscriptionsOK registered
-                                                  if (status == 0)
-                                                    then
-                                                      launch
-                                                        scope
-                                                        task
-                                                        ( \launched ->
-                                                            case launched of
-                                                              Right fiber ->
-                                                                ioBind
-                                                                  ( asyncResolveCompletion
-                                                                      rootFiber
-                                                                      fiber
-                                                                  )
-                                                                  (\_ -> unit)
-                                                              Left error ->
-                                                                do
-                                                                  dropSubscriptions registered
-                                                                  writeIntArray metadata 2 1
-                                                                  complete (Failed error)
-                                                        )
-                                                    else do
-                                                      dropSubscriptions registered
-                                                      writeIntArray metadata 2 1
-                                                      complete
-                                                        ( Failed
-                                                            ( runtimeError
-                                                                status
-                                                                "cannot reserve nested scope callbacks"
-                                                            )
-                                                        )
-                                            )
-                                            (complete (Failed limitError))
-                                      )
-                                      (complete (Failed limitError))
-                                )
-                                (complete (Failed limitError))
-                          )
-                          (complete (Failed limitError))
-                    )
-                    (complete (Failed limitError))
-              )
-              (complete (Failed limitError))
+          Context (Scope queue _ _ _ _ _ _ _) _ _ ->
+            let rejected = complete (Finished (Failed limitError))
+             in asyncNewCompletion
+                  queue
+                  ( \winner ->
+                      asyncNewCompletion
+                        queue
+                        ( \cleanup -> do
+                            state <- stToIO (newSTArray 1 (0, []))
+                            admitArms (Choice parent winner cleanup state complete) 0 [] (first : rest)
+                        )
+                        rejected
+                  )
+                  rejected
     )
+
+race :: forall a b. Task a -> Task b -> Task (Either a b)
+race first second = choose (taskMap Left first) [taskMap Right second]
+
+indexedArms :: forall a. Int -> [Task a] -> [Task (Int, a)]
+indexedArms index tasks =
+  case tasks of
+    [] -> []
+    task : rest ->
+      let next = index + 1
+       in seq next (taskMap (\value -> (index, value)) task : indexedArms next rest)
+
+select :: forall a. Task a -> [Task a] -> Task (Int, a)
+select first rest = choose (taskMap (\value -> (0, value)) first) (indexedArms 1 rest)
 
 runScope :: forall a. Options -> P.ProcessScope -> Task a -> IO (Outcome a)
 runScope (Options cells callbacks maximum (P.ScopeOptions jobs pending _)) processes task =
@@ -1296,7 +1380,7 @@ runScope (Options cells callbacks maximum (P.ScopeOptions jobs pending _)) proce
                           queue
                           ( \drained ->
                               do
-                                metadata <- newIntArray 4 0
+                                metadata <- newIntArray 5 0
                                 edges <- newIntTable
                                 let scope =
                                       Scope
@@ -1372,7 +1456,7 @@ runScope (Options cells callbacks maximum (P.ScopeOptions jobs pending _)) proce
                                         writeIntArray metadata 2 1
                                         asyncReadCompletion
                                           rootResult
-                                          (\outcome -> withCleanup cleanup outcome ioReturn)
+                                          (\outcome -> groupResult metadata outcome (\result -> withCleanup cleanup result (\final -> ioReturn (asOutcome final))))
                                           (ioReturn (Failed (runtimeError 9 "root result missing")))
                                   )
                                   (ioReturn (Failed limitError))
