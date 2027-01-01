@@ -20,13 +20,20 @@ import qualified Package.Build as B
 import qualified Package.Command as C
 import qualified Package.OS as O
 
+checkedPrelude = Context.checkCompilerPrelude Builtin.builtin
+
+buildSource :: B.BuiltinSource
+buildSource = B.BuiltinSource (\() -> case checkedPrelude of
+  Left _ -> Nothing
+  Right checked -> Just (checked, Builtin.objectImage))
+
 -- Only the fixed, independently checked literal supplies the reference.
 -- Keep the ordinary disk installation and graph admission on every check.
 checkBuiltin :: B.Builder -> IO B.ModuleBuiltin
 checkBuiltin b =
   if B.installedMode (B.config b)
     then B.moduleBuiltin b
-    else case Context.checkCompilerPrelude Builtin.builtin of
+    else case checkedPrelude of
       Left _ -> B.moduleBuiltin b
       Right checked ->
         let install = Crate.ensureBuiltinWith (Just (checked, Builtin.objectImage))
@@ -41,11 +48,11 @@ main =
             if MLF.Primitive.eqString matchValueShared2 "--implementation-identity"
               then case matchValueShared3 of
                 [] -> putStrLn ("MLF/shared-haskell-v1 " ++ implementationHost)
-                _ -> C.runWithBuiltin checkBuiltin args
+                _ -> C.runWithSource buildSource checkBuiltin args
               else
                 if MLF.Primitive.eqString matchValueShared2 "--version"
                   then case matchValueShared3 of
                     [] -> putStrLn ("mlfpkg " ++ Version.version)
-                    _ -> C.runWithBuiltin checkBuiltin args
-                  else C.runWithBuiltin checkBuiltin args
-          _ -> C.runWithBuiltin checkBuiltin args
+                    _ -> C.runWithSource buildSource checkBuiltin args
+                  else C.runWithSource buildSource checkBuiltin args
+          _ -> C.runWithSource buildSource checkBuiltin args

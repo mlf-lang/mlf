@@ -30,9 +30,7 @@ import qualified Package.OS as O
 
 -- The coordinator resolves one graph. Workers deserialize it and execute one
 -- action; they never acquire the build-directory lock or call ordinary build.
-moduleJson m =
-  B.info
-    [("name", J.str (M.moduleName m)), ("owner", J.str (M.moduleOwner m)), ("source", J.str (M.moduleSource m)), ("imports", J.stringArray (M.moduleImports m))]
+moduleJson = B.moduleJson
 
 moduleFrom value =
   M.Module
@@ -373,10 +371,7 @@ checkModuleGraph b allowReleases allowCanonicalLibraryScope install requests lib
   results <- S.mapM (runTarget checked) requests
   ioReturn (S.fst checked,results)
 
-targetLibraryIds graph p target noPrelude =
-  let direct = S.append (M.targetDependencies graph p target) [p]
-      sources = S.filter (\q -> S.not (S.null (M.packageModules q))) direct
-   in S.nubBy eqString (S.map (\q -> B.libraryJobId q noPrelude) sources)
+targetLibraryIds = B.moduleDependencies
 
 planTarget b jobs selected =
   do
@@ -607,7 +602,11 @@ verifyPipelinedJobRowWith ::
   Maybe J.Json ->
   IO ()
 verifyPipelinedJobRowWith b lookupReceipt row res maybeRep =
-  if eqString (J.getText "kind" "" row) "native"
+  if B.moduleJob row
+    then if J.getBool "native-pipelined" False row || eqString (J.getText "kind" "" row) "native"
+      then ioBind (B.verifyModuleJob b lookupReceipt row res maybeRep) (\_ -> ioReturn ())
+      else ioReturn ()
+    else if eqString (J.getText "kind" "" row) "native"
     then do
       let pkg = jobPackage (B.graph b) row
           noPrelude = J.getBool "no-prelude" False row
@@ -773,7 +772,9 @@ executeActionStep b dependencyReceipt selected =
               res <- depResultFor depId
               ioReturn (B.importPath res)
         let kind = J.getText "kind" "" selected
-        if eqString kind "build-plan"
+        if B.moduleJob selected && S.not (S.elem eqString kind ["object","link"])
+          then B.moduleAction b depReceiptFor selected
+          else if eqString kind "build-plan"
           then do
             res <- runPlanJob b selected
             ioReturn (B.StepDone res)
@@ -899,7 +900,14 @@ executeActionStep b dependencyReceipt selected =
                         if eqString kind "object"
                           then do
                             emitted <- depPathFor (J.getText "emitted" "" selected)
-                            ioReturn (B.nativeLLVMObjectWithPgoResultStep b emitted profile)
+                            if B.moduleJob selected
+                              then do
+                                let emission = J.getText "emitted" "" selected
+                                    label = O.drop 5 emission
+                                O.require ((O.starts "emit-e-" emission || O.starts "emit-t-" emission) && eqString (jobId selected) ("object-" ++ label) &&
+                                  S.eqList eqString declaredDeps [emission]) "wrong module emission"
+                                ioReturn (B.nativeObjectStep (Just (M.crateIdentity p ("target-" ++ O.drop 2 label))) b emitted profile)
+                              else ioReturn (B.nativeLLVMObjectWithPgoResultStep b emitted profile)
                           else
                             if eqString kind "link"
                               then do
@@ -932,14 +940,14 @@ executeAction :: B.Builder -> (String -> IO (J.Json, Maybe J.Json)) -> J.Json ->
 executeAction b dependencyReceipt selected =
   B.runBuildStepSerial b (executeActionStep b dependencyReceipt selected)
 
-splitJobs link jobs =
-  S.map
-    ( \selected ->
-        if isCompileJob selected
-          then J.set "link-mode" (J.str link) selected
-          else selected
-    )
-    jobs
+splitJobs b link jobs =
+  let modules = B.scheduledModules b link
+      configure row =
+        let kind = J.getText "kind" "" row
+            select = modules && S.elem eqString kind ["library","target","emit","object","link","assemble"]
+            job = if select || isCompileJob row then J.set "link-mode" (J.str link) row else row
+         in if select then J.set "module-artifacts" (J.Boolean True) job else job
+   in S.map configure jobs
 
 executeSplitTarget :: B.Builder -> String -> J.Json -> Bool -> IO J.Json
 executeSplitTarget b name target native =
@@ -959,7 +967,9 @@ executeSplitTarget b name target native =
               end <- Host.phaseClock
               B.record b "stages" (J.object [("name", J.get "id" selected), ("wall_ms", J.num (end - start))])
               ioReturn ((identity, result) : done)
-        results <- S.foldM run [] (splitJobs (if native then "native" else "ir") jobs)
+        let selected = splitJobs b (if native then "native" else "ir") jobs
+        B.prepareModuleJobs b selected
+        results <- S.foldM run [] selected
         case S.lookup eqString ("assemble-e-" ++ name) results of
           Just result -> ioReturn result
           Nothing -> O.fatal "split plan did not assemble the requested target"
@@ -997,7 +1007,7 @@ executeWorkerAction b directory invocation jobs selected = do
 
 -- Reading every predecessor manifest is part of the worker contract even
 -- for non-crate actions. No worker infers readiness from file existence.
-worker contextPath invocation identity =
+worker source contextPath invocation identity =
   do
     setEnv "MLF_RUNNER_TASK_SUPERVISED" "1"
     context <- readVerifiedContext contextPath invocation
@@ -1016,7 +1026,8 @@ worker contextPath invocation identity =
             directory
             (J.get "tools" context)
             (J.get "initial" context)
-    b <- B.isolateBuffered base private
+    local <- B.isolateBuffered base private
+    let b = B.withBuiltinSource source local
     outcome <-
       O.catchAnyFatal
         (executeWorkerAction b directory invocation jobs selected)
@@ -1286,8 +1297,8 @@ utf8BytesLoop text len i acc =
 utf8ByteLength :: String -> Int
 utf8ByteLength text = utf8BytesLoop text (stringLength text) 0 0
 
-buildJobAnchorsLoop :: String -> [J.Json] -> [B.JobAnchor] -> IO [B.JobAnchor]
-buildJobAnchorsLoop directory remaining acc =
+buildJobAnchorsLoop :: B.Builder -> Bool -> String -> [J.Json] -> [B.JobAnchor] -> IO [B.JobAnchor]
+buildJobAnchorsLoop b modules directory remaining acc =
   case remaining of
     [] -> ioReturn (S.reverse acc)
     row : rest -> do
@@ -1299,13 +1310,20 @@ buildJobAnchorsLoop directory remaining acc =
       repDigest <- fileDigest repPath
       saved <- J.read resPath
       B.requireCrateProvenance row (J.get "report" saved) (J.get "result" saved)
-      let anchor = B.JobAnchor identity resDigest repDigest (J.get "result" saved)
-      seq anchor (buildJobAnchorsLoop directory rest (anchor : acc))
+      runtime <- if modules && eqString (J.getText "kind" "" row) "runtime"
+        then ioBind (B.moduleRuntime b row) (S.compose ioReturn Just)
+        else ioReturn Nothing
+      let anchor = B.JobAnchor identity resDigest repDigest (J.get "result" saved) runtime
+      seq anchor (buildJobAnchorsLoop b modules directory rest (anchor : acc))
 
 recordInvocationAnchor :: B.Builder -> J.Json -> String -> String -> String -> String -> String -> J.Json -> [J.Json] -> IO ()
 recordInvocationAnchor b schedRow directory invocation planPath digest resultFile outcome jobs = do
   rrDigest <- fileDigest resultFile
-  jobAnchors <- buildJobAnchorsLoop directory jobs []
+  let modules = S.any B.moduleJob jobs
+  jobAnchors <- buildJobAnchorsLoop b modules directory jobs []
+  if modules
+    then B.withFreshScheduleCache b (B.verifyJobAnchorsWith b directory jobAnchors jobs)
+    else ioReturn ()
   B.recordSchedulerAnchor
     b
     (B.SchedulerAnchor directory invocation planPath digest resultFile rrDigest schedRow outcome jobAnchors)
@@ -1542,9 +1560,7 @@ nativeId p noPrelude =
 
 nativeIdFromLibraryId :: String -> String
 nativeIdFromLibraryId libId =
-  if O.starts "library-" libId
-    then "native-" ++ stringSlice libId 8 (stringLength libId - 8)
-    else panic ("expected library job ID: " ++ libId)
+  if O.starts "library-" libId then B.moduleNativeId libId else panic ("expected library job ID: " ++ libId)
 
 needsNativeTarget :: J.Json -> Bool
 needsNativeTarget row =
@@ -1596,7 +1612,7 @@ pipelineNativeJobsLoop libById neededLibs remaining acc =
                     mapStrict
                       nativeIdFromLibraryId
                       (filterStrict (\d -> Set.member compareString d neededLibs) (J.getStrings "dependencies" row))
-                  nativeJob =
+                  separate =
                     J.set
                       "package"
                       (J.get "package" row)
@@ -1609,6 +1625,12 @@ pipelineNativeJobsLoop libById neededLibs remaining acc =
                               (job "native" (nativeIdFromLibraryId identity) (identity : nativeDeps))
                           )
                       )
+                  nativeJob =
+                    if B.moduleJob row
+                      then
+                        J.set "split-factories" (J.Boolean True)
+                          (J.set "module-artifacts" (J.Boolean True) (J.set "link-mode" (J.str "native") separate))
+                      else separate
                in seq
                     pipelinedLib
                     (seq nativeJob (pipelineNativeJobsLoop libById neededLibs rest (nativeJob : pipelinedLib : acc)))
@@ -1670,7 +1692,20 @@ pipelineNativeJobs b jobs =
       neededLibs = collectNeededNativeLibsBfs libById (qFromList (S.reverse seedListRev)) seedSet
    in if Set.null neededLibs
         then Nothing
-        else Just (pipelineNativeJobsLoop libById neededLibs jobs [])
+        else
+          -- A package with no library still brings its packages into
+          -- the check graph. A library outside the native target closure
+          -- keeps its own factory, even if some ancestors were split.
+          let split row =
+                if S.not (B.moduleJob row) then row
+                else if eqString (J.getText "kind" "" row) "library" && S.not (Set.member compareString (jobId row) neededLibs)
+                  then
+                    let deps = J.getStrings "dependencies" row
+                        reachable = collectNeededNativeLibsBfs libById (qFromList deps) (Set.fromList compareString deps)
+                        producers = Set.intersection compareString reachable neededLibs
+                     in if Set.null producers then row else J.set "split-providers" (J.stringArray (Set.toList producers)) row
+                  else J.set "split-factories" (J.Boolean True) row
+           in Just (pipelineNativeJobsLoop libById neededLibs (S.map split jobs) [])
 
 packedFieldsByteLength :: [String] -> Int
 packedFieldsByteLength fields =
@@ -3746,8 +3781,8 @@ executeInProcess b schedRow directory invocation planPath digest resultFile jobs
           )
           requests
 
-executeDagWithHook :: (Bool -> IO B.CompilerHook) -> String -> String -> String -> String -> IO ()
-executeDagWithHook makeHook contextPath invocation resultFile reportFile = do
+executeDagWithHook :: B.BuiltinSource -> (Bool -> IO B.CompilerHook) -> String -> String -> String -> String -> IO ()
+executeDagWithHook source makeHook contextPath invocation resultFile reportFile = do
   context <- readVerifiedContext contextPath invocation
   selfPath <- getExecutablePath
   selfDigest <- fileDigest selfPath
@@ -3767,7 +3802,8 @@ executeDagWithHook makeHook contextPath invocation resultFile reportFile = do
           || S.not (B.supportsNativeCrates base)
   planDigest <- fileDigest (directory ++ "/plan.bin")
   hook <- makeHook retainObjects
-  wired <- B.withCompilerHook base hook
+  local <- B.withCompilerHook base hook
+  let wired = B.withBuiltinSource source local
   B.withScheduleCache
     wired
     ( do
@@ -4000,7 +4036,7 @@ execute b buildExecutables libraryOnly requests =
                 then ioReturn (S.map (planJob b helper) requests)
                 else do
                   detailed <- planTargets b [] requests
-                  ioReturn (if J.has "link-mode" config then splitJobs (J.getText "link-mode" "" config) detailed else detailed)
+                  ioReturn (if J.has "link-mode" config then splitJobs b (J.getText "link-mode" "" config) detailed else detailed)
             let baseJobs =
                   if libraryOnly
                     then libraryJobs (B.graph b) (M.rootPackage (B.graph b)) J.empty
@@ -4238,6 +4274,7 @@ execute b buildExecutables libraryOnly requests =
                               ioReturn (requestKey selected, artifact)
                         )
                         requests
+            B.prepareModuleJobs b jobs
             case selectedRoute of
               RouteSerial -> do
                 useFusedSession <-
