@@ -220,9 +220,9 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = ("cr
                           ("cyclic private constructor remains hidden", ("B", "name is not in scope: T")),
                           ("cyclic import still checks invalid declarations", ("A", "name is not in scope: missing")),
                           ("unused private definitions still checked", ("A", "name is not in scope: missing"))]
-  let parseReasons = [("module header followed by bare expression", ":3:1: named modules contain declarations only; define main for the entry point"),
+  let parseReasons = [("module header followed by bare expression", ":2:1: named modules contain declarations only; define main for the entry point"),
                       ("imports must precede definitions", ":3:1: unexpected import; expected }"),
-                      ("definitions cannot be qualified", ":2:5: named modules contain declarations only; define main for the entry point")]
+                      ("definitions cannot be qualified", ":2:1: named modules contain declarations only; define main for the entry point")]
   (result, iface, object, slots) <- A.liftIO (withScratch (\scratch -> do
     directory <- canonicalPath scratch
     work <- getEnv "MLF_TEST_WORK"

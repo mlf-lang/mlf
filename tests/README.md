@@ -402,7 +402,10 @@ and independent expectations used by both discovery and execution. It contains
 7,086 cases, including 3,204 acceptances with checked types and 80 runtime
 cases with exact output on both backends. `Tests.Corpus` unpacks the reviewed
 [case sources](golden/parity/cases.tar.gz) and copies the 30 example and
-benchmark inputs from the checkout. It reproduces the exhaustive, seeded,
+benchmark inputs from the checkout. These 30 files and the stderr control
+use the file parser. Only archived inputs opt into inline parsing, so the
+original source bytes and the prescribed rejection phases stay intact.
+The exporter reproduces the exhaustive, seeded,
 annotation and Figure 12 terms and checks their acceptance independently.
 The two import-cycle programs each evaluate to the literal 42. The independent
 checker checks their reference xMLF and their compiler-emitted targets against

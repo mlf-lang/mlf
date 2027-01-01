@@ -730,9 +730,13 @@ nonEntryBodyCase parent = do
  H.writeManifest (directory ++ "/app/mlf.toml") (obj [field "format" (J.num 1), field "name" (text "library-expression"), field "version" (text "0.1.0"), field "library" library, field "executables" (obj [field "hello" executable])])
  writeFile (directory ++ "/app/Library.emlf") "42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt 42\n"
- expect c ["build"] False "an unnamed module must be the crate entry"
+ expect c ["build"] False "source files contain declarations only"
  failed <- report c
  H.assert (S.not (J.getBool "complete" True failed)) "discarded library expression marked a build complete"
+ writeFile (directory ++ "/app/Library.emlf") "main = 42\n"
+ expect c ["build"] False "an unnamed module must be the crate entry"
+ unnamedFailed <- report c
+ H.assert (S.not (J.getBool "complete" True unnamedFailed)) "unnamed library marked a build complete"
  let named = Context directory (manager parent) (compiler parent) (directory ++ "/build-named") (windows parent)
  writeFile (directory ++ "/app/Library.emlf") "module Main where\n42\n"
  expect named ["build"] False "named modules contain declarations only; define main for the entry point"

@@ -73,7 +73,9 @@ compileModulesWithPrelude ::
   String ->
   String ->
   IO (Either CompileError Compilation)
-compileModulesWithPrelude mode sources file input = case atPhase Parsing (P.parseModule file input) of
+-- This entry takes an in-memory program. Its imported modules, like
+-- compileFile and compileSourceWithImports, still use declaration-only files.
+compileModulesWithPrelude mode sources file input = case atPhase Parsing (P.parseInlineModule file input) of
   Left err -> ioReturn (Left err)
   Right root ->
     if standalone root

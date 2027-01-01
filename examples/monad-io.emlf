@@ -1,7 +1,8 @@
 -- The implicit MLF.Primitive import supplies Monad and its IO instance.
-let twice :: forall (m :: * -> *) a. Monad m => m a -> m a
-    twice action = do
-      action
-      result <- action
-      return result
- in twice (putStrLn "Hello from Monad IO!")
+main =
+  let twice :: forall (m :: * -> *) a. Monad m => m a -> m a
+      twice action = do
+        action
+        result <- action
+        return result
+   in twice (putStrLn "Hello from Monad IO!")

@@ -2099,7 +2099,7 @@ parityPlan c corpus index byInput byId targets aliases rows = case rows of
                             ( J.stringArray
                                 (S.map (\dir -> corpus ++ ("/" ++ dir)) (J.getStrings "include_dirs" row))
                             )
-                            row
+                            (J.set "inline_archive" (J.Boolean (S.not (J.has "original_path" row))) row)
                         )
                     )
                 )

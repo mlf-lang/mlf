@@ -1,3 +1,4 @@
-let choose = (\x y -> x) :: forall a. a -> a -> a
-    id = \x -> x
- in choose id
+main =
+  let choose = (\x y -> x) :: forall a. a -> a -> a
+      id = \x -> x
+   in choose id

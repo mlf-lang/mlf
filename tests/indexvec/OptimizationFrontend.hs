@@ -636,7 +636,7 @@ moduleHeaderChecks = do
         , ("HeaderlessImport.emlf", "import A\nimport qualified B as C\nmain = 1\n")
         , ("HeaderlessCommentImport.emlf", "{- c -} import A\nimport B\nmain = 1\n")
         , ("HeaderlessBraces.emlf", "{ import A; x = 1 }\n")
-        , ("HeaderlessExpr.emlf", "42\n")
+        , ("HeaderlessMain.emlf", "main = 42\n")
         , ("CommentsOnly.emlf", "-- only a comment\n{- nested {- block -} -}\n")
         , ("LongPrologueAndHeader.hs", sharedPrologue ++ concat (replicate 90 ("-- " ++ replicate 48 'a' ++ "中😀\n")) ++ "module LongPrologueAndHeader (\n" ++ concat (replicate 120 "  exportedName,\n") ++ "  lastExport\n) where\n" ++ concat (replicate 80 "import A.B.C\n") ++ "x = 1\n")
         , ("MlfInfixWildBraces.emlf", "module A where { _ %% y = y }\n")
@@ -661,6 +661,22 @@ moduleHeaderChecks = do
         (Right expVal, Right actVal) ->
           check ("header parity (partial chunk=" ++ show chunk ++ ") on " ++ file) (actVal == expVal)
         other -> fail ("valid case must produce Right/Right (chunk=" ++ show chunk ++ ") on " ++ file ++ ", got: " ++ show other)
+  -- The header scan stops before the body, even for a bare expression.
+  let bare = "HeaderlessExpr.emlf"
+      expectedHeader = Right ("mlf-haskell-v1", "Main", [])
+  case fullSummary bare "42\n" of
+    Left msg -> check "bare expression must fail file parsing"
+      ("HeaderlessExpr.emlf:1:1: source files contain declarations only" `isPrefixOf` msg)
+    Right _ -> fail "file parser accepted a bare expression"
+  case fullSummary "Main.emlf" "main :: Int = 1\n" of
+    Left msg -> check ("malformed headerless signature preserves first error: " ++ msg)
+      (msg == "Main.emlf:1:13: unexpected =; expected }")
+    Right _ -> fail "file parser accepted a malformed headerless signature"
+  check "headerless expression has an implicit Main header"
+    (headerSummary bare "42\n" == expectedHeader)
+  forM_ [1, 7, 64, 4096] $ \chunk ->
+    check ("bare expression header (partial chunk=" ++ show chunk ++ ")")
+      (partialSummary chunk bare "42\n" == expectedHeader)
   -- Body syntax errors must not break header parsing (body is validated by emlf).
   let bodyBroken =
         [ ("BodyErrBraces.hs", sharedPrologue ++ "module BodyErrBraces where {\n  import A;\n  x = ;\n}\n", "BodyErrBraces", ["A"])

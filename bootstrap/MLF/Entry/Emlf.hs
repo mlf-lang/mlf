@@ -689,7 +689,7 @@ parseSource :: Bool -> [String] -> Either String Prepared.Source
 parseSource allowExpression arguments = case arguments of
   [] -> Right Prepared.SourceStdin
   ["-"] -> Right Prepared.SourceStdin
-  ["--expr", text] -> if allowExpression then Right (Prepared.SourceText "<expression>" text) else Left usage
+  ["--expr", text] -> if allowExpression then Right (Prepared.SourceExpr "<expression>" text) else Left usage
   [file] -> if O.starts "--" file then Left usage else Right (Prepared.SourceFile file)
   _ -> Left usage
 
@@ -735,7 +735,14 @@ testParityRow row =
         stem = J.getText "stem" "" row
         mode = if J.getBool "no_prelude" False row then NoImplicitPrelude else ImplicitPrelude
         paths = J.getStrings "include_dirs" row
-    compiled <- Prepared.compileSourceAndDecisions mode paths (Prepared.SourceFile source)
+    -- Live examples, benchmarks and the stderr control exercise file admission.
+    input <-
+      if J.getBool "inline_archive" False row && L.not (J.has "original_path" row)
+        then do
+          text <- readFile source
+          ioReturn (Prepared.SourceExpr source text)
+        else ioReturn (Prepared.SourceFile source)
+    compiled <- Prepared.compileSourceAndDecisions mode paths input
     let -- Only decisions produced by the source compiler can precede program stderr.
         metadata = case compiled of
           Right (_, rows) ->

@@ -1,4 +1,5 @@
-do
-  putStr "What is your name? "
-  name <- getLine
-  putStrLn (concatString "Hello, " name)
+main =
+  do
+    putStr "What is your name? "
+    name <- getLine
+    putStrLn (concatString "Hello, " name)

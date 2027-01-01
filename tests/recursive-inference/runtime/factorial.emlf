@@ -1,1 +1,1 @@
-let { fact n = if eqInt n 0 then 1 else mulInt n (fact (subInt n 1)) } in printInt (fact 6)
+main = let { fact n = if eqInt n 0 then 1 else mulInt n (fact (subInt n 1)) } in printInt (fact 6)

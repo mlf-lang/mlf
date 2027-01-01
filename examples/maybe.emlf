@@ -1,6 +1,7 @@
 data Maybe a = Nothing | Just a
 
-let fromMaybe fallback value = case value of
-      Nothing -> fallback
-      Just x -> x
- in fromMaybe 0 (Just 42)
+main =
+  let fromMaybe fallback value = case value of
+        Nothing -> fallback
+        Just x -> x
+   in fromMaybe 0 (Just 42)

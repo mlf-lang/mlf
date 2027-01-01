@@ -10,7 +10,9 @@ inference. Type abstractions, applications, and computation evidence are
 checked and then erased. Invalid unused subterms are still rejected.
 
 The CLI exposes --xmlf-to-llvm for saved xMLF and --emit-llvm for eMLF source.
-Both accept files or stdin; --emit-llvm also accepts --expr and --no-prelude.
+Both accept files or stdin. For --emit-llvm these inputs contain declaration
+modules. Use --expr to pass an inline expression. --no-prelude is also
+available for source input.
 --llvm-runtime locates installed package data or the source checkout when
 the executable is invoked directly from .mlf-build. Native release packages
 include the runtime C files and headers beside their libexec directory.

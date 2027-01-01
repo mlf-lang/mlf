@@ -1,6 +1,6 @@
 format = 1
 source_syntax = "shared-haskell-v1"
-frontend_semantics = "mlf-frontend/shared-haskell-v1/23"
+frontend_semantics = "mlf-frontend/shared-haskell-v1/24"
 primitive_abi = "mlf-primitive-159-v15"
 source_roots = [
   "libraries/mlf-artifacts",

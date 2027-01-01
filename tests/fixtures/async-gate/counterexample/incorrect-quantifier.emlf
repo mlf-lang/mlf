@@ -2,11 +2,12 @@
 -- IO returns an already polymorphic CELL, admitting unrelated instantiations.
 data ModelCompletion a = ModelCompletion (a -> IO ()) (IO a)
 
-let newCompletion :: IO (forall a. ModelCompletion a)
-    newCompletion = panic "invalid contract"
-    resolve :: forall a. ModelCompletion a -> a -> IO ()
-    resolve (ModelCompletion write read) = write
-    observe :: forall a. ModelCompletion a -> IO a
-    observe (ModelCompletion write read) = read
-  in ioBind newCompletion (\(cell :: forall a. ModelCompletion a) ->
-       ioBind (resolve cell 42) (\_ -> ioBind (observe cell) putStrLn))
+main =
+  let newCompletion :: IO (forall a. ModelCompletion a)
+      newCompletion = panic "invalid contract"
+      resolve :: forall a. ModelCompletion a -> a -> IO ()
+      resolve (ModelCompletion write read) = write
+      observe :: forall a. ModelCompletion a -> IO a
+      observe (ModelCompletion write read) = read
+    in ioBind newCompletion (\(cell :: forall a. ModelCompletion a) ->
+         ioBind (resolve cell 42) (\_ -> ioBind (observe cell) putStrLn))

@@ -2,6 +2,16 @@
 import json,re
 from pathlib import Path
 TRIPLE=r'\(\s*("(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")\s*\)'
+REC_DATA='data Rec a = Rec (Rec a -> a); '
+
+def _file_source(source):
+ stripped=source.lstrip()
+ if stripped.startswith('main ='):return source
+ if stripped.startswith(REC_DATA):
+  index=source.index(REC_DATA)+len(REC_DATA)
+  return source[:index]+'main = '+source[index:]
+ return 'main = '+source
+
 def cases(root):
  text=(Path(root)/'tests/Tests/NumericArrays.emlf').read_text()
  start=text.index('\nprograms =');middle=text.index('\nfailures :',start)
@@ -15,7 +25,7 @@ def cases(root):
     # These probe actions can return an array or an element on success. The
     # executable's IO () entry must still perform the original action first.
     source='do { putStrLn "before"; '+source+'; ioReturn () }'
-   result.append({'label':label,'source':source,'expected':expected,'failure':failure})
+   result.append({'label':label,'source':_file_source(source),'expected':expected,'failure':failure})
  return result
 
 def region_program(root):
@@ -32,7 +42,7 @@ def region_program(root):
  source+=f'let {{ dump :: IntArray -> Int -> IO Int; dump = fix (\\again a i -> ifThenElse (ltInt i {len(pairs)*8}) (do {{ x <- readIntArray a i; printInt x; again a (addInt i 1) }}) (return 0)) }} in '
  source+=f'do {{ a <- newIntArray {len(pairs)*2} 0; b <- newIntArray {len(pairs)*8} 0; '
  for index,(a,b) in enumerate(pairs):source+=f'writeIntArray a {index*2} ({a}); writeIntArray a {index*2+1} ({b}); '
- return source+'loop a b 0; dump b 0; printInt (remInt (readInt "-9223372036854775808") (-1)) }\n'
+ return _file_source(source+'loop a b 0; dump b 0; printInt (remInt (readInt "-9223372036854775808") (-1)) }\n')
 
 def minimum_regions(root):
  text=(Path(root)/'tests/Tests/NumericArrays.emlf').read_text()
@@ -40,4 +50,4 @@ def minimum_regions(root):
  for op,failure,expected in [('quotInt',True,'integer division overflow'),('remInt',False,'before\n0\n')]:
   source=recursion+'let { loop :: IntArray -> IntArray -> Int -> IO Int; loop = fix (\\again a b i -> ifThenElse (ltInt i 2) (do { x <- readIntArray a i; writeIntArray b i ('+op+' x (-1)); again a b (addInt i 1) }) (return 0)) } in '
   source+='do { a <- newIntArray 2 (-9223372036854775808); b <- newIntArray 2 0; putStrLn "before"; loop a b 0; x <- readIntArray b 0; printInt x }\n'
-  yield {'label':'numeric region minBound '+op,'source':source,'expected':expected,'failure':failure,'region':True}
+  yield {'label':'numeric region minBound '+op,'source':_file_source(source),'expected':expected,'failure':failure,'region':True}

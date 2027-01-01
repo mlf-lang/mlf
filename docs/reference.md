@@ -152,7 +152,13 @@ Clang/LLVM 23.1.3, GMP 6.3.0, and BDWGC 8.2.12. See the
 dependencies, [native test coverage](../tests/README.md), and the
 [historical verification report](../tools/profile/RESULTS.md).
 
-The executable also accepts standard input and `--expr '...source...'`.
+Source files and standard input (no path or `-`) require declarations.
+For example, `printf 'main = 42\n' | emlf --type -` prints `Int`.
+Use `--expr` for a single expression, a complete declaration module, or
+headerless declarations and imports followed by an expression. For example,
+`emlf --type --expr 'inc x = x + 1; inc 41'` prints `Int`. An explicit
+`module ... where` header always requires a declaration body.
+
 `--type` prints only the inferred source type, including class constraints.
 A failed parse, module resolution, inference, dictionary resolution,
 elaboration, or verification
@@ -367,12 +373,12 @@ indentation can supply. See
 [Select a source syntax](package-manager.md#select-a-source-syntax).
 
 ```text
-program ::= (declaration ";")* e
-          | (declaration ";")* value-declaration [";"]
+program ::= [module-header] (import-declaration ";")* [declarations]
+declarations ::= declaration (";" declaration)* [";"]
 declaration ::= data-declaration | newtype-declaration | type-declaration
               | class-declaration | instance-declaration | fixity-declaration
               | value-declaration
-value-declaration ::= [x ("," x)* "::" annotation ";"] fun-lhs rhs
+value-declaration ::= x ("," x)* "::" annotation | fun-lhs rhs
 fun-lhs ::= x pattern-atom ...
           | infix-fun-lhs
 infix-fun-lhs ::= pattern infix-binding-op pattern
@@ -525,10 +531,10 @@ Import/export forms follow the names-and-interfaces model in
 | `module A (module B) where` | Re-exports names available both unqualified and through `B`, which may be an import alias. |
 | `import A ()` | Imports no names, but still imports instances transitively. |
 
-Imports precede declarations. A named module contains declarations only;
-the entry evaluates its local `main`, or an imported `main` when there is no
-local one. Library modules need no `main`. Headerless scripts may also use
-imports and keep their existing final-expression syntax.
+Imports precede declarations. Omitting the module header gives a file the
+implicit name `Main`. An entry module evaluates its local `main` or uses an
+imported `main` when there is no local one. Library modules need no `main`.
+A bare expression at the end of a file is a parse error.
 Qualified names work in expressions, annotations, data fields, class constraints,
 instance heads, and constructor patterns.
 
@@ -581,11 +587,14 @@ must declare the requested module name. Put search options before the command:
 "$EMLF_BIN" -isrc --emit-llvm app/Main.emlf > program.ll
 ```
 
-For API users, `parseModule` preserves declarations and imports.
-`compileFile searchRoots path` loads a graph from disk; `compileModules sources
+`parseModule` accepts declaration modules. `parseInlineModule` and
+`parseProgram` also allow an expression at the end of headerless input.
+`compileFile searchRoots path` loads a graph from disk. `compileModules sources
 path input` takes an in-memory `Map moduleName (filePath, sourceText)`.
 Both have `WithPrelude` variants, and `compileSourceWithImports` loads imports
-for an entry supplied as text. All of these compilation APIs (including
+for an entry supplied as text. File and text entries and all imported modules
+use `parseModule`. The in-memory entry passed to `compile` or `compileModules`
+uses `parseInlineModule`. All of these compilation APIs (including
 `compile`, `compileProgram`, and `compileExpr`) return
 `IO (Either CompileError Compilation)`. `compile` accepts standalone
 modules and built-in `MLF.Primitive` imports, while external imports require one
@@ -641,8 +650,8 @@ associativity declared with `infix`, `infixl` or `infixr`. For example,
 
 ### Function declarations and expressions
 
-Top-level values and functions use aligned or semicolon-separated declarations. A file
-without a final expression evaluates its `main` binding:
+Top-level values and functions use aligned or semicolon-separated declarations.
+This file defines `main` as its entry point.
 
 ```haskell
 scale :: Int -> Int -> Int
@@ -653,8 +662,8 @@ main = do
   if result == 42 then putStrLn "forty-two" else printInt result
 ```
 
-A separate signature such as `x, y :: Int` precedes its definitions and can
-cover several bindings in the same group. Parameters may have annotations, for
+A separate signature such as `x, y :: Int` can precede or follow its
+definitions and cover several bindings in the same group. Parameters may have annotations, for
 example `apply (f :: forall a. a -> a) = f f`. Function parameters also work in
 local bindings (`let inc x = x + 1 in inc 41`), `do` declarations
 (`do { let { inc x = x + 1 }; printInt (inc 41) }`), and instance methods.
@@ -666,9 +675,8 @@ expression coercion rather than silently becoming a declaration signature.
 
 Top-level values can refer forward to other values. The compiler orders
 dependencies and generalizes acyclic definitions as ordinary `let` bindings;
-ordinary recursive groups are inferred as described below. In module-free scripts,
-class and instance declarations retain their separate scope. A final expression can select a
-result instead of `main`: `inc x = x + 1; inc 41`.
+ordinary recursive groups are inferred as described below. In headerless
+inline input, class and instance declarations retain their separate scope.
 
 Functions may have multiple contiguous equations with the same number of
 parameters. They are tried in source order. Constructor patterns can nest;
@@ -860,9 +868,10 @@ For example, this retains the MLF instance bound, rather than specializing the
 identity function to a monotype:
 
 ```haskell
-let choose = (\x y -> x) :: forall a. a -> a -> a in
-let id = \x -> x in
-choose id
+main =
+  let choose = (\x y -> x) :: forall a. a -> a -> a
+      id = \x -> x
+   in choose id
 ```
 
 Its inferred type, up to names of bound variables, is
@@ -873,7 +882,7 @@ constant function `\x y -> x` has a more general type.
 Annotated self-application is accepted:
 
 ```haskell
-\(f :: forall a. a -> a) -> f f
+main = \(f :: forall a. a -> a) -> f f
 ```
 
 Its type is `forall (b >= forall a. a -> a). (forall a. a -> a) -> b`.
@@ -882,18 +891,17 @@ example [`examples/partial-annotation.emlf`](../examples/partial-annotation.emlf
 
 ## Algebraic data types
 
-Put datatype declarations before the expression; use aligned lines or explicit
-semicolons:
+Use aligned declarations or separate them with explicit semicolons.
 
 ```haskell
 data Maybe a = Nothing | Just a;
 
-let fromMaybe = \default value ->
-  case value of {
-    Nothing -> default;
-    Just x -> x
-  }
-in fromMaybe 0 (Just 42)
+main =
+  let fromMaybe = \fallback value ->
+        case value of
+          Nothing -> fallback
+          Just x -> x
+   in fromMaybe 0 (Just 42)
 ```
 
 This program has type `Int`. Constructors are ordinary curried values, so
@@ -948,14 +956,14 @@ function. Matching `Box _` leaves its argument unevaluated. Forcing
 an ordinary lazy `data` constructor leaves its field unevaluated.
 Export `Box(..)` to expose the constructor or `Box` to keep it private.
 
-Only `mlf-haskell-v1` supports records for `data` and `newtype`. This script
+Only `mlf-haskell-v1` supports records for `data` and `newtype`. This program
 updates one field and uses the selectors `mx` and `my` to compute `42`.
 
 ```haskell
 data Mix = Rec { mx :: Int, my :: Int } | Plain Int
 r1 = Rec { mx = 1, my = 2 }
 r2 = r1 { mx = 40 }
-mx r2 + my r2
+main = mx r2 + my r2
 ```
 
 A record pattern such as `Rec { mx = x }` can omit fields. Construction must
@@ -1046,9 +1054,10 @@ Programs can use `Monad` constraints, declare instances for their own types,
 and sequence IO with `do` without repeating those declarations. For example:
 
 ```haskell
-let { twice :: forall (m :: * -> *) a. Monad m => m a -> m a;
-      twice = \action -> do { action; value <- action; return value } }
-in twice (putStrLn "Hello!")
+main =
+  let { twice :: forall (m :: * -> *) a. Monad m => m a -> m a;
+        twice = \action -> do { action; value <- action; return value } }
+  in twice (putStrLn "Hello!")
 ```
 
 `return`, `bind`, and `pure` are overloaded (`Monad` / `Applicative`). A
@@ -1060,7 +1069,7 @@ signature such as `let { action :: IO Int; action = return 42 } in action` (or
 a type from the available instances. `ioReturn` and `ioBind` remain available as
 IO-specific primitive operations.
 
-In module-free scripts, ordinary lexical bindings and locally declared class
+In headerless inline input, ordinary lexical bindings and locally declared class
 methods shadow imported method names. A source declaration
 named `Monad` replaces the imported class and its associated instances,
 allowing the custom hierarchy in `monad-maybe.emlf`. Duplicate instances for
@@ -1111,7 +1120,7 @@ class Greet a where
 instance Greet Int where {}
 instance Greet Bool where
   greet _ = 10
-if greet2 (0 :: Int) == 42 && greet2 True == 12 then 42 else 0
+main = if greet2 (0 :: Int) == 42 && greet2 True == 12 then 42 else 0
 ```
 
 The next example implements the standard `Functor` → `Applicative` → `Monad`
@@ -1135,9 +1144,10 @@ instance Monad Maybe where
     Nothing -> Nothing
     Just x -> f x
 
-let { roundTrip :: forall (m :: * -> *) a. Monad m => m a -> m a;
-      roundTrip = \value -> bind value (\x -> return x) }
-in roundTrip (Just 42)
+main =
+  let { roundTrip :: forall (m :: * -> *) a. Monad m => m a -> m a;
+        roundTrip = \value -> bind value (\x -> return x) }
+  in roundTrip (Just 42)
 ```
 
 The result is `Maybe Int`. [`monad-maybe.emlf`](../examples/monad-maybe.emlf)
@@ -1334,11 +1344,11 @@ that produces an `a`; creating or returning an action does not execute it.
 The following complete program has type `IO ()`:
 
 ```haskell
-do {
-  putStr "What is your name? ";
-  name <- getLine;
-  putStrLn (concatString "Hello, " name)
-}
+main =
+  do
+    putStr "What is your name? "
+    name <- getLine
+    putStrLn (concatString "Hello, " name)
 ```
 
 Run it with `"$EMLF_BIN" --run examples/io-hello.emlf`. Ordinary
@@ -1419,7 +1429,7 @@ Writes force the stored numeric value, bounds are checked, and reusing a read
 action reads the current cell again. Empty arrays are allowed. For example:
 
 ```haskell
-do {
+main = do {
   a <- newDoubleArray 3 0.0;
   writeDoubleArray a 1 (sqrtDouble 2.0);
   x <- readDoubleArray a 1;
