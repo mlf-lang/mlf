@@ -8,9 +8,9 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
-module Async.Task (Task, Fiber, Options (..), Outcome (..), CancelReason (..), AsyncError (..), defaultOptions, pure, map, bind, fail, capture, spawn, awaitOutcome, await, yield, sleep, withTimeout, cancel, cancelScope, all, collect, mapConcurrentlyN, runProcess, checkedProcess, withScope, run) where
+module Async.Task (Task, Fiber, Options (..), Outcome (..), CancelReason (..), AsyncError (..), defaultOptions, pure, map, bind, fail, capture, spawn, awaitOutcome, await, yield, sleep, withTimeout, cancel, cancelScope, all, collect, mapConcurrentlyN, race, select, runProcess, checkedProcess, withScope, run) where
 
-import Async.Task.Internal (AsyncError (..), CancelReason (..), Fiber, Options (..), Outcome (..), Task, all, await, awaitOutcome, cancel, cancelScope, capture, checkedProcess, collect, defaultOptions, mapConcurrentlyN, run, runProcess, sleep, spawn, withScope, withTimeout, yield)
+import Async.Task.Internal (AsyncError (..), CancelReason (..), Fiber, Options (..), Outcome (..), Task, all, await, awaitOutcome, cancel, cancelScope, capture, checkedProcess, collect, defaultOptions, mapConcurrentlyN, race, run, runProcess, select, sleep, spawn, withScope, withTimeout, yield)
 import qualified Async.Task.Internal as I
 import MLF.Primitive hiding (bind, fail, pure, runProcess)
 

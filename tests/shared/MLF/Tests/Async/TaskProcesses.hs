@@ -773,6 +773,26 @@ diamond helper work jobs =
     assertFile (work ++ ("/" ++ (tag ++ "d.artifact"))) "85"
     ioReturn result
 
+-- The winning process cannot exit before the losing grandchild publishes
+-- its PID. Check disappearance in this same scope, before run's teardown.
+choiceProcess helper work = do
+  let ready = work ++ "/choice.ready"
+  let held = T.checkedProcess (spec helper work "choice-live" (args3 "hold" ready (work ++ "/choice.never")))
+  let loser = T.bind (T.spawn held) (\_ -> T.pure 1)
+  let winner = T.runProcess (spec helper work "choice-ready" (args2 "after-start" ready))
+  let verify = T.checkedProcess (spec helper work "choice-gone" (args2 "assert-gone" ready))
+  result <- run (T.bind (T.race loser winner) (\selected -> T.map (\gone -> (selected, gone)) verify))
+  case result of
+    (Right value, gone) -> assert (exited 23 value && exited 0 gone) "race returned before process reap"
+    _ -> bad "unjoined process arm won"
+  let cleanup = P.CleanupFailed (P.AsyncError 232 "failed process") (P.AsyncError 233 "cleanup")
+  failed <- run (T.capture (T.race (T.fail cleanup) (T.sleep 60000)))
+  case failed of
+    T.Failed (P.CleanupFailed primary diagnostic) ->
+      assert (P.errorCode primary == 232 && P.errorCode diagnostic == 233) "lost process cleanup"
+    _ -> bad "cleanup failure did not win"
+  putStrLn "PASS race-losing-process-reaped"
+
 main =
   do
     helper <- getEnv "MLF_ASYNC_FIXTURE"
@@ -792,3 +812,4 @@ main =
     many <- diamond helper work 4
     assert (one == many) "jobs changed successful artifact values"
     putStrLn "PASS synthetic-dynamic-diamond-jobs-one-and-four"
+    choiceProcess helper work

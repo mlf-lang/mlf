@@ -139,10 +139,10 @@ class RunBatchTests(unittest.TestCase):
             "async-completion": 37,
             "async-completion-full": 39,
             "async-process": 30,
-            "async-task": 68,
+            "async-task": 76,
             "candidate-smoke-cli": 8,
         }
-        self.assertEqual(sum(expected_counts.values()), 184)
+        self.assertEqual(sum(expected_counts.values()), 192)
         for suite, count in expected_counts.items():
             spec = catalog[suite]
             llvm_ids = runner.declared_ids(spec, [], {})

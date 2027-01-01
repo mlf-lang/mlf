@@ -11,3 +11,5 @@ PASS monotonic-deadline-and-join
 PASS scope-cancellation
 PASS jobs-one-dynamic-dependencies
 PASS escaped-and-cross-scope-rejection
+PASS race-select-joined-fifo
+PASS race-select-failure-and-admission-rollback

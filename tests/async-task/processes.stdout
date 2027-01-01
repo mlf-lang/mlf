@@ -9,3 +9,4 @@ PASS ancestor-cancellation-before-nested-admission
 PASS pending-process-total-deadline-includes-task-queue
 PASS task-owned-process-pending-limit
 PASS synthetic-dynamic-diamond-jobs-one-and-four
+PASS race-losing-process-reaped
