@@ -325,6 +325,7 @@ encode instruction delta = case instruction of
   AStp a b addr off -> pair 0xa9000000 False False a b addr off
   ALdpPost a b addr off -> pair 0xa8c00000 True True a b addr off
   AStpPre a b addr off -> pair 0xa9800000 False True a b addr off
+  AFMovI d n -> checked (fp d && n >= 0 && n < 256) "invalid FMOV immediate" (0x1e601000 + n * 8192 + index d)
   AFMov d a ->
     if fp d && gp a && width a == 64
       then Right (0x9e670000 + fields d a)

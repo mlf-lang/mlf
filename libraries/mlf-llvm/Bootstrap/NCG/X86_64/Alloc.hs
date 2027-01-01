@@ -415,6 +415,7 @@ fpBlock (MachineBlock b body edges) =
         _ -> False
       self i = case i of
         FCmp True _ (VFloat x) (VFloat y) -> x == y
+        BranchFCmp True (VFloat x) (VFloat y) _ _ -> x == y
         _ -> False
       name i = case i of
         Call _ (Symbol sym) _ -> Just sym

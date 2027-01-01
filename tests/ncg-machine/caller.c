@@ -526,6 +526,54 @@ static void check_fp(FPCalls *run) {
     assert(fp_args[1][0] == bits[0] && fp_args[1][1] == bits[2]);
 }
 
+extern double fpTwiceL(double), fpTwiceR(double), fpTimesOne(double), fpPlusZero(double);
+extern double fpHalf(double), fpNegHalf(double), fpTiny(double), fpBig(double);
+extern double fpHuge(double), fpThree(double), fpShared(double);
+extern int64_t fpLT(double, double), fpEq(double, double), fpSelf(double, double);
+extern int64_t fpZeroStep(int64_t);
+
+static void same_double(double actual, double expected) {
+    assert(memcmp(&actual, &expected, sizeof(double)) == 0);
+}
+
+static void check_fp_literals(void) {
+    static const uint64_t bits[] = {
+        0, UINT64_C(0x8000000000000000), 1, 3, UINT64_C(0x8000000000000001),
+        UINT64_C(0x000fffffffffffff), UINT64_C(0x0010000000000000),
+        UINT64_C(0x3ff0000000000000), UINT64_C(0xbff0000000000000),
+        UINT64_C(0x7fefffffffffffff), UINT64_C(0xffefffffffffffff),
+        UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000),
+        UINT64_C(0x7ff8123456789abc), UINT64_C(0xfff8000000000042),
+        UINT64_C(0x7ff0000000000042)
+    };
+    volatile double two = 2.0, neg = -2.0, three = 3.0, one = 1.0, zero = 0.0;
+    volatile double tiny = 0x1p-1022, big = 0x1p1022, huge = 0x1p1023, step = 0.01;
+    for (size_t i = 0; i < sizeof(bits) / sizeof(*bits); ++i) {
+        double x;
+        memcpy(&x, bits + i, sizeof(x));
+        same_double(fpTwiceL(x), two * x);
+        same_double(fpTwiceR(x), x * two);
+        same_double(fpTimesOne(x), x * one);
+        same_double(fpPlusZero(x), x + zero);
+        same_double(fpHalf(x), x / two);
+        same_double(fpNegHalf(x), x / neg);
+        same_double(fpTiny(x), x / tiny);
+        same_double(fpBig(x), x / big);
+        same_double(fpHuge(x), x / huge);
+        same_double(fpThree(x), x / three);
+        same_double(fpShared(x), (x + step) - step);
+        for (size_t j = 0; j < sizeof(bits) / sizeof(*bits); ++j) {
+            double y;
+            memcpy(&y, bits + j, sizeof(y));
+            assert(fpEq(x, y) == (x == y));
+            assert(fpLT(x, y) == (x < y));
+            assert(fpSelf(x, y) == !isnan(x));
+            assert(nanOrdered(x, y) == (x == y) + 2 * (x < y));
+        }
+    }
+    assert(fpZeroStep(INT64_MIN) == INT64_MIN && fpZeroStep(INT64_MAX) == INT64_MAX);
+}
+
 extern void integer_matrix(void);
 int main(void) {
     uint64_t words[66] = {43, 18, [62] = 3, [65] = 5};
@@ -538,6 +586,7 @@ int main(void) {
     check_fp(fpDefer);
     check_fp(fpNormal);
     check_fp(fpHot);
+    check_fp_literals();
     integer_matrix();
     extended();
     assert(branchCall(4, 10) == 14 && calls == 1);

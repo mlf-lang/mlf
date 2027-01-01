@@ -168,7 +168,7 @@ specializedInputFor = L.snd compilerInputs
 -- The set tracks moved bitcasts with a global scalar proof.
 data LowFacts = LowFacts !(IntMap Int) !(IntMap LowInst) !IntSet !(IntMap Int) !(IntMap [(Int, Int, Int)]) !(IntMap IntSet)
 
-data LowEdit = LowEdit !(IntMap LowValue) !(IntMap [LowInst])
+data LowEdit = LowEdit !(IntMap LowValue) !(IntMap [LowInst]) !Bool
 
 data LowScan = LowScan !LowFacts !LowEdit ![LowInst]
 
@@ -298,17 +298,41 @@ guardSensitive entry table incoming label term =
         _ -> IS.empty
 
 lowStep :: IntSet -> IntSet -> LowScan -> LowInst -> LowScan
-lowStep bitcasted sensitive (LowScan facts@(LowFacts odds defs plainWords shifts loads bounds) edit@(LowEdit names moved) rev) op =
+lowStep bitcasted sensitive (LowScan facts@(LowFacts odds defs plainWords shifts loads bounds) edit@(LowEdit names moved _) rev) op =
   let keep next = LowScan next edit (op : rev)
       record d inst = keep (LowFacts odds (IM.insert d inst defs) plainWords shifts loads bounds)
-      replace d x = seq x (LowScan facts (LowEdit (IM.insert d x names) moved) rev)
+      replace d x = seq x (LowScan facts (LowEdit (IM.insert d x names) moved True) rev)
       yes d = replace d (LImm 1)
+      emit inst = LowScan facts (LowEdit names moved True) (inst : rev)
+      twice d x = emit (LBin d LF64 LFAdd x x)
+      -- Both inputs and the result are LI64. As in binaryProv, adding
+      -- or subtracting zero preserves the original word and its provenance.
+      identity d flag x =
+        let v = resolve x
+         in seq v (LowScan facts (LowEdit (IM.insert d v (IM.insert flag (LImm 0) names)) moved True) rev)
       canFold v = IS.member v plainWords && IS.notMember (wordKey defs v) sensitive
       resolve = lowValue names
       base x = case IM.lookup x defs of
         Just (LCopy _ _ (LReg a)) -> a
         _ -> x
    in case op of
+        -- Keep an FP operation even for NaNs. Scaling by an exact
+        -- power of two rounds once, including at the subnormal boundary.
+        LBin d LF64 LFMul x y -> case (resolve x, resolve y) of
+          (LBits 0x4000000000000000, b) -> twice d b
+          (a, LBits 0x4000000000000000) -> twice d a
+          _ -> keep facts
+        LBin d LF64 LFDiv x y -> case resolve y of
+          LBits n ->
+            let e = andInt (unsignedShiftRInt n 52) 2047
+                reciprocal = orInt (andInt n (shiftLInt 1 63)) (shiftLInt (2046 - e) 52)
+             in if e >= 1 && e <= 2045 && andInt n (shiftLInt 1 52 - 1) == 0
+                  then emit (LBin d LF64 LFMul (resolve x) (LBits reciprocal))
+                  else keep facts
+          _ -> keep facts
+        LOverflow d f LAdd x (LImm 0) -> identity d f x
+        LOverflow d f LAdd (LImm 0) x -> identity d f x
+        LOverflow d f LSub x (LImm 0) -> identity d f x
         LStore _ _ _ _ -> keep (forgetReads facts)
         LAlloca _ _ _ -> keep (forgetReads facts)
         LCall _ _ _ -> keep (forgetChain facts)
@@ -341,7 +365,7 @@ lowStep bitcasted sensitive (LowScan facts@(LowFacts odds defs plainWords shifts
                     Just label ->
                       let oldMoved = IM.findWithDefault [] label moved
                           plainWords' = IS.insert d plainWords
-                       in seq oldMoved (seq plainWords' (LowScan (next plainWords') (LowEdit names (IM.insert label (castOp : oldMoved) moved)) rev))
+                       in seq oldMoved (seq plainWords' (LowScan (next plainWords') (LowEdit names (IM.insert label (castOp : oldMoved) moved) True) rev))
                 )
         LBin d LI64 LAShr (LReg v) (LImm 1) ->
           let key = wordKey defs v
@@ -478,15 +502,17 @@ cleanGraph entry blocks table order incoming =
                     Verify.DomLink _ p -> forgetChain (L.fst (IM.get p done))
             branch f exit = case exit of
               LBranch c y n -> case f c of
+                LImm 0 -> LJump n
                 LImm 1 -> LJump y
                 other -> LBranch other y n
               _ -> exit
          in case L.foldlStrict (lowStep bitcasted sensitive) (LowScan (if boxed then forgetReads initial else initial) edits []) body of
-              LowScan out next@(LowEdit names _) rev ->
+              LowScan out (LowEdit names moved changed) rev ->
                 let f = lowValue names
                     b = LowBlock label ps (L.map (lowOperands f) (L.reverse rev)) (branch f term)
+                    next = LowEdit names moved (changed || literalBranch term)
                  in LowWalk (IM.insert label (out, b) done) next
-      finish done (LowEdit names moved) =
+      finish done (LowEdit names moved changed) =
         let f = lowValue names
             edge (LowEdge i xs) = LowEdge i (L.map f xs)
             reach seen pending =
@@ -506,10 +532,10 @@ cleanGraph entry blocks table order incoming =
                 then case IM.get i done of
                   (_, LowBlock _ ps body term) -> Just (LowBlock i ps (L.map (lowOperands f) (L.append (IM.findWithDefault [] i moved) body)) (lowExit f edge term))
                 else Nothing
-         in if IM.null names && IM.null moved
+         in if L.not changed
               then cleanDeadResult blocks
               else (True, L.snd (cleanDeadResult (L.snd (cleanDeadResult (L.mapMaybe rebuild blocks)))))
-   in case L.foldlStrict visit (LowWalk IM.empty (LowEdit IM.empty IM.empty)) order of
+   in case L.foldlStrict visit (LowWalk IM.empty (LowEdit IM.empty IM.empty False)) order of
         LowWalk done edits -> finish done edits
 
 -- Check the original arities before folding any edge out of the CFG.
@@ -524,33 +550,52 @@ validShape entry blocks =
         _ -> L.all (\(LowEdge i xs) -> arity i (L.length xs)) (Verify.edges term)
    in arity entry 0 && L.all valid blocks
 
+literalBranch :: LowTerm -> Bool
+literalBranch term = case term of
+  LBranch (LImm n) _ _ -> n == 0 || n == 1
+  _ -> False
+
+localCandidate :: LowInst -> Bool
+localCandidate op = case op of
+  LBin _ LF64 LFMul (LBits 0x4000000000000000) _ -> True
+  LBin _ LF64 LFMul _ (LBits 0x4000000000000000) -> True
+  LBin _ LF64 LFDiv _ (LBits _) -> True
+  LOverflow _ _ LAdd (LImm 0) _ -> True
+  LOverflow _ _ LAdd _ (LImm 0) -> True
+  LOverflow _ _ LSub _ (LImm 0) -> True
+  _ -> False
+
 cleanLow :: LowFunction -> LowFunction
 cleanLow fn = L.snd (cleanLowResult fn)
 
 cleanLowResult :: LowFunction -> (Bool, LowFunction)
 cleanLowResult fn@(LowFunction name public args rets blocks) = case blocks of
   [] -> (False, fn)
-  [_] -> (False, fn)
-  LowBlock entry _ _ _ : _ ->
-    let result changed xs = (changed, LowFunction name public args rets xs)
-        candidate op = case op of
-          LLoad _ _ _ _ -> True
-          LBin _ LI64 LAnd _ (LImm 1) -> True
-          LUnary _ LI1 (LTrunc LI64) _ -> True
-          _ -> False
-     in case Specialize.indexUniqueBlocks blocks of
-          Nothing -> (False, fn)
-          Just table ->
-            if L.not (validShape entry blocks)
-              then (False, fn)
-              else
-                if L.any (\(LowBlock _ _ body _) -> L.any candidate body) blocks
-                  then case Verify.domOrder entry table of
-                    Right (order, incoming) -> case cleanGraph entry blocks table order incoming of
-                      (changed, xs) -> result changed xs
-                    Left _ -> (False, fn)
-                  else case cleanDeadResult blocks of
-                    (changed, xs) -> result changed xs
+  [LowBlock _ _ body term] -> if literalBranch term || L.any localCandidate body then graph else (False, fn)
+  _ -> graph
+  where
+    graph = case blocks of
+      [] -> (False, fn)
+      LowBlock entry _ _ _ : _ ->
+        let result changed xs = (changed, LowFunction name public args rets xs)
+            candidate op = case op of
+              LLoad _ _ _ _ -> True
+              LBin _ LI64 LAnd _ (LImm 1) -> True
+              LUnary _ LI1 (LTrunc LI64) _ -> True
+              _ -> localCandidate op
+         in case Specialize.indexUniqueBlocks blocks of
+              Nothing -> (False, fn)
+              Just table ->
+                if L.not (validShape entry blocks)
+                  then (False, fn)
+                  else
+                    if L.any (\(LowBlock _ _ body term) -> literalBranch term || L.any candidate body) blocks
+                      then case Verify.domOrder entry table of
+                        Right (order, incoming) -> case cleanGraph entry blocks table order incoming of
+                          (changed, xs) -> result changed xs
+                        Left _ -> (False, fn)
+                      else case cleanDeadResult blocks of
+                        (changed, xs) -> result changed xs
 
 -- Only a root's declared, positive-arity factory bindings use the
 -- import-vector ABI. Neither an initializer suffix nor a getter suffices.

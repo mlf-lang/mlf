@@ -85,7 +85,10 @@ wideParts r n bits shift invert first =
 constant :: A64Reg -> Int -> [A64Inst]
 constant r n =
   if floating r
-    then L.append (constant (X 8) n) [AFMov r (X 8)]
+    then
+      if n == 0
+        then [AFMov r XZR]
+        else let imm = fpImm8 n in if imm >= 0 then [AFMovI r imm] else L.append (constant (X 8) n) [AFMov r (X 8)]
     else
       let bits = if word32 r then 32 else 64
           zero = if bits == 32 then WZR else XZR

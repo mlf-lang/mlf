@@ -105,6 +105,7 @@ shape i = case i of
   AREV d a -> Unary d a AREV
   ALoad w d a n -> Unary d a (\r x -> ALoad w r x n)
   AStore w a b n -> UseTwo a b (\x y -> AStore w x y n)
+  AFMovI d n -> Define d (\r -> AFMovI r n)
   AFMov d a -> Unary d a AFMov
   AFAdd d a b -> Binary d a b AFAdd
   AFSub d a b -> Binary d a b AFSub

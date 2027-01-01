@@ -9,7 +9,8 @@
 {-# LANGUAGE NoMonomorphismRestriction #-}
 
 module Bootstrap.NCG.LinearScan
-  ( Home (..),
+  ( shareFPLiterals,
+    Home (..),
     Registers (..),
     lookupReg,
     foldRegs,
@@ -69,9 +70,76 @@ where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.Native.LowIR
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
+
+-- Reserve selector temporaries for repeated expensive binary64 literals.
+-- The first scan marks their first use by operand number. No temporary
+-- is allocated for a singleton, a call argument or an outgoing edge.
+-- Clearing both maps at a call keeps every new interval inside one
+-- call-free segment. Negative ids stay private to instruction selection.
+data LiteralUses = LiteralUses !Int !(IntMap Int) !IntSet
+
+data LiteralScan = LiteralScan !Int !Int !(IntMap Int) ![LowInst]
+
+shareFPLiterals :: (Int -> Bool) -> Int -> [LowInst] -> (Int, [LowInst])
+shareFPLiterals expensive tmp body =
+  let note st@(LiteralUses i seen starts) v = case v of
+        LBits n ->
+          if expensive n
+            then case IM.lookup n seen of
+              Nothing -> LiteralUses (i + 1) (IM.insert n i seen) starts
+              Just pos -> LiteralUses (i + 1) seen (IS.insert pos starts)
+            else st
+        _ -> st
+      scan st inst = case inst of
+        LBin _ LF64 _ x y -> note (note st x) y
+        LCmp _ LF64 _ x y -> note (note st x) y
+        LSelect _ LF64 _ x y -> note (note st x) y
+        LCopy _ LF64 x -> note st x
+        LUnary _ _ _ x -> note st x
+        LStore LF64 x _ _ -> note st x
+        LCall _ _ _ -> case st of
+          LiteralUses i _ starts -> LiteralUses i IM.empty starts
+        _ -> st
+      LiteralUses _ _ repeated = L.foldlStrict scan (LiteralUses 0 IM.empty IS.empty) body
+      use st@(LiteralScan i next regs rev) v = case v of
+        LBits n ->
+          if expensive n
+            then
+              if IS.member i repeated
+                then (LiteralScan (i + 1) (next - 1) (IM.insert n next regs) (LCopy next LF64 v : rev), LReg next)
+                else
+                  ( LiteralScan (i + 1) next regs rev,
+                    case IM.lookup n regs of
+                      Just r -> LReg r
+                      Nothing -> v
+                  )
+            else (st, v)
+        _ -> (st, v)
+      put (LiteralScan i next regs rev) op = seq op (LiteralScan i next regs (op : rev))
+      rewrite st inst =
+        let one f x = case use st x of
+              (a, v) -> seq a (put a (f v))
+            two f x y = case use st x of
+              (a, v) -> case use a y of
+                (b, w) -> seq b (put b (f v w))
+         in case inst of
+              LBin d LF64 op x y -> two (LBin d LF64 op) x y
+              LCmp d LF64 op x y -> two (LCmp d LF64 op) x y
+              LSelect d LF64 p x y -> two (LSelect d LF64 p) x y
+              LCopy d LF64 x -> one (LCopy d LF64) x
+              LUnary d t op x -> one (LUnary d t op) x
+              LStore LF64 x base off -> one (\v -> LStore LF64 v base off) x
+              LCall _ _ _ -> case st of
+                LiteralScan i next _ rev -> LiteralScan i next IM.empty (inst : rev)
+              _ -> put st inst
+   in if IS.null repeated
+        then (tmp, body)
+        else case L.foldlStrict rewrite (LiteralScan 0 tmp IM.empty []) body of
+          LiteralScan _ next _ rev -> (next, L.reverse rev)
 
 -- Two disjoint register banks plus eight-byte frame spill slots.
 data Home = GP Int | FP Int | Spill Int

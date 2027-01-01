@@ -698,6 +698,49 @@ cleanChecks target = do
       expectRetry f = case direct f of
         Left err -> panic err
         Right () -> ioReturn ()
+  let step bin a b =
+        LowFunction
+          "step"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ H.block 0 [LOverflow 1 2 bin a b] (LBranch (LReg 2) (edge 1) (edge 2)),
+            H.block 1 [] LTrap,
+            H.block 2 [LSelect 3 LI64 (LReg 2) (LImm 42) (LReg 1)] (LRet [LReg 3])
+          ]
+      identities = [step LAdd (LReg 0) (LImm 0), step LAdd (LImm 0) (LReg 0), step LSub (LReg 0) (LImm 0)]
+      identity fn = case clean fn of
+        [LowBlock 0 [] [] (LJump (LowEdge 2 [])), LowBlock 2 [] [LSelect 3 LI64 (LImm 0) (LImm 42) (LReg 0)] _] -> True
+        _ -> False
+      keepOverflow fn = case clean fn of
+        LowBlock 0 [] [LOverflow _ _ _ _ _] (LBranch _ _ _) : _ -> True
+        _ -> False
+      literalEdge n = LowFunction "edge" False [] [LGc] [H.block 0 [] (LBranch (LImm n) (edge 1) (edge 2)), H.block 1 [] ret, H.block 2 [] ret]
+      taken n label = case clean (literalEdge n) of
+        [LowBlock 0 [] [] (LJump (LowEdge t [])), LowBlock u [] [] _] -> t == label && u == label
+        _ -> False
+      fp op x y = LowFunction "fp" False [(0, LF64)] [LF64] [H.block 0 [LBin 1 LF64 op x y] (LRet [LReg 1])]
+      mul x y = fp LFMul x y
+      twice fn = case clean fn of
+        [LowBlock _ _ [LBin 1 LF64 LFAdd (LReg 0) (LReg 0)] _] -> True
+        _ -> False
+      scale n = fp LFDiv (LReg 0) (LBits n)
+      power sign e = orInt sign (shiftLInt e 52)
+      scaled sign e = case clean (scale (power sign e)) of
+        [LowBlock _ _ [LBin 1 LF64 LFMul (LReg 0) (LBits result)] _] -> result == power sign (2046 - e)
+        _ -> False
+      divide n = case clean (scale n) of
+        [LowBlock _ _ [LBin 1 LF64 LFDiv (LReg 0) (LBits result)] _] -> result == n
+        _ -> False
+      neg = shiftLInt 1 63
+      two = LBits (power 0 1024)
+      doubles = [mul two (LReg 0), mul (LReg 0) two]
+      exact = [1, 2, 1022, 1023, 1024, 2045]
+      others = [0, neg, 1, 0x000fffffffffffff, power 0 2046, power neg 2046, power 0 2047, power neg 2047, 0x7ff8000000000001, doubleToBits 3.0]
+  check (L.all identity identities && taken 0 2 && taken 1 1) "zero overflow result, flag or dead edge"
+  check (L.all keepOverflow [step LSub (LImm 0) (LReg 0), step LMul (LReg 0) (LImm 0), step LAdd (LReg 0) (LImm 1)]) "lost overflow"
+  check (L.all twice doubles && L.all (scaled 0) exact && L.all (scaled neg) exact && L.all divide others) "inexact FP scale"
+  L.mapM_ expectRetry (L.concat [identities, doubles, L.map (\e -> scale (power neg e)) exact, L.map scale others])
   case N.cleanLowResult derivedWitness of
     (True, LowFunction _ _ _ _ [_, LowBlock 1 _ [LCall _ _ _, LLoad _ _ _ _] _]) -> ioReturn ()
     _ -> panic "missed dead witness"

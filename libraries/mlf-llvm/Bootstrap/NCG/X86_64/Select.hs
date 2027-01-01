@@ -12,6 +12,7 @@ module Bootstrap.NCG.X86_64.Select where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import Bootstrap.NCG.LinearScan (shareFPLiterals)
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
@@ -581,7 +582,8 @@ data Built = Built !Int [MachineBlock]
 
 appendInst :: Aliases -> Body -> LowInst -> Either String Body
 appendInst aliases body i = case aliasOf i of
-  Just (d, v) -> if v < d then Right body else selectInst aliases body i
+  -- A fresh literal temporary was absent from the original alias scan.
+  Just (d, v) -> if v >= 0 && v < d then Right body else selectInst aliases body i
   Nothing -> selectInst aliases body i
 
 returned :: [(Int, LowType)] -> [(LowType, Operand)] -> Bool
@@ -612,13 +614,14 @@ complete rev suffix =
 
 appendBlock :: Context -> Built -> LowBlock -> Either String Built
 appendBlock context@(Context aliases _ _ _ _ _ _) (Built tmp rev) (LowBlock label _ body term) =
-  case L.foldEither (appendInst aliases) (Body tmp []) body of
-    Left err -> Left err
-    Right (Body n code) -> case selectTerm context n term of
-      Left err -> Left err
-      Right (Exit suffix succs edges next) ->
-        let block = MachineBlock label (complete code suffix) succs
-         in Right (Built next (L.foldlStrict (\xs x -> x : xs) (block : rev) edges))
+  let (start, shared) = shareFPLiterals (\n -> n /= 0) tmp body
+   in case L.foldEither (appendInst aliases) (Body start []) shared of
+        Left err -> Left err
+        Right (Body n code) -> case selectTerm context n term of
+          Left err -> Left err
+          Right (Exit suffix succs edges next) ->
+            let block = MachineBlock label (complete code suffix) succs
+             in Right (Built next (L.foldlStrict (\xs x -> x : xs) (block : rev) edges))
 
 hasFrame :: LowBlock -> Bool
 hasFrame (LowBlock _ _ body _) =
@@ -817,6 +820,7 @@ isPullBarrier inst = case inst of
   BranchOverflow _ _ _ _ _ _ -> True
   BranchOverflowImm _ _ _ _ _ _ -> True
   BranchCmp _ _ _ _ _ -> True
+  BranchFCmp _ _ _ _ _ -> True
   BranchCmpImm _ _ _ _ _ -> True
   BranchTestImm _ _ _ _ _ -> True
   JumpIfEq _ _ _ -> True

@@ -112,6 +112,18 @@ destination env r body = case place env r of
     let temp = if floating r then D 31 else X 17
      in L.append (body (view r temp)) (stackAccess False 64 temp (X 16) off)
 
+-- A spill reload always reads eight bytes, even through a W view.
+-- Reconstruct the requested view without issuing another memory read.
+reuse :: Env -> A64Reg -> A64Reg -> A64Reg -> Reload -> Reload
+reuse env a x b other = case place env a of
+  Stack off ->
+    if floating a == floating b && same (Stack off) (place env b)
+      then case x of
+        W n -> Reload (view b (X n)) []
+        _ -> Reload (view b x) []
+      else other
+  _ -> other
+
 native :: Env -> Shape -> Either String [A64Inst]
 native env fields = case fields of
   PhysicalOnly -> Left "unexpected physical-only instruction before register allocation"
@@ -120,18 +132,18 @@ native env fields = case fields of
   Use a emit -> case reload env 0 a of
     Reload x ax -> Right (L.append ax [emit x])
   UseTwo a b emit -> case reload env 0 a of
-    Reload x ax -> case reload env 1 b of
+    Reload x ax -> case reuse env a x b (reload env 1 b) of
       Reload y by -> Right (L.append ax (L.append by [emit x y]))
   Unary d a emit -> case reload env 0 a of
     Reload x ax ->
       Right (L.append ax (destination env d (\r -> [emit r x])))
   Binary d a b emit -> case reload env 0 a of
-    Reload x ax -> case reload env 1 b of
+    Reload x ax -> case reuse env a x b (reload env 1 b) of
       Reload y by ->
         Right (L.append ax (L.append by (destination env d (\r -> [emit r x y]))))
   Ternary d a b c emit -> case reload env 0 a of
-    Reload x ax -> case reload env 1 b of
-      Reload y by -> case reload env 2 c of
+    Reload x ax -> case reuse env a x b (reload env 1 b) of
+      Reload y by -> case reuse env a x c (reuse env b y c (reload env 2 c)) of
         Reload z cz ->
           Right (L.append ax (L.append by (L.append cz (destination env d (\r -> [emit r x y z])))))
 

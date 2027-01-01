@@ -177,6 +177,7 @@ virtualInst i = case i of
   BranchOverflow op d a b y n -> seq op (seq (reg d) (seq (reg a) (seq (reg b) (seq y (force n)))))
   BranchOverflowImm op d a imm y n -> seq op (seq (reg d) (seq (reg a) (seq imm (seq y (force n)))))
   BranchCmp c a b y n -> seq c (seq (reg a) (seq (reg b) (seq y (force n))))
+  BranchFCmp c a b y n -> seq c (seq (reg a) (seq (reg b) (seq y (force n))))
   BranchCmpImm c a imm y n -> seq c (seq (reg a) (seq imm (seq y (force n))))
   BranchTestImm c a imm y n -> seq c (seq (reg a) (seq imm (seq y (force n))))
   JumpIfEq a b t -> seq (reg a) (seq (reg b) (force t))
