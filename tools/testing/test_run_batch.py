@@ -22,7 +22,7 @@ import run as runner
 class RunBatchTests(unittest.TestCase):
     def test_only_the_performance_adapter_reads_json(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             catalog = root / "catalog.toml"
             performance = root / "tools/performance/phase1-test-suites.json"
             performance.parent.mkdir(parents=True)
