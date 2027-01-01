@@ -102,17 +102,21 @@ cellAt cells index byte =
 -- Only a tagged Int in [0,255] can skip the runtime's type and range
 -- checks. In particular, a pointer with a small payload is not a byte.
 numericByte :: LowValue -> Build Supply LowValue
-numericByte x = do
-  bits <- cast LGc LI64 x
-  -- Compare tagged bits first. Only the odd edge proves that shifting
-  -- yields a scalar when the other edge calls a returning helper.
-  small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
-  fits <- compareValue LI64 LULt bits (LImm 512)
-  ok <- binary LI1 LAnd small fits
-  let fast = do
-        n <- binary LI64 LAShr bits (LImm 1)
-        define (\r -> LUnary r LI8 (LTrunc LI64) n)
-  choice LI8 ok fast (runtime "mlf_byte" [x])
+numericByte x = case x of
+  LImm bits -> if bits >= 0 && bits < 512 && andInt bits 1 == 1 then result (LImm (shiftRInt bits 1)) else dynamic
+  _ -> dynamic
+  where
+    dynamic = do
+      bits <- cast LGc LI64 x
+      -- Compare tagged bits first. Only the odd edge proves that shifting
+      -- yields a scalar when the other edge calls a returning helper.
+      small <- define (\r -> LUnary r LI1 (LTrunc LI64) bits)
+      fits <- compareValue LI64 LULt bits (LImm 512)
+      ok <- binary LI1 LAnd small fits
+      let fast = do
+            n <- binary LI64 LAShr bits (LImm 1)
+            define (\r -> LUnary r LI8 (LTrunc LI64) n)
+      choice LI8 ok fast (runtime "mlf_byte" [x])
 
 -- Keep the GC-visible base, never an interior pointer, across the value
 -- computation. Both the index check and any forcing must precede cell.
