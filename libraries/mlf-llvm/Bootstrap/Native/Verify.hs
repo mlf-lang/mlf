@@ -321,10 +321,16 @@ sameTypes xs ys = case xs of
     [] -> False
     b : rest -> sameType a b && sameTypes more rest
 
+validPrivateDualAtom :: LowType -> Bool
+validPrivateDualAtom ty = case ty of
+  LGc -> True
+  LI64 -> True
+  LF64 -> True
+  _ -> False
+
 validPrivateDualShape :: [LowType] -> Bool
 validPrivateDualShape ts = case ts of
-  [LGc, LGc] -> True
-  [LI64, LGc] -> True
+  [a, b] -> validPrivateDualAtom a && validPrivateDualAtom b
   _ -> False
 
 invocation :: Bool -> Site -> [LowType] -> LowValue -> [(LowType, LowValue)] -> Either String ()

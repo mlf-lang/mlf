@@ -1086,7 +1086,7 @@ def verify_real_elf(data, path, objdump, disasm_out):
     disasm_out.write_text(res.stdout, encoding="utf-8")
     assert "<unknown>" not in res.stdout and "(bad)" not in res.stdout
     parsed = parse_objdump(res.stdout)
-    assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "bump_batch", "rbp_got"} <= set(parsed)
+    assert {"local_helper", "exported_fn", "mlf.parts.pair", "call_priv_dual", "mlf.parts.gc_f", "call_priv_dual_ff", "bump_batch", "rbp_got"} <= set(parsed)
 
     lh_insns = [v[1] for k, v in parsed["local_helper"] if k == "insn"]
     lh_relocs = [(v[1], v[2]) for k, v in parsed["local_helper"] if k == "reloc"]
@@ -1128,7 +1128,12 @@ def verify_real_elf(data, path, objdump, disasm_out):
     assert all(r_type == 1 and r_add == 0 for _, r_type, _, r_add in sm_relas), sm_relas
     sm_fn_relocs = {r_off: sname for r_off, _, sname, _ in sm_relas}
     decoded_elf_sm = decode_msm1_stackmap(data[sm_off : sm_off + sm_size], sm_fn_relocs, 1, parsed)
-    assert {"call_priv_dual"} <= set(decoded_elf_sm), decoded_elf_sm
+    assert {"call_priv_dual", "call_priv_dual_ff"} <= set(decoded_elf_sm), decoded_elf_sm
+    # At the second call site (mlf_gc_collect) of call_priv_dual_ff, only LGc (not LF64) is a GC root.
+    elf_ff_sites = decoded_elf_sm["call_priv_dual_ff"][4]
+    assert len(elf_ff_sites) == 2, elf_ff_sites
+    _, _, _, _, gc_rm, ptr_rm, gc_slots, ptr_slots = elf_ff_sites[1]
+    assert bin(gc_rm).count("1") + len(gc_slots) == 1 and ptr_rm == 0 and not ptr_slots, elf_ff_sites[1]
 
 
 def find_readobj(objdump):
@@ -1186,6 +1191,8 @@ def verify_real_coff(data, path, objdump, readobj, disasm_out):
         "exported_fn",
         "mlf.parts.pair",
         "call_priv_dual",
+        "mlf.parts.gc_f",
+        "call_priv_dual_ff",
         "bump_batch",
         "win64_frame_4088",
         "win64_frame_4096",
@@ -1250,7 +1257,11 @@ def verify_real_coff(data, path, objdump, readobj, disasm_out):
         assert r_type == 1, r_type  # IMAGE_REL_AMD64_ADDR64
         sm_fn_relocs[r_va] = coff_syms[r_sym]
     decoded_coff_sm = decode_msm1_stackmap(data[sm_off : sm_off + sm_sz], sm_fn_relocs, 2, parsed)
-    assert set(decoded_coff_sm) == {"call_priv_dual", "win64_frame_4096"}, sorted(decoded_coff_sm)
+    assert set(decoded_coff_sm) == {"call_priv_dual", "call_priv_dual_ff", "win64_frame_4096"}, sorted(decoded_coff_sm)
+    coff_ff_sites = decoded_coff_sm["call_priv_dual_ff"][4]
+    assert len(coff_ff_sites) == 2, coff_ff_sites
+    _, _, _, _, c_gc_rm, c_ptr_rm, c_gc_slots, c_ptr_slots = coff_ff_sites[1]
+    assert bin(c_gc_rm).count("1") + len(c_gc_slots) == 1 and c_ptr_rm == 0 and not c_ptr_slots, coff_ff_sites[1]
     assert len(decoded_coff_sm["win64_frame_4096"][4]) == 1 and len(decoded_coff_sm["win64_frame_4096"][4][0][7]) == 508
 
     if readobj:

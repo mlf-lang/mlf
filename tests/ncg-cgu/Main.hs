@@ -94,7 +94,114 @@ cgu first state =
               ]
               (LRet [LReg 9])
           ]
-   in stream (if first then [entry, load, work, code, apply, live] else [entry, load, work, code, apply]) [local globals, local status, desc] (if first then [] else [getter (get True)])
+      -- #702 Stage 3B: private dual-return workers crossing real GC safepoints
+      -- (both inside callee and in caller while holding the returned pair).
+      dualWorkerGcF =
+        LowFunction
+          "mlf.dual.gc_f64"
+          False
+          [(0, LGc), (1, LF64), (2, LGc)]
+          [LGc, LF64]
+          [H.block 0 [call 3 "mlf.force.deferred" [LReg 2]] (LRet [LReg 0, LReg 1])]
+      dualWorkerFGc =
+        LowFunction
+          "mlf.dual.f64_gc"
+          False
+          [(0, LF64), (1, LGc), (2, LGc)]
+          [LF64, LGc]
+          [H.block 0 [call 3 "mlf.force.deferred" [LReg 2]] (LRet [LReg 0, LReg 1])]
+      dualWorkerGcI =
+        LowFunction
+          "mlf.dual.gc_i64"
+          False
+          [(0, LGc), (1, LI64), (2, LGc)]
+          [LGc, LI64]
+          [H.block 0 [call 3 "mlf.force.deferred" [LReg 2]] (LRet [LReg 0, LReg 1])]
+      dualWorkerFF =
+        LowFunction
+          "mlf.dual.f64_f64"
+          False
+          [(0, LF64), (1, LF64), (2, LGc)]
+          [LF64, LF64]
+          [H.block 0 [call 3 "mlf.force.deferred" [LReg 2]] (LRet [LReg 1, LReg 0])]
+      dualCallerGcF =
+        LowFunction
+          "mlf_dual_gc_f64"
+          True
+          [(0, LGc), (1, LF64), (2, LGc), (3, LGc), (4, LPtr)]
+          [LGc]
+          [ H.block
+              0
+              [ LCall [(5, LGc), (6, LF64)] (LSymbol "mlf.dual.gc_f64") [(LGc, LReg 0), (LF64, LReg 1), (LGc, LReg 2)],
+                call 7 "mlf.force.deferred" [LReg 3],
+                LUnary 8 LI64 (LBitcast LF64) (LReg 6),
+                LStore LI64 (LReg 8) (LReg 4) 0
+              ]
+              (LRet [LReg 5])
+          ]
+      dualCallerFGc =
+        LowFunction
+          "mlf_dual_f64_gc"
+          True
+          [(0, LF64), (1, LGc), (2, LGc), (3, LGc), (4, LPtr)]
+          [LGc]
+          [ H.block
+              0
+              [ LCall [(5, LF64), (6, LGc)] (LSymbol "mlf.dual.f64_gc") [(LF64, LReg 0), (LGc, LReg 1), (LGc, LReg 2)],
+                call 7 "mlf.force.deferred" [LReg 3],
+                LUnary 8 LI64 (LBitcast LF64) (LReg 5),
+                LStore LI64 (LReg 8) (LReg 4) 0
+              ]
+              (LRet [LReg 6])
+          ]
+      dualCallerGcI =
+        LowFunction
+          "mlf_dual_gc_i64"
+          True
+          [(0, LGc), (1, LI64), (2, LGc), (3, LGc), (4, LPtr)]
+          [LGc]
+          [ H.block
+              0
+              [ LCall [(5, LGc), (6, LI64)] (LSymbol "mlf.dual.gc_i64") [(LGc, LReg 0), (LI64, LReg 1), (LGc, LReg 2)],
+                call 7 "mlf.force.deferred" [LReg 3],
+                LStore LI64 (LReg 6) (LReg 4) 0
+              ]
+              (LRet [LReg 5])
+          ]
+      dualCallerFF =
+        LowFunction
+          "mlf_dual_f64_f64"
+          True
+          [(0, LF64), (1, LF64), (2, LGc), (3, LGc), (4, LPtr)]
+          [LI64]
+          [ H.block
+              0
+              [ LCall [(5, LF64), (6, LF64)] (LSymbol "mlf.dual.f64_f64") [(LF64, LReg 0), (LF64, LReg 1), (LGc, LReg 2)],
+                call 7 "mlf.force.deferred" [LReg 3],
+                LUnary 8 LI64 (LBitcast LF64) (LReg 5),
+                LUnary 9 LI64 (LBitcast LF64) (LReg 6),
+                LStore LI64 (LReg 8) (LReg 4) 0,
+                LStore LI64 (LReg 9) (LReg 4) 8
+              ]
+              (LRet [LImm 1])
+          ]
+      providerFns =
+        [ entry,
+          load,
+          work,
+          code,
+          apply,
+          live,
+          dualWorkerGcF,
+          dualWorkerFGc,
+          dualWorkerGcI,
+          dualWorkerFF,
+          dualCallerGcF,
+          dualCallerFGc,
+          dualCallerGcI,
+          dualCallerFF
+        ]
+   in stream (if first then providerFns else [entry, load, work, code, apply]) [local globals, local status, desc] (if first then [] else [getter (get True)])
 
 glue :: Lower.NativeStream
 glue =

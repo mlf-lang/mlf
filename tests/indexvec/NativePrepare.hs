@@ -3125,72 +3125,101 @@ checkWaveB1Invariants = do
     assert "P1-4 same physical [LGc] with distinct semantic constructors (BoxA vs BoxB, BoxA vs Boxed) demotes SCC to RetBoxed while matching BoxA<->BoxA stays RetProd" $
       isBoxed 40 && isBoxed 41 && isBoxed 42 && isBoxed 43 && isBoxA 44 && isBoxA 45
 
-  -- 4. P1-4: Native/Verify.hs (verifyLowWithPolicy True) & Arm64 MachineVerify (StrictReturns)
-  --    reject public dual-return, indirect dual-return, non-whitelisted dual-return, and undeclared dual-return,
-  --    while OptInPublicPair / verifyLow accept standalone public pair ABI tests.
+  -- 4. P1-4 / #702 Stage 3B: Native/Verify.hs (verifyLowWithPolicy True) & Arm64 MachineVerify
+  --    (StrictReturns) admit all 9 symmetric 64-bit private dual-return shapes
+  --    ({LGc, LI64, LF64} x {LGc, LI64, LF64}), while rejecting public dual-return,
+  --    indirect dual-return, non-whitelisted shapes (LPtr, narrow ints), and undeclared defs.
   do
-    let pubDual =
+    let nineShapes =
+          [ ("mlf.parts.gg", "mlf.parts.gg_call", [LGc, LGc]),
+            ("mlf.parts.ig", "mlf.parts.ig_call", [LI64, LGc]),
+            ("mlf.parts.gi", "mlf.parts.gi_call", [LGc, LI64]),
+            ("mlf.parts.ii", "mlf.parts.ii_call", [LI64, LI64]),
+            ("mlf.parts.gf", "mlf.parts.gf_call", [LGc, LF64]),
+            ("mlf.parts.fg", "mlf.parts.fg_call", [LF64, LGc]),
+            ("mlf.parts.if", "mlf.parts.if_call", [LI64, LF64]),
+            ("mlf.parts.fi", "mlf.parts.fi_call", [LF64, LI64]),
+            ("mlf.parts.ff", "mlf.parts.ff_call", [LF64, LF64])
+          ]
+        mkDualDef (nm, _, [t0, t1]) =
+          LowFunction nm False [(0, t0), (1, t1)] [t0, t1] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        mkDualDef _ = error "expected dual shape"
+        mkDualCaller (nm, callNm, [t0, t1]) =
           LowFunction
-            "pub_pair"
+            callNm
             True
-            [(0, LGc), (1, LGc)]
-            [LGc, LGc]
-            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
-        privDualOk =
-          LowFunction
-            "mlf.parts.99"
-            False
-            [(0, LGc), (1, LGc)]
-            [LGc, LGc]
-            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
-        privDualBadShape =
-          LowFunction
-            "mlf.parts.100"
-            False
-            [(0, LF64), (1, LGc)]
-            [LF64, LGc]
-            [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+            [(0, t0), (1, t1)]
+            [t0]
+            [LowBlock 0 [] [LCall [(2, t0), (3, t1)] (LSymbol nm) [(t0, LReg 0), (t1, LReg 1)]] (LRet [LReg 2])]
+        mkDualCaller _ = error "expected dual shape"
+        pubDual =
+          LowFunction "pub_pair" True [(0, LGc), (1, LGc)] [LGc, LGc] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        pubDualFP =
+          LowFunction "pub_pair_fp" True [(0, LF64), (1, LF64)] [LF64, LF64] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        privDualOk = mkDualDef ("mlf.parts.gg", "mlf.parts.gg_call", [LGc, LGc])
+        privDualOkFP = mkDualDef ("mlf.parts.ff", "mlf.parts.ff_call", [LF64, LF64])
+        privDualBadPtr =
+          LowFunction "mlf.parts.bad_ptr" False [(0, LPtr), (1, LGc)] [LPtr, LGc] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        privDualBadPtr2 =
+          LowFunction "mlf.parts.bad_ptr2" False [(0, LGc), (1, LPtr)] [LGc, LPtr] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+        privDualBadNarrow =
+          LowFunction "mlf.parts.bad_i32" False [(0, LI32), (1, LF64)] [LI32, LF64] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
         indirectDualCall =
           LowFunction
             "call_ind_dual"
             False
             [(0, LPtr), (1, LGc)]
             [LGc]
-            [ LowBlock
-                0
-                []
-                [LCall [(2, LGc), (3, LGc)] (LReg 0) [(LGc, LReg 1)]]
-                (LRet [LReg 2])
-            ]
+            [LowBlock 0 [] [LCall [(2, LGc), (3, LGc)] (LReg 0) [(LGc, LReg 1)]] (LRet [LReg 2])]
+        indirectDualCallFP =
+          LowFunction
+            "call_ind_dual_fp"
+            False
+            [(0, LPtr), (1, LF64)]
+            [LF64]
+            [LowBlock 0 [] [LCall [(2, LF64), (3, LF64)] (LReg 0) [(LF64, LReg 1)]] (LRet [LReg 2])]
         sigMap =
           M.fromList
             H.v_compareString
-            [ ("pub_pair", Signature [LGc, LGc] [LGc, LGc]),
-              ("mlf.parts.99", Signature [LGc, LGc] [LGc, LGc]),
-              ("mlf.parts.100", Signature [LF64, LGc] [LF64, LGc]),
-              ("call_ind_dual", Signature [LPtr, LGc] [LGc])
-            ]
+            ( [ ("pub_pair", Signature [LGc, LGc] [LGc, LGc]),
+                ("pub_pair_fp", Signature [LF64, LF64] [LF64, LF64]),
+                ("mlf.parts.bad_ptr", Signature [LPtr, LGc] [LPtr, LGc]),
+                ("mlf.parts.bad_ptr2", Signature [LGc, LPtr] [LGc, LPtr]),
+                ("mlf.parts.bad_i32", Signature [LI32, LF64] [LI32, LF64]),
+                ("call_ind_dual", Signature [LPtr, LGc] [LGc]),
+                ("call_ind_dual_fp", Signature [LPtr, LF64] [LF64])
+              ]
+                ++ concatMap
+                  (\(nm, callNm, ts@(t0 : _)) -> [(nm, Signature ts ts), (callNm, Signature ts [t0])])
+                  nineShapes
+            )
+        dualMap = M.fromList H.v_compareString (map (\(nm, _, ts) -> (nm, ts)) nineShapes)
         lookupSig s = case M.lookup H.v_compareString s sigMap of
           T.Just sig -> T.Just sig
           T.Nothing -> runtimeSignature s
-        lookupDual s = if H.unpack s == "mlf.parts.99" then T.Just [LGc, LGc] else T.Nothing
+        lookupDual s = M.lookup H.v_compareString s dualMap
         strictPol = ArmVerify.StrictReturns lookupDual
     -- Standalone ABI mode (False / OptInPublicPair) accepts pubDual:
     checked (verifyLow lookupSig pubDual)
     _ <- checked (Arm64Lower.lowerPositionedWith Arm64Frame.DarwinArm64ABI ArmVerify.OptInPublicPair pubDual)
-    -- Production StrictReturns rejects pubDual, privDualBadShape, indirectDualCall, undeclared private dual:
-    _ <- expectError (verifyLowWithPolicy True lookupSig pubDual)
-    _ <- expectError (verifyLowWithPolicy True lookupSig privDualBadShape)
-    _ <- expectError (verifyLowWithPolicy True lookupSig indirectDualCall)
+    -- Production StrictReturns rejects public, non-whitelisted (LPtr / narrow), indirect, and undeclared duals:
+    forM_ [pubDual, pubDualFP, privDualBadPtr, privDualBadPtr2, privDualBadNarrow, indirectDualCall, indirectDualCallFP] $ \bad ->
+      expectError (verifyLowWithPolicy True lookupSig bad)
     _ <- expectError (verifyLowWithPolicy True runtimeSignature privDualOk)
-    checked (verifyLowWithPolicy True lookupSig privDualOk)
+    _ <- expectError (verifyLowWithPolicy True runtimeSignature privDualOkFP)
+    -- All 9 symmetric {LGc, LI64, LF64} x {LGc, LI64, LF64} shapes pass Native/Verify & Arm64 MachineVerify:
+    forM_ nineShapes $ \entry -> do
+      checked (verifyLowWithPolicy True lookupSig (mkDualDef entry))
+      checked (verifyLowWithPolicy True lookupSig (mkDualCaller entry))
     forM_ [Arm64Frame.DarwinArm64ABI, Arm64Frame.LinuxAAPCS64] $ \abi -> do
-      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol pubDual)
-      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol privDualBadShape)
-      _ <- expectError (Arm64Lower.lowerPositionedWith abi strictPol indirectDualCall)
+      forM_ [pubDual, pubDualFP, privDualBadPtr, privDualBadPtr2, privDualBadNarrow, indirectDualCall, indirectDualCallFP] $ \bad ->
+        expectError (Arm64Lower.lowerPositionedWith abi strictPol bad)
       _ <- expectError (Arm64Lower.lowerPositionedWith abi (ArmVerify.StrictReturns (\_ -> T.Nothing)) privDualOk)
-      _ <- checked (Arm64Lower.lowerPositionedWith abi strictPol privDualOk)
-      pure ()
+      _ <- expectError (Arm64Lower.lowerPositionedWith abi (ArmVerify.StrictReturns (\_ -> T.Nothing)) privDualOkFP)
+      forM_ nineShapes $ \entry -> do
+        _ <- checked (Arm64Lower.lowerPositionedWith abi strictPol (mkDualDef entry))
+        _ <- checked (Arm64Lower.lowerPositionedWith abi strictPol (mkDualCaller entry))
+        pure ()
 
   -- 5. P1-4: FrameIndex (LAlloca stack object) negative case refuses tail call across all 4 ABIs
   do

@@ -2254,7 +2254,7 @@ lowerInput cc policy input = case SM.inputFunction input of
 
 -- Production entrypoints enforce StrictReturns on BOTH ABISysV64 and ABIWin64:
 -- public functions have <= 1 return; private dual-return definitions, calls
--- and tails must match the unit's declared private dual-word return types.
+-- and tails must match the unit's declared private dual-return types.
 lowerPositioned :: CallingConv -> (String -> Maybe [LowType]) -> LowFunction -> Either String F.Positioned
 lowerPositioned cc privateDualTypes = lowerPositionedWith cc (Verify.StrictReturns privateDualTypes)
 
