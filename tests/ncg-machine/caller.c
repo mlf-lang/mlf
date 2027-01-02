@@ -616,8 +616,166 @@ static void checkSignedDiv(void) {
     }
 }
 
+extern int64_t dualNineShapes(uint64_t *, uint64_t, uint64_t, int64_t, int64_t, double, double);
+extern int64_t dualSwapFF(double, double, uint64_t *);
+extern int64_t dualLitFF(int64_t, uint64_t *);
+extern int64_t dualSpillFF(const double *, uint64_t *);
+extern double dualDeferFF(uint64_t *, double, double, double, int64_t);
+extern double dualDeferGcF(uint64_t *, uint64_t, double, double, int64_t);
+extern double dualColdSaveMix(uint64_t *, double, double, double, int64_t);
+extern int64_t dualTailChecks(double, double, uint64_t *);
+
+#if defined(_WIN32) && defined(__x86_64__)
+static int64_t call_dual_spill_checking_xmm(const double *inp, uint64_t *out, const uint64_t *exp, uint64_t *obs) {
+    int64_t ret;
+    void *fn = (void *)dualSpillFF;
+    __asm__ volatile(
+        "movups 0(%[exp]), %%xmm6\n\t"
+        "movups 16(%[exp]), %%xmm7\n\t"
+        "movups 32(%[exp]), %%xmm8\n\t"
+        "movups 48(%[exp]), %%xmm9\n\t"
+        "movups 64(%[exp]), %%xmm10\n\t"
+        "movups 80(%[exp]), %%xmm11\n\t"
+        "movups 96(%[exp]), %%xmm12\n\t"
+        "movups 112(%[exp]), %%xmm13\n\t"
+        "movups 128(%[exp]), %%xmm14\n\t"
+        "movups 144(%[exp]), %%xmm15\n\t"
+        "movq %%rsp, %%r10\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $48, %%rsp\n\t"
+        "movq %%r10, 32(%%rsp)\n\t"
+        "movq %[obs], 40(%%rsp)\n\t"
+        "movq %[inp], %%rcx\n\t"
+        "movq %[out], %%rdx\n\t"
+        "call *%[fn]\n\t"
+        "movq 40(%%rsp), %%r10\n\t"
+        "movq 32(%%rsp), %%rsp\n\t"
+        "movups %%xmm6, 0(%%r10)\n\t"
+        "movups %%xmm7, 16(%%r10)\n\t"
+        "movups %%xmm8, 32(%%r10)\n\t"
+        "movups %%xmm9, 48(%%r10)\n\t"
+        "movups %%xmm10, 64(%%r10)\n\t"
+        "movups %%xmm11, 80(%%r10)\n\t"
+        "movups %%xmm12, 96(%%r10)\n\t"
+        "movups %%xmm13, 112(%%r10)\n\t"
+        "movups %%xmm14, 128(%%r10)\n\t"
+        "movups %%xmm15, 144(%%r10)\n\t"
+        : "=a"(ret)
+        : [inp] "r"(inp), [out] "r"(out), [exp] "r"(exp), [obs] "r"(obs), [fn] "r"(fn)
+        : "rcx", "rdx", "r8", "r9", "r10", "r11",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+          "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+          "cc", "memory");
+    return ret;
+}
+#endif
+
+static void check_stage3b_dual_fp(void) {
+    /* 1. All 9 symmetric {LGc, LI64, LF64} x {LGc, LI64, LF64} shapes */
+    const uint64_t g0 = UINT64_C(0x1111111111111111);
+    const uint64_t g1 = UINT64_C(0x2222222222222223);
+    const int64_t i0 = 1000, i1 = -2000;
+    const uint64_t fb0 = UINT64_C(0x8000000000000000); /* -0.0 */
+    const uint64_t fb1 = UINT64_C(0x7ff8000000003c51); /* quiet NaN */
+    double f0 = 0.0, f1 = 0.0;
+    memcpy(&f0, &fb0, sizeof(f0));
+    memcpy(&f1, &fb1, sizeof(f1));
+    uint64_t out18[18] = {0};
+    assert(dualNineShapes(out18, g0, g1, i0, i1, f0, f1) == 18);
+    assert(out18[0] == g1 && out18[1] == g0);
+    assert((int64_t)out18[2] == i0 + 11 && out18[3] == g0);
+    assert(out18[4] == g1 && (int64_t)out18[5] == i1 + 13);
+    assert((int64_t)out18[6] == i0 + 17 && (int64_t)out18[7] == i1 + 19);
+    assert(out18[8] == g0 && out18[9] == fb0);
+    assert(out18[10] == fb1 && out18[11] == g1);
+    assert((int64_t)out18[12] == i0 + 23 && out18[13] == fb0);
+    assert(out18[14] == fb1 && (int64_t)out18[15] == i1 + 29);
+    assert(out18[16] == fb0 && out18[17] == fb1);
+
+    /* 2. 2-cycle swap D0<->D1 / XMM0<->XMM1 */
+    uint64_t swapOut[4] = {0};
+    assert(dualSwapFF(f0, f1, swapOut) == 4);
+    assert(swapOut[0] == fb1 && swapOut[1] == fb0 && swapOut[2] == fb0 && swapOut[3] == fb1);
+
+    /* 3. Bit-exact float literal returns (+0.0, -0.0, imm8, non-imm8, subnormal, +-Inf, qNaN) */
+    const uint64_t expectedLits[6][2] = {
+        {UINT64_C(0x0000000000000000), UINT64_C(0x8000000000000000)},
+        {UINT64_C(0x3ff0000000000000), UINT64_C(0xbfc0000000000000)},
+        {UINT64_C(0x403f000000000000), UINT64_C(0x4040000000000000)},
+        {UINT64_C(0x3ff0000000000001), UINT64_C(0x0000000000000001)},
+        {UINT64_C(0x000fffffffffffff), UINT64_C(0x7ff0000000000000)},
+        {UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000003c51)}
+    };
+    for (int64_t idx = 0; idx < 6; ++idx) {
+        uint64_t lo[2] = {123, 456};
+        assert(dualLitFF(idx, lo) == 2);
+        assert(lo[0] == expectedLits[idx][0] && lo[1] == expectedLits[idx][1]);
+    }
+
+    /* 4. Stack-spilled LF64 receive & return (+ Win64 XMM6..XMM15 preservation) */
+    double inp16[16];
+    uint64_t inpBits[16];
+    for (int i = 0; i < 16; ++i) {
+        inp16[i] = (double)(i + 1) * 1.25;
+        memcpy(&inpBits[i], &inp16[i], sizeof(uint64_t));
+    }
+    uint64_t spillOut[18] = {0};
+#if defined(_WIN32) && defined(__x86_64__)
+    uint64_t expXmm[20], obsXmm[20];
+    for (int i = 0; i < 20; ++i) expXmm[i] = UINT64_C(0x55aa33cc11223300) + (uint64_t)i * 29;
+    memset(obsXmm, 0, sizeof(obsXmm));
+    assert(call_dual_spill_checking_xmm(inp16, spillOut, expXmm, obsXmm) == 18);
+    assert(memcmp(expXmm, obsXmm, sizeof(expXmm)) == 0);
+#else
+    assert(dualSpillFF(inp16, spillOut) == 18);
+#endif
+    for (int i = 0; i < 16; ++i) assert(spillOut[i] == inpBits[i]);
+    double expR0 = inp16[1] + inp16[14], expR1 = inp16[0] + inp16[15];
+    uint64_t expR0b = 0, expR1b = 0;
+    memcpy(&expR0b, &expR0, 8);
+    memcpy(&expR1b, &expR1, 8);
+    assert(spillOut[16] == expR0b && spillOut[17] == expR1b);
+
+    /* 5. DeferSingle transient frames & cold-call FP caller-save mixing private dual-return */
+    const uint64_t cbits[3] = {UINT64_C(0x8000000000000000), UINT64_C(0x7ff8000000003c51), UINT64_C(0x0000000000000001)};
+    double cx[3];
+    memcpy(cx, cbits, sizeof(cx));
+    uint64_t deferOut[6] = {0};
+    double dr = dualDeferFF(deferOut, cx[0], cx[1], cx[2], 1);
+    assert(memcmp(&dr, &cbits[0], 8) == 0);
+    dr = dualDeferFF(deferOut, cx[0], cx[1], cx[2], 0);
+    assert(memcmp(&dr, &cbits[0], 8) == 0);
+    assert(deferOut[0] == cbits[0] && deferOut[1] == cbits[1] && deferOut[2] == cbits[2]);
+    assert(deferOut[3] == cbits[0] && deferOut[4] == cbits[1]);
+
+    memset(deferOut, 0, sizeof(deferOut));
+    dr = dualDeferGcF(deferOut, g0, cx[0], cx[1], 1);
+    assert(memcmp(&dr, &cbits[0], 8) == 0);
+    dr = dualDeferGcF(deferOut, g0, cx[0], cx[1], 0);
+    assert(memcmp(&dr, &cbits[1], 8) == 0);
+    assert(deferOut[0] == g0 && deferOut[1] == cbits[0] && deferOut[2] == cbits[1] && deferOut[3] == cbits[1]);
+
+    memset(deferOut, 0, sizeof(deferOut));
+    fp_calls = 0;
+    dr = dualColdSaveMix(deferOut, cx[0], cx[1], cx[2], 1);
+    assert(fp_calls == 0 && memcmp(&dr, &cbits[0], 8) == 0);
+    dr = dualColdSaveMix(deferOut, cx[0], cx[1], cx[2], 0);
+    assert(fp_calls == 1 && memcmp(&dr, &cbits[1], 8) == 0);
+    assert(deferOut[0] == cbits[0] && deferOut[1] == cbits[1] && deferOut[2] == cbits[2]);
+    assert(deferOut[3] == cbits[0] && deferOut[4] == cbits[1] && deferOut[5] == cbits[0]);
+    assert(fp_args[0][0] == cbits[0] && fp_args[0][1] == cbits[2]);
+
+    /* 6. True tail call, LAlloca demoted tail call, and excess-stack-args demoted tail call */
+    uint64_t tailOut[6] = {0};
+    assert(dualTailChecks(f0, f1, tailOut) == 6);
+    assert(tailOut[0] == fb1 && tailOut[1] == fb0);
+    assert(tailOut[2] == fb1 && tailOut[3] == fb0);
+    assert(tailOut[4] == fb1 && tailOut[5] == fb0);
+}
+
 int main(void) {
     checkSignedDiv();
+    check_stage3b_dual_fp();
     uint64_t words[66] = {43, 18, [62] = 3, [65] = 5};
     assert(pairWords(words, 71, 92) == 25);
     assert(words[62] == 3 && words[63] == 71 && words[64] == 92 && words[65] == 5);

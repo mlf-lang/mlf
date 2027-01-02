@@ -101,7 +101,7 @@ data MachineBlock = MachineBlock Int [MachineInst] [Int]
 
 -- Carry the visibility flag (True = exported/public) so MachineVerify
 -- can enforce ABIWin64's <= 1 return rule for public functions while
--- allowing private dual-word (RAX, RDX) workers and SysV64 tests.
+-- allowing private dual-return (RAX/RDX and/or XMM0/XMM1) workers and SysV64 tests.
 data MachineFunction = MachineFunction String Bool [(Int, LowType)] [LowType] [MachineBlock]
 
 -- Clobber bitmask tags for liveness crossing analysis:

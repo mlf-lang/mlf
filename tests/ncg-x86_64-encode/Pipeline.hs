@@ -12,6 +12,7 @@ module Pipeline where
 
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.NCG.LinearScan as LS
 import qualified Bootstrap.NCG.X86_64.Alloc as Alloc
 import qualified Bootstrap.NCG.X86_64.AllocDense as Dense
 import qualified Bootstrap.NCG.X86_64.Encode as Encode
@@ -877,20 +878,91 @@ checkVerifyContracts =
           [LI64]
           [ LowBlock 0 [] [LCall [(2, LI64), (3, LGc)] (LSymbol "unknown_ext") [(LGc, LReg 0), (LI64, LReg 1)]] (LRet [LReg 2])
           ]
-      -- P2-1 signature mismatch negative cases:
+      -- P2-1 / #702 Stage 3B signature contract cases:
       -- (a) private dual-return definition not declared in unit table
-      -- (b) private dual-return definition with non-word shape [LI64, LF64]
-      -- (c) private dual-return definition shape [LGc, LGc] disagreeing with declared [LI64, LGc]
-      -- (d) direct dual-return call to declared symbol with mismatched result type [LI64, LF64]
-      -- (e) direct dual-return tail to declared symbol with mismatched return type [LGc, LGc]
-      fnBadPrivFloatDef =
+      -- (b) all 9 symmetric {LGc, LI64, LF64} x {LGc, LI64, LF64} private shapes accepted
+      --     (definitions, direct calls, and direct tails) on both SysV64 and Win64
+      -- (c) non-whitelisted private dual shapes ([LPtr, LGc], [LGc, LPtr], [LI32, LF64], [LF64, LI8]) rejected
+      -- (d) public dual-return FP ([LF64, LF64]) rejected under StrictReturns on both ABIs
+      --     and under OptInPublicPair on Win64; indirect dual-return FP call/tail rejected everywhere
+      -- (e) definition/call/tail shape disagreeing with unit declaration rejected
+      nineShapes =
+        [ ("mlf.parts.gg", [LGc, LGc]),
+          ("mlf.parts.ig", [LI64, LGc]),
+          ("mlf.parts.gi", [LGc, LI64]),
+          ("mlf.parts.ii", [LI64, LI64]),
+          ("mlf.parts.gf", [LGc, LF64]),
+          ("mlf.parts.fg", [LF64, LGc]),
+          ("mlf.parts.if", [LI64, LF64]),
+          ("mlf.parts.fi", [LF64, LI64]),
+          ("mlf.parts.ff", [LF64, LF64])
+        ]
+      lookupNine name = case L.lookup eqString name nineShapes of
+        Just ts -> Just ts
+        Nothing -> isPair name
+      mkPrivDef nm t0 t1 =
+        LowFunction nm False [(0, t0), (1, t1)] [t0, t1] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+      mkPrivCall nm t0 t1 =
         LowFunction
-          "mlf.parts.bad_fp"
+          (nm ++ "_call")
+          True
+          [(0, t0), (1, t1)]
+          [t0]
+          [LowBlock 0 [] [LCall [(2, t0), (3, t1)] (LSymbol nm) [(t0, LReg 0), (t1, LReg 1)]] (LRet [LReg 2])]
+      mkPrivTail nm t0 t1 =
+        LowFunction
+          (nm ++ "_tail")
           False
-          [(0, LI64), (1, LF64)]
-          [LI64, LF64]
-          [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
-      badFloatDecl name = if eqString name "mlf.parts.bad_fp" then Just [LI64, LF64] else isPair name
+          [(0, t0), (1, t1)]
+          [t0, t1]
+          [LowBlock 0 [] [] (LTail (LSymbol nm) [(t0, LReg 0), (t1, LReg 1)])]
+      tailDecl nm ts sym =
+        if eqString sym (nm ++ "_tail")
+          then Just ts
+          else lookupNine sym
+      shapePasses cc (nm, ts) = case ts of
+        [t0, t1] ->
+          let decls = tailDecl nm ts
+           in L.not (isLeft (Lower.lowerFunction cc decls (mkPrivDef nm t0 t1)))
+                && L.not (isLeft (Lower.lowerFunction cc decls (mkPrivCall nm t0 t1)))
+                && L.not (isLeft (Lower.lowerFunction cc decls (mkPrivTail nm t0 t1)))
+        _ -> False
+      allNineAccepted =
+        L.all (shapePasses ABISysV64) nineShapes
+          && L.all (shapePasses ABIWin64) nineShapes
+      fnBadPrivPtrDef = mkPrivDef "mlf.parts.bad_ptr" LPtr LGc
+      fnBadPrivPtr2Def = mkPrivDef "mlf.parts.bad_ptr2" LGc LPtr
+      fnBadPrivI32Def = mkPrivDef "mlf.parts.bad_i32" LI32 LF64
+      fnBadPrivI8Def = mkPrivDef "mlf.parts.bad_i8" LF64 LI8
+      badShapeDecls name =
+        if eqString name "mlf.parts.bad_ptr"
+          then Just [LPtr, LGc]
+          else
+            if eqString name "mlf.parts.bad_ptr2"
+              then Just [LGc, LPtr]
+              else
+                if eqString name "mlf.parts.bad_i32"
+                  then Just [LI32, LF64]
+                  else
+                    if eqString name "mlf.parts.bad_i8"
+                      then Just [LF64, LI8]
+                      else isPair name
+      fnPubDualFP =
+        LowFunction "pub_dual_fp" True [(0, LF64), (1, LF64)] [LF64, LF64] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+      fnIndDualCallFP =
+        LowFunction
+          "bad_ind_dual_fp_call"
+          True
+          [(0, LPtr)]
+          [LF64]
+          [LowBlock 0 [] [LCall [(1, LF64), (2, LF64)] (LReg 0) []] (LRet [LReg 2])]
+      fnIndDualTailFP =
+        LowFunction
+          "bad_ind_dual_fp_tail"
+          False
+          [(0, LPtr)]
+          [LF64, LF64]
+          [LowBlock 0 [] [] (LTail (LReg 0) [])]
       fnBadPrivMismatchDef =
         LowFunction
           "mlf.parts.pair"
@@ -918,7 +990,8 @@ checkVerifyContracts =
           then Just [LGc, LGc]
           else isPair name
       dualCallGuards =
-        isLeft (Lower.lowerFunction ABISysV64 isPair fnIndDualCall)
+        allNineAccepted
+          && isLeft (Lower.lowerFunction ABISysV64 isPair fnIndDualCall)
           && isLeft (Lower.lowerFunction ABIWin64 isPair fnIndDualCall)
           && isLeft (Lower.lowerFunctionOptInPair ABISysV64 fnIndDualCall)
           && isLeft (Lower.lowerFunctionOptInPair ABIWin64 fnIndDualCall)
@@ -926,12 +999,29 @@ checkVerifyContracts =
           && isLeft (Lower.lowerFunction ABIWin64 isPair fnIndDualTail)
           && isLeft (Lower.lowerFunctionOptInPair ABISysV64 fnIndDualTail)
           && isLeft (Lower.lowerFunctionOptInPair ABIWin64 fnIndDualTail)
+          && isLeft (Lower.lowerFunction ABISysV64 lookupNine fnIndDualCallFP)
+          && isLeft (Lower.lowerFunction ABIWin64 lookupNine fnIndDualCallFP)
+          && isLeft (Lower.lowerFunctionOptInPair ABISysV64 fnIndDualCallFP)
+          && isLeft (Lower.lowerFunctionOptInPair ABIWin64 fnIndDualCallFP)
+          && isLeft (Lower.lowerFunction ABISysV64 lookupNine fnIndDualTailFP)
+          && isLeft (Lower.lowerFunction ABIWin64 lookupNine fnIndDualTailFP)
+          && isLeft (Lower.lowerFunction ABISysV64 lookupNine fnPubDualFP)
+          && isLeft (Lower.lowerFunction ABIWin64 lookupNine fnPubDualFP)
+          && isLeft (Lower.lowerFunctionOptInPair ABIWin64 fnPubDualFP)
           && isLeft (Lower.lowerFunction ABISysV64 isPair fnUnverifiedDualCall)
           && isLeft (Lower.lowerFunction ABIWin64 isPair fnUnverifiedDualCall)
           && isLeft (Lower.lowerFunction ABISysV64 noPriv fnPrivDual)
           && isLeft (Lower.lowerFunction ABIWin64 noPriv fnPrivDual)
-          && isLeft (Lower.lowerFunction ABISysV64 badFloatDecl fnBadPrivFloatDef)
-          && isLeft (Lower.lowerFunction ABIWin64 badFloatDecl fnBadPrivFloatDef)
+          && isLeft (Lower.lowerFunction ABISysV64 noPriv (mkPrivDef "mlf.parts.ff" LF64 LF64))
+          && isLeft (Lower.lowerFunction ABIWin64 noPriv (mkPrivDef "mlf.parts.ff" LF64 LF64))
+          && isLeft (Lower.lowerFunction ABISysV64 badShapeDecls fnBadPrivPtrDef)
+          && isLeft (Lower.lowerFunction ABIWin64 badShapeDecls fnBadPrivPtrDef)
+          && isLeft (Lower.lowerFunction ABISysV64 badShapeDecls fnBadPrivPtr2Def)
+          && isLeft (Lower.lowerFunction ABIWin64 badShapeDecls fnBadPrivPtr2Def)
+          && isLeft (Lower.lowerFunction ABISysV64 badShapeDecls fnBadPrivI32Def)
+          && isLeft (Lower.lowerFunction ABIWin64 badShapeDecls fnBadPrivI32Def)
+          && isLeft (Lower.lowerFunction ABISysV64 badShapeDecls fnBadPrivI8Def)
+          && isLeft (Lower.lowerFunction ABIWin64 badShapeDecls fnBadPrivI8Def)
           && isLeft (Lower.lowerFunction ABISysV64 isPair fnBadPrivMismatchDef)
           && isLeft (Lower.lowerFunction ABIWin64 isPair fnBadPrivMismatchDef)
           && isLeft (Lower.lowerFunction ABISysV64 isPair fnBadCallSig)
@@ -2719,10 +2809,273 @@ checkPr6dContracts =
                                     then Left "PR-6D L2-Codegen contracts failed"
                                     else Right ()
 
+-- #702 Stage 3B: Volatile LF64 private dual-return fixtures & ABI contracts.
+stage3bPrivateDualTypes :: String -> Maybe [LowType]
+stage3bPrivateDualTypes sym =
+  L.lookup
+    eqString
+    sym
+    [ ("mlf.parts.pair", [LI64, LGc]),
+      ("mlf.parts.swap_ff", [LF64, LF64]),
+      ("mlf.parts.lit_ff", [LF64, LF64]),
+      ("mlf.parts.gc_f", [LGc, LF64]),
+      ("mlf.parts.f_gc", [LF64, LGc]),
+      ("mlf.parts.tail_true_ff", [LF64, LF64]),
+      ("mlf.parts.tail_demote_ff", [LF64, LF64])
+    ]
+
+fnPrivDualSwapFF :: LowFunction
+fnPrivDualSwapFF =
+  LowFunction
+    "mlf.parts.swap_ff"
+    False
+    [(0, LF64), (1, LF64)]
+    [LF64, LF64]
+    [LowBlock 0 [] [] (LRet [LReg 1, LReg 0])]
+
+fnPrivDualLitFF :: LowFunction
+fnPrivDualLitFF =
+  LowFunction
+    "mlf.parts.lit_ff"
+    False
+    [(0, LI64)]
+    [LF64, LF64]
+    [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock 1 [] [] (LRet [LBits 0, LBits (shiftLInt 1 63)]),
+      LowBlock 2 [] [LCmp 2 LI64 LEq (LReg 0) (LImm 1)] (LBranch (LReg 2) (LowEdge 3 []) (LowEdge 4 [])),
+      LowBlock 3 [] [] (LRet [LBits 1, LBits 0x7ff8000000003c51]),
+      LowBlock 4 [] [] (LRet [LBits 0x7ff0000000000000, LBits (orInt (shiftLInt 1 63) 0x7ff0000000000000)])
+    ]
+
+fnPrivDualGcF :: LowFunction
+fnPrivDualGcF =
+  LowFunction
+    "mlf.parts.gc_f"
+    False
+    [(0, LGc), (1, LF64)]
+    [LGc, LF64]
+    [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+
+fnPrivDualFGc :: LowFunction
+fnPrivDualFGc =
+  LowFunction
+    "mlf.parts.f_gc"
+    False
+    [(0, LF64), (1, LGc)]
+    [LF64, LGc]
+    [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+
+-- Receives [LGc, LF64] and holds both live across mlf_gc_collect (MSM1 check).
+fnCallPrivDualFF :: LowFunction
+fnCallPrivDualFF =
+  LowFunction
+    "call_priv_dual_ff"
+    True
+    [(0, LGc), (1, LF64)]
+    [LGc]
+    [ LowBlock
+        0
+        []
+        [ LCall [(3, LGc), (4, LF64)] (LSymbol "mlf.parts.gc_f") [(LGc, LReg 0), (LF64, LReg 1)],
+          LCall [] (LSymbol "mlf_gc_collect") [],
+          LUnary 5 LI64 (LBitcast LF64) (LReg 4),
+          LCmp 6 LI64 LNe (LReg 5) (LImm 0),
+          LSelect 7 LGc (LReg 6) (LReg 3) (LImm 1)
+        ]
+        (LRet [LReg 7])
+    ]
+
+-- DeferSingle transient frame calling private [LF64, LF64] with 2 live-through LF64s.
+fnDeferPrivDualFF :: LowFunction
+fnDeferPrivDualFF =
+  LowFunction
+    "defer_priv_dual_ff"
+    True
+    [(0, LF64), (1, LF64), (2, LI64)]
+    [LF64]
+    [ LowBlock 0 [] [LCmp 3 LI64 LEq (LReg 2) (LImm 0)] (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(4, LF64), (5, LF64)] (LSymbol "mlf.parts.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)],
+          LBin 6 LF64 LFAdd (LReg 4) (LReg 0),
+          LBin 7 LF64 LFAdd (LReg 6) (LReg 5),
+          LBin 8 LF64 LFAdd (LReg 7) (LReg 1)
+        ]
+        (LRet [LReg 8]),
+      LowBlock 2 [] [] (LRet [LReg 0])
+    ]
+
+-- Non-deferred frame mixing cold FP caller-save (mlf_lt_int, mask /= 0) with private [LF64, LF64].
+fnColdFPPrivDual :: LowFunction
+fnColdFPPrivDual =
+  LowFunction
+    "cold_fp_priv_dual"
+    True
+    [(0, LF64), (1, LF64), (2, LI64)]
+    [LF64]
+    [ LowBlock
+        0
+        []
+        [ LAlloca 10 32 16,
+          LStore LF64 (LReg 0) (LReg 10) 0,
+          LCmp 3 LI64 LEq (LReg 2) (LImm 0)
+        ]
+        (LBranch (LReg 3) (LowEdge 1 []) (LowEdge 2 [])),
+      LowBlock
+        1
+        []
+        [ LCall [(4, LF64), (5, LF64)] (LSymbol "mlf.parts.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)],
+          LCall [(6, LF64)] (LSymbol "mlf_lt_int") [(LF64, LReg 4), (LF64, LReg 5)],
+          LBin 7 LF64 LFAdd (LReg 4) (LReg 5),
+          LBin 8 LF64 LFAdd (LReg 7) (LReg 6)
+        ]
+        (LRet [LReg 8]),
+      LowBlock 2 [] [] (LRet [LReg 0])
+    ]
+
+fnTailTruePrivDualFF :: LowFunction
+fnTailTruePrivDualFF =
+  LowFunction
+    "mlf.parts.tail_true_ff"
+    False
+    [(0, LF64), (1, LF64)]
+    [LF64, LF64]
+    [LowBlock 0 [] [] (LTail (LSymbol "mlf.parts.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)])]
+
+fnTailDemoteAllocaFF :: LowFunction
+fnTailDemoteAllocaFF =
+  LowFunction
+    "mlf.parts.tail_demote_ff"
+    False
+    [(0, LF64), (1, LF64)]
+    [LF64, LF64]
+    [ LowBlock
+        0
+        []
+        [LAlloca 10 32 16, LStore LF64 (LReg 0) (LReg 10) 0]
+        (LTail (LSymbol "mlf.parts.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)])
+    ]
+
+-- Forces stack-spilled LF64 values across private [LF64, LF64] call on both SysV64 & Win64.
+fnSpillPrivDualFF :: LowFunction
+fnSpillPrivDualFF =
+  let loads = L.map (\i -> LLoad (10 + i) LF64 (LReg 0) (8 * i)) (L.range 0 15)
+      sumRest i prev acc =
+        if i > 15
+          then (L.reverse acc, prev)
+          else
+            let next = 40 + i
+             in sumRest (i + 1) next (LBin next LF64 LFAdd (LReg prev) (LReg (10 + i)) : acc)
+   in case sumRest 0 32 [] of
+        (adds, total) ->
+          LowFunction
+            "spill_priv_dual_ff"
+            True
+            [(0, LPtr)]
+            [LF64]
+            [ LowBlock
+                0
+                []
+                ( L.concat
+                    [ loads,
+                      [ LCall [(30, LF64), (31, LF64)] (LSymbol "mlf.parts.swap_ff") [(LF64, LReg 10), (LF64, LReg 11)],
+                        LBin 32 LF64 LFAdd (LReg 30) (LReg 31)
+                      ],
+                      adds
+                    ]
+                )
+                (LRet [LReg total])
+            ]
+
+checkStage3bDualFPContracts :: Either String ()
+checkStage3bDualFPContracts =
+  let pol = Verify.StrictReturns stage3bPrivateDualTypes
+      usesXmm n inst = case inst of
+        XMovSD d a -> regMatch n d || regMatch n a
+        _ -> False
+      regMatch n r = case r of
+        XMM k -> k == n
+        _ -> False
+      swapOk cc scratchIdx = case Lower.lowerFunction cc stage3bPrivateDualTypes fnPrivDualSwapFF of
+        Left _ -> False
+        Right ops ->
+          L.any (usesXmm scratchIdx) ops
+            && ( case cc of
+                   ABIWin64 -> L.not (L.any Verify.writesWin64NonVolXMM ops)
+                   ABISysV64 -> True
+               )
+      deferSysvOk = case Select.selectFunction fnDeferPrivDualFF of
+        Left _ -> False
+        Right m -> case Lower.assignMachineWith ABISysV64 pol m of
+          Right (Lower.Assigned _ (Lower.Plan _ normal _ transient)) ->
+            Frame.frameSize normal
+              == 0
+              && case IM.lookup 1 transient of
+                Just [tmp] -> case Frame.frameFP tmp of
+                  LS.FPSaves _ mask _ -> mask /= 0
+                _ -> False
+          _ -> False
+      deferWin64Ok = case Select.selectFunction fnDeferPrivDualFF of
+        Left _ -> False
+        Right m -> case Lower.assignMachineWith ABIWin64 pol m of
+          Right (Lower.Assigned _ (Lower.Plan _ _ _ transient)) -> IM.null transient
+          _ -> False
+      coldMixOk cc = case Select.selectFunction fnColdFPPrivDual of
+        Left _ -> False
+        Right m -> case Lower.assignMachineWith cc pol m of
+          Right (Lower.Assigned _ (Lower.Plan _ normal _ transient)) ->
+            IM.null transient
+              && case Frame.frameFP normal of
+                LS.FPSaves _ _ masks -> case IM.lookup 1 masks of
+                  Just [0, m1] -> m1 /= 0
+                  _ -> False
+          _ -> False
+      tailTrueOk cc = case Lower.lowerFunction cc stage3bPrivateDualTypes fnTailTruePrivDualFF of
+        Right ops ->
+          L.any (\i -> case i of XJmpSym s -> eqString s "mlf.parts.swap_ff"; _ -> False) ops
+            && L.not (L.any (\i -> case i of XCallSym _ -> True; _ -> False) ops)
+        Left _ -> False
+      tailDemoteOk cc = case Lower.lowerFunction cc stage3bPrivateDualTypes fnTailDemoteAllocaFF of
+        Right ops ->
+          L.any (\i -> case i of XCallSym s -> eqString s "mlf.parts.swap_ff"; _ -> False) ops
+            && L.any (\i -> case i of XRet -> True; _ -> False) ops
+        Left _ -> False
+      spillOk cc = case Select.selectFunction fnSpillPrivDualFF of
+        Left _ -> False
+        Right m -> case Lower.assignMachineWith cc pol m of
+          Right (Lower.Assigned _ (Lower.Plan (Alloc.Allocation _ slots _ _) _ _ _)) -> slots > 0
+          _ -> False
+   in if L.not (swapOk ABISysV64 15 && swapOk ABIWin64 5)
+        then Left "Stage 3B XMM0<->XMM1 swap scratch check failed"
+        else
+          if L.not (deferSysvOk && deferWin64Ok)
+            then Left "Stage 3B DeferSingle private dual-return FP check failed"
+            else
+              if L.not (coldMixOk ABISysV64 && coldMixOk ABIWin64)
+                then Left "Stage 3B cold FP caller-save private dual-return check failed"
+                else
+                  if L.not (tailTrueOk ABISysV64 && tailTrueOk ABIWin64 && tailDemoteOk ABISysV64 && tailDemoteOk ABIWin64)
+                    then Left "Stage 3B private dual-return true/demoted tail check failed"
+                    else
+                      if L.not (spillOk ABISysV64 && spillOk ABIWin64)
+                        then Left "Stage 3B spilled LF64 dual-return check failed"
+                        else Right ()
+
 -- (LowFunction, expectDenseHit, useOptInPair)
 commonFunctions :: [(LowFunction, Bool, Bool)]
 commonFunctions =
   [ (fnPrivDual, True, False),
+    (fnPrivDualSwapFF, True, False),
+    (fnPrivDualLitFF, True, False),
+    (fnPrivDualGcF, True, False),
+    (fnPrivDualFGc, True, False),
+    (fnCallPrivDualFF, True, False),
+    (fnDeferPrivDualFF, True, False),
+    (fnColdFPPrivDual, True, False),
+    (fnTailTruePrivDualFF, True, False),
+    (fnTailDemoteAllocaFF, True, False),
+    (fnSpillPrivDualFF, True, False),
     (fnPr6dLeaAddSub, True, False),
     (fnPr6dLoadSelect, True, False),
     (fnPr6dLeftImm, True, False),
@@ -2804,8 +3157,7 @@ win64Functions =
 
 lowerAndEncode :: CallingConv -> String -> (LowFunction, Bool, Bool) -> Either String (String, F.Code)
 lowerAndEncode cc prefix (fn@(LowFunction name _ _ _ _), expectDense, optIn) =
-  let privateDualTypes sym = if eqString sym "mlf.parts.pair" then Just [LI64, LGc] else Nothing
-      policy = if optIn then Verify.OptInPublicPair else Verify.StrictReturns privateDualTypes
+  let policy = if optIn then Verify.OptInPublicPair else Verify.StrictReturns stage3bPrivateDualTypes
    in case checkDenseParity cc policy expectDense fn of
         Left err -> Left (prefix ++ name ++ ": " ++ err)
         Right () -> case Lower.lowerPositionedWith cc policy fn of
@@ -2825,8 +3177,10 @@ runAll =
           Left err -> Left err
           Right () -> case checkPr6dContracts of
             Left err -> Left err
-            Right () -> case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
+            Right () -> case checkStage3bDualFPContracts of
               Left err -> Left err
-              Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+              Right () -> case L.mapM (lowerAndEncode ABISysV64 "sysv_") sysvFunctions of
                 Left err -> Left err
-                Right b -> Right (L.append a b)
+                Right a -> case L.mapM (lowerAndEncode ABIWin64 "win64_") win64Functions of
+                  Left err -> Left err
+                  Right b -> Right (L.append a b)

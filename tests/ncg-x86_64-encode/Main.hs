@@ -880,10 +880,12 @@ emitRetainElf =
 --   * rejection of RelPC32 branch targeting a data symbol
 emitRealElf :: IO ()
 emitRealElf =
-  let privDecl sym = if eqString sym "mlf.parts.pair" then Just [LI64, LGc] else Nothing
+  let privDecl = Pipeline.stage3bPrivateDualTypes
       built = do
         pPriv <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnPrivDual
         pCall <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnCallPrivDual
+        pGcF <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnPrivDualGcF
+        pCallFF <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnCallPrivDualFF
         pBump <- Lower.lowerPositioned ABISysV64 privDecl Pipeline.fnBumpBatch
         o0 <-
           ELF.addX86_64Function
@@ -906,7 +908,9 @@ emitRealElf =
             o0
         o2 <- ELF.addX86_64Positioned "mlf.parts.pair" Local pPriv o1
         o3 <- ELF.addX86_64Positioned "call_priv_dual" Exported pCall o2
-        o4 <- ELF.addX86_64Positioned "bump_batch" Exported pBump o3
+        o3a <- ELF.addX86_64Positioned "mlf.parts.gc_f" Local pGcF o3
+        o3b <- ELF.addX86_64Positioned "call_priv_dual_ff" Exported pCallFF o3a
+        o4 <- ELF.addX86_64Positioned "bump_batch" Exported pBump o3b
         oRbp <- ELF.addX86_64Function "rbp_got" Exported [XLeaSym rbp "ext_rbp_sym", XRet] o4
         o5 <- ELF.addX86_64Static (Static "local_ro" Local ReadOnly 8 [Pointer "exported_fn" (0 - 16)]) oRbp
         o6 <- ELF.addX86_64Static (Static "exported_ro" Exported ReadOnly 8 [Pointer "local_helper" 8, Pointer "ext_data" 0]) o5
@@ -1015,10 +1019,12 @@ emitRealElf =
 --   * rejection of ELF GotRel32 and out-of-bounds fixups
 emitRealCoff :: IO ()
 emitRealCoff =
-  let privDecl sym = if eqString sym "mlf.parts.pair" then Just [LI64, LGc] else Nothing
+  let privDecl = Pipeline.stage3bPrivateDualTypes
       built = do
         pPriv <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnPrivDual
         pCall <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnCallPrivDual
+        pGcF <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnPrivDualGcF
+        pCallFF <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnCallPrivDualFF
         pBump <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnBumpBatch
         p4088 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame4088
         p4096 <- Lower.lowerPositioned ABIWin64 privDecl Pipeline.fnWin64Frame4096
@@ -1045,7 +1051,9 @@ emitRealCoff =
             o0
         o2 <- COFF.addX86_64Positioned "mlf.parts.pair" Local pPriv o1
         o3 <- COFF.addX86_64Positioned "call_priv_dual" Exported pCall o2
-        o4 <- COFF.addX86_64Positioned "bump_batch" Exported pBump o3
+        o3a <- COFF.addX86_64Positioned "mlf.parts.gc_f" Local pGcF o3
+        o3b <- COFF.addX86_64Positioned "call_priv_dual_ff" Exported pCallFF o3a
+        o4 <- COFF.addX86_64Positioned "bump_batch" Exported pBump o3b
         o5 <- COFF.addX86_64Positioned "win64_frame_4088" Exported p4088 o4
         o6 <- COFF.addX86_64Positioned "win64_frame_4096" Exported p4096 o5
         o7 <- COFF.addX86_64Positioned "win64_frame_8200" Exported p8200 o6

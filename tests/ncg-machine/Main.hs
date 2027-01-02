@@ -6321,6 +6321,545 @@ checkIndexed = do
       L.mapM_ (checkDoubleAccess False) [0, 1, 2, 3, 4, 5]
     else panic "invalid scaled address or conditional compare encoding"
 
+-- #702 Stage 3B: Volatile LF64 private dual-return fixtures & 4-target checks.
+dualFPPrivateDecls :: String -> Maybe [LowType]
+dualFPPrivateDecls sym =
+  L.lookup
+    eqString
+    sym
+    [ ("mlf.s3b.gg", [LGc, LGc]),
+      ("mlf.s3b.ig", [LI64, LGc]),
+      ("mlf.s3b.gi", [LGc, LI64]),
+      ("mlf.s3b.ii", [LI64, LI64]),
+      ("mlf.s3b.gf", [LGc, LF64]),
+      ("mlf.s3b.fg", [LF64, LGc]),
+      ("mlf.s3b.if", [LI64, LF64]),
+      ("mlf.s3b.fi", [LF64, LI64]),
+      ("mlf.s3b.ff", [LF64, LF64]),
+      ("mlf.s3b.swap_ff", [LF64, LF64]),
+      ("mlf.s3b.lit_ff", [LF64, LF64]),
+      ("mlf.s3b.spill_ff", [LF64, LF64]),
+      ("mlf.s3b.tail_true_ff", [LF64, LF64]),
+      ("mlf.s3b.tail_alloca_ff", [LF64, LF64]),
+      ("mlf.s3b.tail_args_ff", [LF64, LF64]),
+      ("mlf.s3b.many_args_ff", [LF64, LF64])
+    ]
+
+dualFPFixture :: [LowFunction]
+dualFPFixture =
+  let negZero = shiftLInt 1 63
+      negInf = orInt negZero 0x7ff0000000000000
+      wGG = LowFunction "mlf.s3b.gg" False [(0, LGc), (1, LGc)] [LGc, LGc] [LowBlock 0 [] [] (LRet [LReg 1, LReg 0])]
+      wIG = LowFunction "mlf.s3b.ig" False [(0, LI64), (1, LGc)] [LI64, LGc] [LowBlock 0 [] [LBin 2 LI64 LAdd (LReg 0) (LImm 11)] (LRet [LReg 2, LReg 1])]
+      wGI = LowFunction "mlf.s3b.gi" False [(0, LGc), (1, LI64)] [LGc, LI64] [LowBlock 0 [] [LBin 2 LI64 LAdd (LReg 1) (LImm 13)] (LRet [LReg 0, LReg 2])]
+      wII = LowFunction "mlf.s3b.ii" False [(0, LI64), (1, LI64)] [LI64, LI64] [LowBlock 0 [] [LBin 2 LI64 LAdd (LReg 0) (LImm 17), LBin 3 LI64 LAdd (LReg 1) (LImm 19)] (LRet [LReg 2, LReg 3])]
+      wGF = LowFunction "mlf.s3b.gf" False [(0, LGc), (1, LF64)] [LGc, LF64] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+      wFG = LowFunction "mlf.s3b.fg" False [(0, LF64), (1, LGc)] [LF64, LGc] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+      wIF = LowFunction "mlf.s3b.if" False [(0, LI64), (1, LF64)] [LI64, LF64] [LowBlock 0 [] [LBin 2 LI64 LAdd (LReg 0) (LImm 23)] (LRet [LReg 2, LReg 1])]
+      wFI = LowFunction "mlf.s3b.fi" False [(0, LF64), (1, LI64)] [LF64, LI64] [LowBlock 0 [] [LBin 2 LI64 LAdd (LReg 1) (LImm 29)] (LRet [LReg 0, LReg 2])]
+      wFF = LowFunction "mlf.s3b.ff" False [(0, LF64), (1, LF64)] [LF64, LF64] [LowBlock 0 [] [] (LRet [LReg 0, LReg 1])]
+      wSwapFF = LowFunction "mlf.s3b.swap_ff" False [(0, LF64), (1, LF64)] [LF64, LF64] [LowBlock 0 [] [] (LRet [LReg 1, LReg 0])]
+      wLitFF =
+        LowFunction
+          "mlf.s3b.lit_ff"
+          False
+          [(0, LI64)]
+          [LF64, LF64]
+          [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LBits 0, LBits negZero]),
+            LowBlock 2 [] [LCmp 2 LI64 LEq (LReg 0) (LImm 1)] (LBranch (LReg 2) (LowEdge 3 []) (LowEdge 4 [])),
+            LowBlock 3 [] [] (LRet [LBits (doubleToBits 1.0), LBits (orInt negZero (doubleToBits 0.125))]),
+            LowBlock 4 [] [LCmp 3 LI64 LEq (LReg 0) (LImm 2)] (LBranch (LReg 3) (LowEdge 5 []) (LowEdge 6 [])),
+            LowBlock 5 [] [] (LRet [LBits (doubleToBits 31.0), LBits (doubleToBits 32.0)]),
+            LowBlock 6 [] [LCmp 4 LI64 LEq (LReg 0) (LImm 3)] (LBranch (LReg 4) (LowEdge 7 []) (LowEdge 8 [])),
+            LowBlock 7 [] [] (LRet [LBits 0x3ff0000000000001, LBits 1]),
+            LowBlock 8 [] [LCmp 5 LI64 LEq (LReg 0) (LImm 4)] (LBranch (LReg 5) (LowEdge 9 []) (LowEdge 10 [])),
+            LowBlock 9 [] [] (LRet [LBits 0x000fffffffffffff, LBits 0x7ff0000000000000]),
+            LowBlock 10 [] [] (LRet [LBits negInf, LBits 0x7ff8000000003c51])
+          ]
+      spillLoads = L.map (\i -> LLoad (10 + i) LF64 (LReg 0) (8 * i)) (L.range 0 15)
+      wSpillFF =
+        LowFunction
+          "mlf.s3b.spill_ff"
+          False
+          [(0, LPtr)]
+          [LF64, LF64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ spillLoads,
+                    [LCall [(30, LF64), (31, LF64)] (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 10), (LF64, LReg 11)]],
+                    [LBin 32 LF64 LFAdd (LReg 30) (LReg 24), LBin 33 LF64 LFAdd (LReg 31) (LReg 25)]
+                  ]
+              )
+              (LRet [LReg 32, LReg 33])
+          ]
+      wManyArgsFF =
+        LowFunction
+          "mlf.s3b.many_args_ff"
+          False
+          (L.map (\i -> (i, LF64)) (L.range 0 9))
+          [LF64, LF64]
+          [LowBlock 0 [] [] (LRet [LReg 8, LReg 9])]
+      wTailTrueFF =
+        LowFunction
+          "mlf.s3b.tail_true_ff"
+          False
+          [(0, LF64), (1, LF64)]
+          [LF64, LF64]
+          [LowBlock 0 [] [] (LTail (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)])]
+      wTailAllocaFF =
+        LowFunction
+          "mlf.s3b.tail_alloca_ff"
+          False
+          [(0, LF64), (1, LF64)]
+          [LF64, LF64]
+          [ LowBlock
+              0
+              []
+              [LAlloca 10 32 16, LStore LF64 (LReg 0) (LReg 10) 0]
+              (LTail (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)])
+          ]
+      wTailArgsFF =
+        LowFunction
+          "mlf.s3b.tail_args_ff"
+          False
+          [(0, LF64), (1, LF64)]
+          [LF64, LF64]
+          [ LowBlock
+              0
+              []
+              []
+              ( LTail
+                  (LSymbol "mlf.s3b.many_args_ff")
+                  [ (LF64, LReg 0),
+                    (LF64, LReg 1),
+                    (LF64, LReg 0),
+                    (LF64, LReg 1),
+                    (LF64, LReg 0),
+                    (LF64, LReg 1),
+                    (LF64, LReg 0),
+                    (LF64, LReg 1),
+                    (LF64, LReg 1),
+                    (LF64, LReg 0)
+                  ]
+              )
+          ]
+      storeBits base slot ty reg = [LStore ty (LReg reg) (LReg base) (8 * slot)]
+      cNine =
+        LowFunction
+          "dualNineShapes"
+          True
+          [(0, LPtr), (1, LGc), (2, LGc), (3, LI64), (4, LI64), (5, LF64), (6, LF64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ [LCall [(10, LGc), (11, LGc)] (LSymbol "mlf.s3b.gg") [(LGc, LReg 1), (LGc, LReg 2)]],
+                    storeBits 0 0 LGc 10,
+                    storeBits 0 1 LGc 11,
+                    [LCall [(12, LI64), (13, LGc)] (LSymbol "mlf.s3b.ig") [(LI64, LReg 3), (LGc, LReg 1)]],
+                    storeBits 0 2 LI64 12,
+                    storeBits 0 3 LGc 13,
+                    [LCall [(14, LGc), (15, LI64)] (LSymbol "mlf.s3b.gi") [(LGc, LReg 2), (LI64, LReg 4)]],
+                    storeBits 0 4 LGc 14,
+                    storeBits 0 5 LI64 15,
+                    [LCall [(16, LI64), (17, LI64)] (LSymbol "mlf.s3b.ii") [(LI64, LReg 3), (LI64, LReg 4)]],
+                    storeBits 0 6 LI64 16,
+                    storeBits 0 7 LI64 17,
+                    [LCall [(18, LGc), (19, LF64)] (LSymbol "mlf.s3b.gf") [(LGc, LReg 1), (LF64, LReg 5)]],
+                    storeBits 0 8 LGc 18,
+                    storeBits 0 9 LF64 19,
+                    [LCall [(20, LF64), (21, LGc)] (LSymbol "mlf.s3b.fg") [(LF64, LReg 6), (LGc, LReg 2)]],
+                    storeBits 0 10 LF64 20,
+                    storeBits 0 11 LGc 21,
+                    [LCall [(22, LI64), (23, LF64)] (LSymbol "mlf.s3b.if") [(LI64, LReg 3), (LF64, LReg 5)]],
+                    storeBits 0 12 LI64 22,
+                    storeBits 0 13 LF64 23,
+                    [LCall [(24, LF64), (25, LI64)] (LSymbol "mlf.s3b.fi") [(LF64, LReg 6), (LI64, LReg 4)]],
+                    storeBits 0 14 LF64 24,
+                    storeBits 0 15 LI64 25,
+                    [LCall [(26, LF64), (27, LF64)] (LSymbol "mlf.s3b.ff") [(LF64, LReg 5), (LF64, LReg 6)]],
+                    storeBits 0 16 LF64 26,
+                    storeBits 0 17 LF64 27
+                  ]
+              )
+              (LRet [LImm 18])
+          ]
+      cSwapFF =
+        LowFunction
+          "dualSwapFF"
+          True
+          [(0, LF64), (1, LF64), (2, LPtr)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ [ LCall [(3, LF64), (4, LF64)] (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 0), (LF64, LReg 1)],
+                      LCall [(5, LF64), (6, LF64)] (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 3), (LF64, LReg 4)]
+                    ],
+                    storeBits 2 0 LF64 3,
+                    storeBits 2 1 LF64 4,
+                    storeBits 2 2 LF64 5,
+                    storeBits 2 3 LF64 6
+                  ]
+              )
+              (LRet [LImm 4])
+          ]
+      cLitFF =
+        LowFunction
+          "dualLitFF"
+          True
+          [(0, LI64), (1, LPtr)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ [LCall [(2, LF64), (3, LF64)] (LSymbol "mlf.s3b.lit_ff") [(LI64, LReg 0)]],
+                    storeBits 1 0 LF64 2,
+                    storeBits 1 1 LF64 3
+                  ]
+              )
+              (LRet [LImm 2])
+          ]
+      cSpillFF =
+        let storeLive = L.concatMap (\i -> storeBits 1 i LF64 (10 + i)) (L.range 0 15)
+         in LowFunction
+              "dualSpillFF"
+              True
+              [(0, LPtr), (1, LPtr)]
+              [LI64]
+              [ LowBlock
+                  0
+                  []
+                  ( L.concat
+                      [ spillLoads,
+                        [LCall [(30, LF64), (31, LF64)] (LSymbol "mlf.s3b.spill_ff") [(LPtr, LReg 0)]],
+                        storeLive,
+                        storeBits 1 16 LF64 30,
+                        storeBits 1 17 LF64 31
+                      ]
+                  )
+                  (LRet [LImm 18])
+              ]
+      cDeferFF =
+        LowFunction
+          "dualDeferFF"
+          True
+          [(0, LPtr), (1, LF64), (2, LF64), (3, LF64), (4, LI64)]
+          [LF64]
+          [ LowBlock 0 [] [LCmp 5 LI64 LEq (LReg 4) (LImm 0)] (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock
+              1
+              []
+              ( L.concat
+                  [ [LCall [(6, LF64), (7, LF64)] (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 2), (LF64, LReg 1)]],
+                    storeBits 0 0 LF64 1,
+                    storeBits 0 1 LF64 2,
+                    storeBits 0 2 LF64 3,
+                    storeBits 0 3 LF64 6,
+                    storeBits 0 4 LF64 7
+                  ]
+              )
+              (LRet [LReg 6]),
+            LowBlock 2 [] [] (LRet [LReg 1])
+          ]
+      cDeferGcF =
+        LowFunction
+          "dualDeferGcF"
+          True
+          [(0, LPtr), (1, LGc), (2, LF64), (3, LF64), (4, LI64)]
+          [LF64]
+          [ LowBlock 0 [] [LCmp 5 LI64 LEq (LReg 4) (LImm 0)] (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock
+              1
+              []
+              ( L.concat
+                  [ [LCall [(6, LGc), (7, LF64)] (LSymbol "mlf.s3b.gf") [(LGc, LReg 1), (LF64, LReg 3)]],
+                    storeBits 0 0 LGc 6,
+                    storeBits 0 1 LF64 2,
+                    storeBits 0 2 LF64 3,
+                    storeBits 0 3 LF64 7
+                  ]
+              )
+              (LRet [LReg 7]),
+            LowBlock 2 [] [] (LRet [LReg 2])
+          ]
+      cColdMix =
+        LowFunction
+          "dualColdSaveMix"
+          True
+          [(0, LPtr), (1, LF64), (2, LF64), (3, LF64), (4, LI64)]
+          [LF64]
+          [ LowBlock
+              0
+              []
+              [LAlloca 20 528 16, LStore LF64 (LReg 1) (LReg 20) 0, LCmp 5 LI64 LEq (LReg 4) (LImm 0)]
+              (LBranch (LReg 5) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock
+              1
+              []
+              ( L.concat
+                  [ [ LCall [(6, LF64), (7, LF64)] (LSymbol "mlf.s3b.swap_ff") [(LF64, LReg 2), (LF64, LReg 1)],
+                      LCall [(8, LF64)] (LSymbol "mlf_lt_int") [(LF64, LReg 6), (LF64, LReg 3)]
+                    ],
+                    storeBits 0 0 LF64 1,
+                    storeBits 0 1 LF64 2,
+                    storeBits 0 2 LF64 3,
+                    storeBits 0 3 LF64 6,
+                    storeBits 0 4 LF64 7,
+                    storeBits 0 5 LF64 8
+                  ]
+              )
+              (LRet [LReg 7]),
+            LowBlock 2 [] [] (LRet [LReg 1])
+          ]
+      cTails =
+        LowFunction
+          "dualTailChecks"
+          True
+          [(0, LF64), (1, LF64), (2, LPtr)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              ( L.concat
+                  [ [ LCall [(3, LF64), (4, LF64)] (LSymbol "mlf.s3b.tail_true_ff") [(LF64, LReg 0), (LF64, LReg 1)],
+                      LCall [(5, LF64), (6, LF64)] (LSymbol "mlf.s3b.tail_alloca_ff") [(LF64, LReg 0), (LF64, LReg 1)],
+                      LCall [(7, LF64), (8, LF64)] (LSymbol "mlf.s3b.tail_args_ff") [(LF64, LReg 0), (LF64, LReg 1)]
+                    ],
+                    storeBits 2 0 LF64 3,
+                    storeBits 2 1 LF64 4,
+                    storeBits 2 2 LF64 5,
+                    storeBits 2 3 LF64 6,
+                    storeBits 2 4 LF64 7,
+                    storeBits 2 5 LF64 8
+                  ]
+              )
+              (LRet [LImm 6])
+          ]
+   in [ wGG,
+        wIG,
+        wGI,
+        wII,
+        wGF,
+        wFG,
+        wIF,
+        wFI,
+        wFF,
+        wSwapFF,
+        wLitFF,
+        wSpillFF,
+        wManyArgsFF,
+        wTailTrueFF,
+        wTailAllocaFF,
+        wTailArgsFF,
+        cNine,
+        cSwapFF,
+        cLitFF,
+        cSpillFF,
+        cDeferFF,
+        cDeferGcF,
+        cColdMix,
+        cTails
+      ]
+
+emitDualOne :: Object -> LowFunction -> Either String Object
+emitDualOne obj fn@(LowFunction name visible _ _ _) =
+  case lowerPositionedWith Frame.DarwinArm64ABI (V.StrictReturns dualFPPrivateDecls) fn of
+    Left err -> Left err
+    Right code -> addPositioned name (if visible then Exported else Local) code obj
+
+emitDualOneElf :: ELF.Object -> LowFunction -> Either String ELF.Object
+emitDualOneElf obj fn@(LowFunction name visible _ _ _) =
+  case lowerPositionedWith Frame.LinuxAAPCS64 (V.StrictReturns dualFPPrivateDecls) fn of
+    Left err -> Left err
+    Right code -> ELF.addPositioned name (if visible then Exported else Local) code obj
+
+emitDualOneX86Elf :: ELF.X86_64Object -> LowFunction -> Either String ELF.X86_64Object
+emitDualOneX86Elf obj fn@(LowFunction name visible _ _ _) =
+  case X86Lower.lowerPositioned X64.ABISysV64 dualFPPrivateDecls fn of
+    Left err -> Left err
+    Right code -> ELF.addX86_64Positioned name (if visible then Exported else Local) code obj
+
+emitDualOneX86Coff :: COFF.X86_64Object -> LowFunction -> Either String COFF.X86_64Object
+emitDualOneX86Coff obj fn@(LowFunction name visible _ _ _) =
+  case X86Lower.lowerPositioned X64.ABIWin64 dualFPPrivateDecls fn of
+    Left err -> Left err
+    Right code -> COFF.addX86_64Positioned name (if visible then Exported else Local) code obj
+
+checkStage3bDualFP :: IO ()
+checkStage3bDualFP = do
+  let armPol = V.StrictReturns dualFPPrivateDecls
+      x64Pol = X86Verify.StrictReturns dualFPPrivateDecls
+      sigEntries =
+        L.map (\(LowFunction nm _ ps rs _) -> (nm, NativeRuntime.Signature (L.map L.snd ps) rs)) dualFPFixture
+      sigMap = Map.fromList compareString (("mlf_lt_int", NativeRuntime.Signature [LF64, LF64] [LF64]) : sigEntries)
+      lookupSig nm = case Map.lookup compareString nm sigMap of
+        Just s -> Just s
+        Nothing -> NativeRuntime.runtimeSignature nm
+      verifyOne fn@(LowFunction nm _ _ _ _) =
+        case NativeVerify.verifyLowWithPolicy True lookupSig fn of
+          Left err -> panic ("Stage 3B Native.Verify failed for " ++ nm ++ ": " ++ err)
+          Right () ->
+            case lowerPositionedWith Frame.DarwinArm64ABI armPol fn of
+              Left err -> panic ("Stage 3B DarwinArm64 lowering failed for " ++ nm ++ ": " ++ err)
+              Right _ -> case lowerPositionedWith Frame.LinuxAAPCS64 armPol fn of
+                Left err -> panic ("Stage 3B LinuxAAPCS64 lowering failed for " ++ nm ++ ": " ++ err)
+                Right _ -> case X86Lower.lowerPositioned X64.ABISysV64 dualFPPrivateDecls fn of
+                  Left err -> panic ("Stage 3B SysV64 lowering failed for " ++ nm ++ ": " ++ err)
+                  Right _ -> case X86Lower.lowerPositioned X64.ABIWin64 dualFPPrivateDecls fn of
+                    Left err -> panic ("Stage 3B Win64 lowering failed for " ++ nm ++ ": " ++ err)
+                    Right _ -> ioReturn ()
+  L.mapM_ verifyOne dualFPFixture
+  -- Verify Arm64 2-cycle D0<->D1 swap uses X17 FMOV, true tail emits ABTail, demoted tails emit ABL+ARet.
+  let findFn nm = case L.filter (\(LowFunction n _ _ _ _) -> eqString n nm) dualFPFixture of
+        f : _ -> f
+        [] -> panic ("missing fixture " ++ nm)
+      armStream fn = case lowerPositionedWith Frame.LinuxAAPCS64 armPol fn of
+        Left err -> panic err
+        Right p -> F.stream p
+      swapOps = armStream (findFn "mlf.s3b.swap_ff")
+      hasX17Swap = L.any (\i -> case i of AFMov (X 17) (D 0) -> True; _ -> False) swapOps
+      trueTailOps = armStream (findFn "mlf.s3b.tail_true_ff")
+      hasTrueTail =
+        L.any (\i -> case i of ABTail s -> eqString s "mlf.s3b.swap_ff"; _ -> False) trueTailOps
+          && L.not (L.any (\i -> case i of ABL _ -> True; _ -> False) trueTailOps)
+      allocaTailOps = armStream (findFn "mlf.s3b.tail_alloca_ff")
+      argsTailOps = armStream (findFn "mlf.s3b.tail_args_ff")
+      isDemoted ops target =
+        L.any (\i -> case i of ABL s -> eqString s target; _ -> False) ops
+          && L.any (\i -> case i of ARet -> True; _ -> False) ops
+  if hasX17Swap && hasTrueTail && isDemoted allocaTailOps "mlf.s3b.swap_ff" && isDemoted argsTailOps "mlf.s3b.many_args_ff"
+    then ioReturn ()
+    else panic "Stage 3B Arm64 swap/tail instruction check failed"
+  -- Verify Arm64 DeferSingle transient FP save mask /= 0 for dualDeferFF & dualDeferGcF,
+  -- and cold-call FP caller-save mask /= 0 for dualColdSaveMix.
+  let armDeferOk fn = case Select.selectFunction fn of
+        Right m -> case assignMachineWith Frame.DarwinArm64ABI armPol m of
+          Right (Assigned _ (Plan _ normal _ transient)) ->
+            Frame.frameSize normal
+              == 0
+              && case IM.lookup 1 transient of
+                Just [tmp] -> case Frame.frameFP tmp of
+                  LS.FPSaves _ mask _ -> mask /= 0
+                _ -> False
+          _ -> False
+        Left _ -> False
+      armColdOk fn = case Select.selectFunction fn of
+        Right m -> case assignMachineWith Frame.DarwinArm64ABI armPol m of
+          Right (Assigned _ (Plan _ normal _ transient)) ->
+            IM.null transient
+              && case Frame.frameFP normal of
+                LS.FPSaves _ _ masks -> case IM.lookup 1 masks of
+                  Just [0, m1] -> m1 /= 0
+                  _ -> False
+          _ -> False
+        Left _ -> False
+      x64ColdOk cc fn = case X86Select.selectFunction fn of
+        Right m -> case X86Lower.assignMachineWith cc x64Pol m of
+          Right (X86Lower.Assigned _ (X86Lower.Plan _ normal _ transient)) ->
+            IM.null transient
+              && case X86Frame.frameFP normal of
+                LS.FPSaves _ _ masks -> case IM.lookup 1 masks of
+                  Just [0, m1] -> m1 /= 0
+                  _ -> False
+          _ -> False
+        Left _ -> False
+  if armDeferOk (findFn "dualDeferFF")
+    && armDeferOk (findFn "dualDeferGcF")
+    && armColdOk (findFn "dualColdSaveMix")
+    && x64ColdOk X64.ABISysV64 (findFn "dualColdSaveMix")
+    && x64ColdOk X64.ABIWin64 (findFn "dualColdSaveMix")
+    then ioReturn ()
+    else panic "Stage 3B Defer/cold FP save plan check failed"
+  -- Verify MSM1 stackmaps across all 4 ABIs for [LGc, LF64], [LF64, LGc], and [LF64, LF64]
+  -- crossing mlf_gc_collect: LGc enters gc_bitmap, LF64 stays strictly out of gc/ptr bitmaps.
+  let smGcF =
+        LowFunction
+          "s3b_sm_gf"
+          True
+          [(0, LGc), (1, LF64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LCall [(3, LGc), (4, LF64)] (LSymbol "mlf.s3b.gf") [(LGc, LReg 0), (LF64, LReg 1)],
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 5 LI64 (LBitcast LF64) (LReg 4),
+                LCmp 6 LI64 LNe (LReg 5) (LImm 0),
+                LSelect 7 LGc (LReg 6) (LReg 3) (LImm 1)
+              ]
+              (LRet [LReg 7])
+          ]
+      smFGc =
+        LowFunction
+          "s3b_sm_fg"
+          True
+          [(0, LF64), (1, LGc)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LCall [(3, LF64), (4, LGc)] (LSymbol "mlf.s3b.fg") [(LF64, LReg 0), (LGc, LReg 1)],
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LUnary 5 LI64 (LBitcast LF64) (LReg 3),
+                LCmp 6 LI64 LNe (LReg 5) (LImm 0),
+                LSelect 7 LGc (LReg 6) (LReg 4) (LImm 1)
+              ]
+              (LRet [LReg 7])
+          ]
+      smFF =
+        LowFunction
+          "s3b_sm_ff"
+          True
+          [(0, LF64), (1, LF64)]
+          [LF64]
+          [ LowBlock
+              0
+              []
+              [ LCall [(3, LF64), (4, LF64)] (LSymbol "mlf.s3b.ff") [(LF64, LReg 0), (LF64, LReg 1)],
+                LCall [] (LSymbol "mlf_gc_collect") [],
+                LBin 5 LF64 LFAdd (LReg 3) (LReg 4)
+              ]
+              (LRet [LReg 5])
+          ]
+      checkFnMap wantGc nm smAbi fnMap = do
+        encoded <- SM.encodeStackMapSection smAbi (SM.addFunctionStackMap fnMap SM.emptyStackMapSection)
+        case encoded of
+          Left err -> panic ("Stage 3B MSM1 encode failed " ++ nm ++ ": " ++ err)
+          Right _ -> case fnMap of
+            SM.FunctionStackMap _ _ _ _ _ _ _ [_, SM.CallSiteRecord _ (SM.CallSiteDesc _ _ _ _ _ gcM ptrM gcSlots ptrSlots _)] ->
+              if popCountInt gcM + L.length gcSlots == wantGc && ptrM == 0 && L.null ptrSlots
+                then ioReturn ()
+                else panic ("Stage 3B MSM1 root count mismatch for " ++ nm)
+            _ -> panic ("Stage 3B expected 2 sites for " ++ nm)
+      checkSmRoots wantGc fn@(LowFunction nm _ _ _ _) = do
+        let inp = SM.ordinaryInput fn
+            checkArm abi smAbi = case lowerInput abi armPol inp of
+              Left err -> panic ("SM Arm64 lower failed " ++ nm ++ ": " ++ err)
+              Right pos -> case F.encodePositionedWithStackMap nm F.emptyCode pos of
+                Left err -> panic err
+                Right (_, Nothing) -> panic ("missing Arm64 stackmap " ++ nm)
+                Right (_, Just fnMap) -> checkFnMap wantGc nm smAbi fnMap
+            checkX86 cc smAbi = case X86Lower.lowerInput cc x64Pol inp of
+              Left err -> panic ("SM X86 lower failed " ++ nm ++ ": " ++ err)
+              Right pos -> case X86Fixup.encodePositionedWithStackMap nm X86Fixup.emptyCode pos of
+                Left err -> panic err
+                Right (_, Nothing) -> panic ("missing X86 stackmap " ++ nm)
+                Right (_, Just fnMap) -> checkFnMap wantGc nm smAbi fnMap
+        checkArm Frame.DarwinArm64ABI SM.smAbiDarwinArm64
+        checkArm Frame.LinuxAAPCS64 SM.smAbiLinuxAapcs64
+        checkX86 X64.ABISysV64 SM.smAbiSysV64
+        checkX86 X64.ABIWin64 SM.smAbiWin64
+  checkSmRoots 1 smGcF
+  checkSmRoots 1 smFGc
+  checkSmRoots 0 smFF
+
 main :: IO ()
 main = do
   checkIndexed
@@ -6342,9 +6881,10 @@ main = do
   checkTouchTableCountGuard
   checkFPPlans
   checkStackMapContracts
+  checkStage3bDualFP
   let funcs = L.concat [fixture, fpFixture, IntegerMatrix.integerMatrix]
   if eqString targetArg "aarch64-unknown-linux-gnu"
-    then case L.bindEither (L.bindEither (L.foldEither emitOneElf ELF.emptyObject funcs) (ELF.addFunction "testFPWords" Exported (L.append (L.concatMap (\(n, _) -> LowerMoves.constant (D 0) n) fpWords) [ARet]))) (ELF.addFunction "testDPairs" Exported [AStpPre (D 8) (D 9) SP (0 - 32), AStp (D 8) (D 9) SP 16, ALdp (D 8) (D 9) SP 16, ALdpPost (D 8) (D 9) SP 32, ARet]) of
+    then case L.bindEither (L.bindEither (L.bindEither (L.foldEither emitOneElf ELF.emptyObject funcs) (\o -> L.foldEither emitDualOneElf o dualFPFixture)) (ELF.addFunction "testFPWords" Exported (L.append (L.concatMap (\(n, _) -> LowerMoves.constant (D 0) n) fpWords) [ARet]))) (ELF.addFunction "testDPairs" Exported [AStpPre (D 8) (D 9) SP (0 - 32), AStp (D 8) (D 9) SP 16, ALdp (D 8) (D 9) SP 16, ALdpPost (D 8) (D 9) SP 32, ARet]) of
       Left err -> panic err
       Right obj -> do
         result <- ELF.writeObject "generated.o" obj
@@ -6353,7 +6893,7 @@ main = do
           Right () -> ioReturn ()
     else
       if eqString targetArg "x86_64-unknown-linux-gnu"
-        then case L.foldEither emitOneX86Elf ELF.emptyX86_64Object funcs of
+        then case L.bindEither (L.foldEither emitOneX86Elf ELF.emptyX86_64Object funcs) (\o -> L.foldEither emitDualOneX86Elf o dualFPFixture) of
           Left err -> panic err
           Right obj -> do
             result <- ELF.writeX86_64Object "generated.o" obj
@@ -6362,14 +6902,14 @@ main = do
               Right () -> ioReturn ()
         else
           if eqString targetArg "x86_64-pc-windows-gnu"
-            then case L.foldEither emitOneX86Coff COFF.emptyX86_64Object (L.concat [win64Fixture, fpFixture, IntegerMatrix.integerMatrix]) of
+            then case L.bindEither (L.foldEither emitOneX86Coff COFF.emptyX86_64Object (L.concat [win64Fixture, fpFixture, IntegerMatrix.integerMatrix])) (\o -> L.foldEither emitDualOneX86Coff o dualFPFixture) of
               Left err -> panic err
               Right obj -> do
                 result <- COFF.writeX86_64Object "generated.o" obj
                 case result of
                   Left err -> panic err
                   Right () -> ioReturn ()
-            else case L.foldEither emitOne emptyObject funcs of
+            else case L.bindEither (L.foldEither emitOne emptyObject funcs) (\o -> L.foldEither emitDualOne o dualFPFixture) of
               Left err -> panic err
               Right obj -> do
                 result <- writeObject "generated.o" obj

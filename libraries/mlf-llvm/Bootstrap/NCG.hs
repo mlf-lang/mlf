@@ -71,11 +71,11 @@ validate declarations fn =
 
 -- Derive the unit's declared private dual-return workers directly from
 -- Native.Lower's declaration table (never by symbol prefix). Only
--- validPrivateDualShape ([LGc, LGc] or [LI64, LGc]) entries are admitted.
+-- validPrivateDualShape ({LGc, LI64, LF64} x {LGc, LI64, LF64}) entries are admitted.
 privateDualReturns :: Map String R.Signature -> String -> Maybe [LowType]
 privateDualReturns declarations name = case M.lookup compareString name declarations of
   Just (R.Signature _ rets) ->
-    if X86Verify.validPrivateDualShape rets then Just rets else Nothing
+    if Verify.validPrivateDualShape rets then Just rets else Nothing
   Nothing -> Nothing
 
 -- Verified against H.helperDefinitions once: all helper names begin with "mlf.".

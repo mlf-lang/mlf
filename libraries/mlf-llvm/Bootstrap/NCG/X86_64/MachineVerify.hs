@@ -19,19 +19,18 @@ import Bootstrap.NCG.X86_64.Frame
 import Bootstrap.NCG.X86_64.Machine
 import Bootstrap.NCG.X86_64.Physical
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Verify as NativeVerify
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
--- Allowed private two-word return shapes (matching Bootstrap.Native.Workers):
---   Product width=2 -> [LGc, LGc]   (RAX, RDX)
---   Choice          -> [LI64, LGc]  (RAX, RDX)
--- Floating-point types are never admitted in private dual-return workers.
+-- Allowed private two-value return shapes (single source of truth in
+-- Bootstrap.Native.Verify): all 9 symmetric 64-bit scalar pairs from
+-- {LGc, LI64, LF64} x {LGc, LI64, LF64}, carried in volatile GP
+-- (RAX, RDX) and/or FP (XMM0, XMM1) return registers on both SysV64
+-- and Win64 (strictly avoiding Win64 non-volatile XMM6..XMM15).
 validPrivateDualShape :: [LowType] -> Bool
-validPrivateDualShape ts = case ts of
-  [LGc, LGc] -> True
-  [LI64, LGc] -> True
-  _ -> False
+validPrivateDualShape = NativeVerify.validPrivateDualShape
 
 sameReturnTypes :: [LowType] -> [LowType] -> Bool
 sameReturnTypes xs ys = case (xs, ys) of
@@ -43,7 +42,7 @@ sameReturnTypes xs ys = case (xs, ys) of
 -- - StrictReturns privateDualTypes (production default on both ABIs):
 --     * public definitions must have <= 1 return value;
 --     * private dual-return definitions must match validPrivateDualShape
---       ([LGc, LGc] or [LI64, LGc]) and match their unit declaration;
+--       (any {LGc, LI64, LF64} x {LGc, LI64, LF64} pair) and match their unit declaration;
 --     * dual-return Call or Tail must target a named Symbol whose unit
 --       declaration is a validPrivateDualShape matching the call/tail types.
 -- - OptInPublicPair (explicit opt-in for low-level SysV64 C pair tests):
@@ -430,7 +429,7 @@ validReturnArity cc policy name isPublic returns =
               then Left "public function has more than one return value"
               else
                 if L.not (validPrivateDualShape returns)
-                  then Left "private dual-return function must return [LGc, LGc] or [LI64, LGc]"
+                  then Left "private dual-return function must return a valid 64-bit pair from {LGc, LI64, LF64}"
                   else case privateDualTypes name of
                     Just declared ->
                       if validPrivateDualShape declared && sameReturnTypes declared returns

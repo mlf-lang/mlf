@@ -20,15 +20,13 @@ import Bootstrap.NCG.Arm64.Physical
 import Bootstrap.NCG.Defer (checkFPSite, checkNormalFP, guardedBoxes, loopFPOrder)
 import Bootstrap.NCG.Machine
 import Bootstrap.Native.LowIR
+import qualified Bootstrap.Native.Verify as NativeVerify
 import qualified Bootstrap.Std as L
 import Bootstrap.Types
 import MLF.Primitive
 
 validPrivateDualShape :: [LowType] -> Bool
-validPrivateDualShape ts = case ts of
-  [LGc, LGc] -> True
-  [LI64, LGc] -> True
-  _ -> False
+validPrivateDualShape = NativeVerify.validPrivateDualShape
 
 sameReturnTypes :: [LowType] -> [LowType] -> Bool
 sameReturnTypes xs ys = case (xs, ys) of
