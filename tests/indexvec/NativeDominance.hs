@@ -144,6 +144,7 @@ run = do
     T.Left msg -> fail (HBase.unpack msg)
   prB3c1FastPathChecks
   prB3c2StructuralChecks
+  noAllocContractChecks
 
 checkInput4 :: (HBase.String -> T.Maybe R.Signature) -> String -> SM.Input -> IO ()
 checkInput4 sig label input = do
@@ -1967,3 +1968,531 @@ prB3e3CaseAndHelperChecks = do
     checkCond "case_tree_256 elides mlf_tag" (not (hasCallSym "mlf_tag" fn256))
     checkCond "case_tree_256 emits LULt binary tree" (hasULt fn256)
     pure ()
+
+-- #702 Stage 3A-0: fail-closed static NOALLOC audit contract in Bootstrap.Native.Verify.
+noAllocContractChecks :: IO ()
+noAllocContractChecks = do
+  let contains needle haystack = go haystack
+        where
+          n = length needle
+          go [] = null needle
+          go xs@(_ : rest) = take n xs == needle || go rest
+      expectPass label res = case res of
+        T.Right () -> pure ()
+        T.Left err -> fail ("NOALLOC expected pass for " ++ label ++ ", got: " ++ HBase.unpack err)
+      expectFail label needle res = case res of
+        T.Right () -> fail ("NOALLOC expected rejection (" ++ needle ++ ") for " ++ label)
+        T.Left err ->
+          let msg = HBase.unpack err
+           in unless (contains needle msg) $
+                fail ("NOALLOC unexpected error for " ++ label ++ ": expected substring " ++ show needle ++ ", got " ++ show msg)
+      denyAll = const False
+      allowAll = const True
+      allowHelper s = HBase.unpack s == "noalloc_helper"
+      sigOf s = case HBase.unpack s of
+        "self_loop" -> T.Just (R.Signature [LI64] [LI64])
+        "noalloc_helper" -> T.Just (R.Signature [LI64] [LI64])
+        "ordinary_worker" -> T.Just (R.Signature [LI64] [LI64])
+        "nursery_tail_arg" -> T.Just (R.Signature [LPtr] [LPtr])
+        "self_then_bad" -> T.Just (R.Signature [LI64, LF64] [LGc])
+        -- Reserved Stage 1 ABI v11 signatures (runtime tree is still ABI v10):
+        "mlf_constructor_new_layout" -> T.Just (R.Signature [LI64, LI64, LI64] [LGc])
+        "mlf_array_new_layout" -> T.Just (R.Signature [LI64, LI32, LI32, LI32, LPtr, LPtr] [LGc])
+        "mlf_array_copy_freeze" -> T.Just (R.Signature [LGc] [LGc])
+        "mlf_array_freeze" -> T.Just (R.Signature [LGc] [LGc])
+        _ -> case R.runtimeSignature s of
+          T.Nothing -> H.helperSignature s
+          known -> known
+      expectedAllowlist =
+        [ "mlf_bounds_failure",
+          "mlf_match_failure",
+          "mlf_peek",
+          "mlf_wb_slot_slow",
+          "mlf.wb.slot",
+          "memcpy",
+          "memmove",
+          "memcmp",
+          "memset"
+        ]
+      -- 1. Pure scalar + stack alloca + load/store passes under verifyLowWithNoAlloc.
+      pureScalarFn =
+        LowFunction
+          "noalloc_scalar"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock
+              0
+              []
+              [ LAlloca 1 16 8,
+                LStore LI64 (LReg 0) (LReg 1) 0,
+                LLoad 2 LI64 (LReg 1) 0,
+                LBin 3 LI64 LAdd (LReg 2) (LImm 1)
+              ]
+              (LRet [LReg 3])
+          ]
+      -- 2. Co-inductive self-recursion (both LCall and LTail) passes even under denyAll.
+      selfTailFn =
+        LowFunction
+          "self_loop"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LImm 0]),
+            LowBlock 2 [] [LBin 2 LI64 LSub (LReg 0) (LImm 1)] (LTail (LSymbol "self_loop") [(LI64, LReg 2)])
+          ]
+      selfCallFn =
+        LowFunction
+          "self_loop"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [LCmp 1 LI64 LEq (LReg 0) (LImm 0)] (LBranch (LReg 1) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LImm 0]),
+            LowBlock
+              2
+              []
+              [ LBin 2 LI64 LSub (LReg 0) (LImm 1),
+                LCall [(3, LI64)] (LSymbol "self_loop") [(LI64, LReg 2)]
+              ]
+              (LRet [LReg 3])
+          ]
+      -- 3. Every statically audited non-allocating runtime/helper/libc symbol passes.
+      allowlistFn =
+        LowFunction
+          "noalloc_allowlist"
+          False
+          [(0, LGc), (1, LPtr), (2, LPtr), (3, LI64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LCall [(4, LGc)] (LSymbol "mlf_peek") [(LGc, LReg 0)],
+                LCall [] (LSymbol "mlf_wb_slot_slow") [(LPtr, LReg 1), (LPtr, LReg 2), (LGc, LReg 4)],
+                LCall [] (LSymbol "mlf.wb.slot") [(LPtr, LReg 1), (LPtr, LReg 2), (LGc, LReg 4)],
+                LCall [(5, LPtr)] (LSymbol "memcpy") [(LPtr, LReg 1), (LPtr, LReg 2), (LI64, LReg 3)],
+                LCall [(6, LPtr)] (LSymbol "memmove") [(LPtr, LReg 1), (LPtr, LReg 2), (LI64, LReg 3)],
+                LCall [(7, LI32)] (LSymbol "memcmp") [(LPtr, LReg 1), (LPtr, LReg 2), (LI64, LReg 3)],
+                LCall [(8, LPtr)] (LSymbol "memset") [(LPtr, LReg 1), (LI32, LReg 7), (LI64, LReg 3)],
+                LCmp 9 LI64 LEq (LReg 3) (LImm 0)
+              ]
+              (LBranch (LReg 9) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [LCall [] (LSymbol "mlf_bounds_failure") []] LTrap,
+            LowBlock 2 [] [LCmp 10 LI64 LEq (LReg 3) (LImm 1)] (LBranch (LReg 10) (LowEdge 3 []) (LowEdge 4 [])),
+            LowBlock 3 [] [LCall [] (LSymbol "mlf_match_failure") []] LTrap,
+            LowBlock 4 [] [] (LRet [LReg 4])
+          ]
+      -- 4. Approved NOALLOC user callee passes when approved and fails when unapproved.
+      callUserFn target =
+        LowFunction
+          "noalloc_caller"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [LCall [(1, LI64)] (LSymbol target) [(LI64, LReg 0)]] (LRet [LReg 1])
+          ]
+      tailUserFn target =
+        LowFunction
+          "noalloc_tail_caller"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [] (LTail (LSymbol target) [(LI64, LReg 0)])
+          ]
+      -- 5. Deep CFG (5,000 blocks) and long single block (5,000 insts + tail violation)
+      --    verify tail-recursive traversal in verifyNoAlloc.
+      deepNoAlloc =
+        LowFunction
+          "noalloc_deep"
+          False
+          [(0, LI64)]
+          [LI64]
+          ( [LowBlock k [] [LCopy (k + 1) LI64 (LReg k)] (LJump (LowEdge (k + 1) [])) | k <- [0 .. 4998]]
+              ++ [LowBlock 4999 [] [] (LRet [LReg 4999])]
+          )
+      longBlockOk =
+        LowFunction
+          "noalloc_long_block_ok"
+          False
+          [(0, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [LCopy (k + 1) LI64 (LReg k) | k <- [0 .. 4999]] (LRet [LReg 5000])
+          ]
+      longBlockBad =
+        LowFunction
+          "noalloc_long_block_bad"
+          False
+          [(0, LI64), (1, LF64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              ( [LCopy (k + 2) LI64 (LReg (if k == 0 then 0 else k + 1)) | k <- [0 .. 4999]]
+                  ++ [LCall [(5002, LGc)] (LSymbol "mlf_double") [(LF64, LReg 1)]]
+              )
+              (LRet [LReg 5002])
+          ]
+      -- 6. Real H.bump32 and renamed copy (P1-1 anchor) + direct mlf_nursery_fast operand tests.
+      bump32Renamed = case H.bump32 of
+        LowFunction _ pub args rets blks -> LowFunction "bump32_renamed" pub args rets blks
+      nurseryCopyFn =
+        LowFunction
+          "nursery_copy"
+          False
+          []
+          [LPtr]
+          [LowBlock 0 [] [LCopy 0 LPtr (LSymbol "mlf_nursery_fast")] (LRet [LReg 0])]
+      nurseryBinFn =
+        LowFunction
+          "nursery_bin"
+          False
+          []
+          [LPtr]
+          [LowBlock 0 [] [LBin 0 LPtr LAdd (LSymbol "mlf_nursery_fast") (LImm 8)] (LRet [LReg 0])]
+      nurseryLoadFn =
+        LowFunction
+          "nursery_load"
+          False
+          []
+          [LPtr]
+          [LowBlock 0 [] [LLoad 0 LPtr (LSymbol "mlf_nursery_fast") 0] (LRet [LReg 0])]
+      nurseryStoreFn =
+        LowFunction
+          "nursery_store"
+          False
+          [(0, LPtr)]
+          []
+          [LowBlock 0 [] [LStore LPtr (LReg 0) (LSymbol "mlf_nursery_fast") 0] (LRet [])]
+      nurseryCallArgFn =
+        LowFunction
+          "nursery_call_arg"
+          False
+          [(0, LPtr)]
+          [LPtr]
+          [ LowBlock
+              0
+              []
+              [LCall [(1, LPtr)] (LSymbol "memcpy") [(LPtr, LReg 0), (LPtr, LSymbol "mlf_nursery_fast"), (LI64, LImm 8)]]
+              (LRet [LReg 1])
+          ]
+      nurseryJumpEdgeFn =
+        LowFunction
+          "nursery_jump_edge"
+          False
+          []
+          [LPtr]
+          [ LowBlock 0 [] [] (LJump (LowEdge 1 [LSymbol "mlf_nursery_fast"])),
+            LowBlock 1 [(0, LPtr)] [] (LRet [LReg 0])
+          ]
+      nurseryBranchEdgeFn =
+        LowFunction
+          "nursery_branch_edge"
+          False
+          [(0, LI1), (1, LPtr)]
+          [LPtr]
+          [ LowBlock 0 [] [] (LBranch (LReg 0) (LowEdge 1 [LSymbol "mlf_nursery_fast"]) (LowEdge 1 [LReg 1])),
+            LowBlock 1 [(2, LPtr)] [] (LRet [LReg 2])
+          ]
+      nurserySwitchEdgeFn =
+        LowFunction
+          "nursery_switch_edge"
+          False
+          [(0, LI64), (1, LPtr)]
+          [LPtr]
+          [ LowBlock 0 [] [] (LSwitch LI64 (LReg 0) [(0, LowEdge 1 [LSymbol "mlf_nursery_fast"])] (LowEdge 1 [LReg 1])),
+            LowBlock 1 [(2, LPtr)] [] (LRet [LReg 2])
+          ]
+      nurseryRetFn =
+        LowFunction
+          "nursery_ret"
+          False
+          []
+          [LPtr]
+          [LowBlock 0 [] [] (LRet [LSymbol "mlf_nursery_fast"])]
+      nurseryTailArgFn =
+        LowFunction
+          "nursery_tail_arg"
+          False
+          [(0, LPtr)]
+          [LPtr]
+          [LowBlock 0 [] [] (LTail (LSymbol "nursery_tail_arg") [(LPtr, LSymbol "mlf_nursery_fast")])]
+      -- 7. LTryBump rejected both in entry block and in a cold branch block;
+      --    unreachable block fails policy first in verifyLowWithNoAlloc and NOALLOC in verifyNoAlloc.
+      bumpEntryFn =
+        LowFunction
+          "noalloc_bump_entry"
+          False
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LTryBump 32 1 1 2),
+            LowBlock
+              1
+              [(1, LPtr)]
+              [ LStore LI64 (LImm 41) (LReg 1) 0,
+                LStore LPtr (LSymbol "mlf_bounds_failure") (LReg 1) 8,
+                LStore LGc (LReg 0) (LReg 1) 16,
+                LStore LGc (LReg 0) (LReg 1) 24,
+                LBin 2 LPtr LAdd (LReg 1) (LImm 8),
+                LUnary 3 LGc (LBitcast LPtr) (LReg 2)
+              ]
+              (LRet [LReg 3]),
+            LowBlock 2 [] [] (LRet [LReg 0])
+          ]
+      bumpColdFn =
+        LowFunction
+          "noalloc_bump_cold"
+          False
+          [(0, LI1), (1, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LBranch (LReg 0) (LowEdge 1 []) (LowEdge 2 [])),
+            LowBlock 1 [] [] (LRet [LReg 1]),
+            LowBlock 2 [] [] (LTryBump 32 1 3 4),
+            LowBlock
+              3
+              [(2, LPtr)]
+              [ LStore LI64 (LImm 41) (LReg 2) 0,
+                LStore LPtr (LSymbol "mlf_bounds_failure") (LReg 2) 8,
+                LStore LGc (LReg 1) (LReg 2) 16,
+                LStore LGc (LReg 1) (LReg 2) 24,
+                LBin 3 LPtr LAdd (LReg 2) (LImm 8),
+                LUnary 4 LGc (LBitcast LPtr) (LReg 3)
+              ]
+              (LRet [LReg 4]),
+            LowBlock 4 [] [] (LRet [LReg 1])
+          ]
+      unreachableBumpFn =
+        LowFunction
+          "noalloc_unreach_bump"
+          False
+          [(0, LGc)]
+          [LGc]
+          [ LowBlock 0 [] [] (LRet [LReg 0]),
+            LowBlock 1 [] [] (LTryBump 32 1 2 3),
+            LowBlock 2 [(1, LPtr)] [] (LRet [LReg 0]),
+            LowBlock 3 [] [] (LRet [LReg 0])
+          ]
+      -- 8. Indirect LCall/LTail and allowed self-call followed by forbidden op in same block.
+      indirectCallFn =
+        LowFunction
+          "noalloc_ind_call"
+          False
+          [(0, LPtr), (1, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [LCall [(2, LI64)] (LReg 0) [(LI64, LReg 1)]] (LRet [LReg 2])
+          ]
+      indirectTailFn =
+        LowFunction
+          "noalloc_ind_tail"
+          False
+          [(0, LPtr), (1, LI64)]
+          [LI64]
+          [ LowBlock 0 [] [] (LTail (LReg 0) [(LI64, LReg 1)])
+          ]
+      selfThenBadFn =
+        LowFunction
+          "self_then_bad"
+          False
+          [(0, LI64), (1, LF64)]
+          [LGc]
+          [ LowBlock
+              0
+              []
+              [ LCall [(2, LGc)] (LSymbol "self_then_bad") [(LI64, LReg 0), (LF64, LReg 1)],
+                LCall [(3, LGc)] (LSymbol "mlf_double") [(LF64, LReg 1)]
+              ]
+              (LRet [LReg 3])
+          ]
+      -- 9. Valid LowIR calling mlf_double (function name intentionally omits symbol name)
+      --    vs malformed SSA failing verifyLowWithPolicy before NOALLOC.
+      callerBoxFpFn =
+        LowFunction
+          "caller_box_fp"
+          False
+          [(0, LF64)]
+          [LGc]
+          [ LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf_double") [(LF64, LReg 0)]] (LRet [LReg 1])
+          ]
+      malformedSsaFn =
+        LowFunction
+          "caller_bad_ssa"
+          False
+          [(0, LF64)]
+          [LGc]
+          [ LowBlock 0 [] [LCall [(1, LGc)] (LSymbol "mlf_double") [(LF64, LReg 99)]] (LRet [LReg 1])
+          ]
+      -- Build signature-valid LCall and LTail wrappers for every declared forbidden symbol.
+      buildSignedFns sym = case sigOf sym of
+        T.Nothing -> fail ("NOALLOC test fixture missing signature for " ++ HBase.unpack sym)
+        T.Just (R.Signature argTys retTys) ->
+          let n = fromIntegral (length argTys) :: Int64
+              params = zip [0 ..] argTys
+              callArgs = [(t, LReg i) | (i, t) <- params]
+              retRegs = zip [n ..] retTys
+              retVals = [LReg i | (i, _) <- retRegs]
+              callFn =
+                LowFunction
+                  "signed_call_probe"
+                  False
+                  params
+                  retTys
+                  [LowBlock 0 [] [LCall retRegs (LSymbol sym) callArgs] (LRet retVals)]
+              tailFn =
+                LowFunction
+                  "signed_tail_probe"
+                  False
+                  params
+                  retTys
+                  [LowBlock 0 [] [] (LTail (LSymbol sym) callArgs)]
+           in pure (callFn, tailFn)
+      forbiddenSymbols =
+        [ "mlf_double",
+          "mlf_box_int64",
+          "mlf_integer",
+          "mlf_string",
+          "mlf_concat_string_list",
+          "mlf_pack_string_fields",
+          "mlf_hole",
+          "mlf_env_new",
+          "mlf_thunk",
+          "mlf_thunk_new",
+          "mlf_closure",
+          "mlf_closure_new",
+          "mlf_closure_multi",
+          "mlf_constructor",
+          "mlf_constructor1",
+          "mlf_constructor2",
+          "mlf_constructor_fields",
+          "mlf_constructor_new",
+          "mlf_constructor_allocate",
+          "mlf_new_array",
+          "mlf_st_new_array",
+          "mlf_st_freeze_array",
+          "mlf_new_int_table",
+          "mlf_bytes_from_string",
+          "mlf_get_byte_line",
+          "mlf_native_io",
+          "mlf_native_io_value",
+          "mlf_application",
+          "mlf_apply1",
+          "mlf_add_int",
+          "mlf_sub_int",
+          "mlf_prim1",
+          "mlf_io_exec1",
+          "mlf_execute_st_lazy",
+          -- Forcing runtime helpers (can invoke force_fast() -> arbitrary allocation):
+          "mlf_force",
+          "mlf_tag",
+          "mlf_field",
+          "mlf_byte",
+          "mlf_truth",
+          "mlf_int_to_double",
+          -- Native allocating & forcing compiler helpers:
+          "mlf.construct.1",
+          "mlf.construct.wide",
+          "mlf.allocate.thunk",
+          "mlf.allocate.thunk.fill.1",
+          "mlf.allocate.closure",
+          "mlf.closure.capture.2",
+          "mlf.thunk.inline",
+          "mlf.closure.inline",
+          "mlf.application.inline",
+          "mlf.bump.32",
+          "mlf.force.deferred",
+          "mlf.tag",
+          "mlf.field",
+          "mlf.unbox.int64",
+          "mlf.box.int64",
+          -- Reserved Stage 1 ABI v11 allocating/forcing symbols (fail-closed proof):
+          "mlf_constructor_new_layout",
+          "mlf_array_new_layout",
+          "mlf_array_copy_freeze",
+          "mlf_array_freeze"
+        ]
+  -- Independent 9-symbol allowlist identity check
+  unless (map HBase.unpack V.nonAllocatingRuntimeSymbols == expectedAllowlist) $
+    fail ("nonAllocatingRuntimeSymbols drifted: " ++ show (map HBase.unpack V.nonAllocatingRuntimeSymbols))
+  forM_ expectedAllowlist $ \nm ->
+    unless (V.isNonAllocatingRuntimeSymbol (HBase.literal nm)) $
+      fail ("isNonAllocatingRuntimeSymbol returned False for allowlisted " ++ nm)
+  -- Positive checks (including real H.writeBarrier reading mlf_nursery_base/mlf_nursery_span)
+  expectPass "pureScalarFn" (V.verifyLowWithNoAlloc True sigOf denyAll pureScalarFn)
+  expectPass "selfTailFn" (V.verifyLowWithNoAlloc True sigOf denyAll selfTailFn)
+  expectPass "selfCallFn" (V.verifyLowWithNoAlloc True sigOf denyAll selfCallFn)
+  expectPass "allowlistFn" (V.verifyLowWithNoAlloc True sigOf denyAll allowlistFn)
+  expectPass "H.writeBarrier valid LowIR" (V.verifyLowWithPolicy True sigOf H.writeBarrier)
+  expectPass "H.writeBarrier verifyLowWithNoAlloc" (V.verifyLowWithNoAlloc True sigOf denyAll H.writeBarrier)
+  expectPass "H.writeBarrier verifyNoAlloc" (V.verifyNoAlloc denyAll H.writeBarrier)
+  expectPass "approvedUserCall" (V.verifyLowWithNoAlloc True sigOf allowHelper (callUserFn "noalloc_helper"))
+  expectPass "approvedUserTail" (V.verifyLowWithNoAlloc True sigOf allowHelper (tailUserFn "noalloc_helper"))
+  expectPass "deepNoAlloc" (V.verifyNoAlloc denyAll deepNoAlloc)
+  expectPass "longBlockOk" (V.verifyNoAlloc denyAll longBlockOk)
+  -- P1-1 anchor: real H.bump32 and renamed copy are valid LowIR but rejected by both NOALLOC entry points
+  expectPass "H.bump32 valid LowIR" (V.verifyLowWithPolicy True sigOf H.bump32)
+  expectPass "bump32Renamed valid LowIR" (V.verifyLowWithPolicy True sigOf bump32Renamed)
+  expectFail "H.bump32 verifyNoAlloc" "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyNoAlloc denyAll H.bump32)
+  expectFail "H.bump32 verifyLowWithNoAlloc" "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyLowWithNoAlloc True sigOf denyAll H.bump32)
+  expectFail "H.bump32 allowAll" "mlf_nursery_fast" (V.verifyNoAlloc allowAll H.bump32)
+  expectFail "bump32Renamed verifyNoAlloc" "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyNoAlloc denyAll bump32Renamed)
+  expectFail "bump32Renamed verifyLowWithNoAlloc" "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyLowWithNoAlloc True sigOf denyAll bump32Renamed)
+  -- Direct mlf_nursery_fast reference across all LowValue operand positions
+  forM_
+    [ ("nurseryCopyFn", nurseryCopyFn),
+      ("nurseryBinFn", nurseryBinFn),
+      ("nurseryLoadFn", nurseryLoadFn),
+      ("nurseryStoreFn", nurseryStoreFn),
+      ("nurseryCallArgFn", nurseryCallArgFn),
+      ("nurseryJumpEdgeFn", nurseryJumpEdgeFn),
+      ("nurseryBranchEdgeFn", nurseryBranchEdgeFn),
+      ("nurserySwitchEdgeFn", nurserySwitchEdgeFn),
+      ("nurseryRetFn", nurseryRetFn),
+      ("nurseryTailArgFn", nurseryTailArgFn)
+    ]
+    $ \(lbl, fn) -> do
+      expectPass (lbl ++ " valid LowIR") (V.verifyLowWithPolicy True sigOf fn)
+      expectFail (lbl ++ " verifyNoAlloc") "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyNoAlloc denyAll fn)
+      expectFail (lbl ++ " verifyLowWithNoAlloc") "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyLowWithNoAlloc True sigOf denyAll fn)
+  expectFail "call mlf_nursery_fast target even under allowAll" "block 0: NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)" (V.verifyNoAlloc allowAll (LowFunction "bad_target" False [] [] [LowBlock 0 [] [LCall [] (LSymbol "mlf_nursery_fast") []] (LRet [])]))
+  -- Baseline valid LowIR checks for remaining negative fixtures
+  expectPass "bumpEntryFn valid LowIR" (V.verifyLowWithPolicy True sigOf bumpEntryFn)
+  expectPass "bumpColdFn valid LowIR" (V.verifyLowWithPolicy True sigOf bumpColdFn)
+  expectPass "indirectCallFn valid LowIR" (V.verifyLowWithPolicy True sigOf indirectCallFn)
+  expectPass "indirectTailFn valid LowIR" (V.verifyLowWithPolicy True sigOf indirectTailFn)
+  expectPass "selfThenBadFn valid LowIR" (V.verifyLowWithPolicy True sigOf selfThenBadFn)
+  expectPass "callerBoxFpFn valid LowIR" (V.verifyLowWithPolicy True sigOf callerBoxFpFn)
+  expectPass "longBlockBad valid LowIR" (V.verifyLowWithPolicy True sigOf longBlockBad)
+  -- Negative checks
+  expectFail "bumpEntryFn" "block 0: NOALLOC forbids nursery bump allocation (LTryBump)" (V.verifyLowWithNoAlloc True sigOf denyAll bumpEntryFn)
+  expectFail "bumpColdFn" "block 2: NOALLOC forbids nursery bump allocation (LTryBump)" (V.verifyLowWithNoAlloc True sigOf denyAll bumpColdFn)
+  expectFail "unreachableBump verifyNoAlloc" "block 1: NOALLOC forbids nursery bump allocation (LTryBump)" (V.verifyNoAlloc denyAll unreachableBumpFn)
+  expectFail "unreachableBump verifyLowWithNoAlloc" "unreachable block" (V.verifyLowWithNoAlloc True sigOf denyAll unreachableBumpFn)
+  expectFail "indirectCallFn" "block 0: NOALLOC forbids indirect call" (V.verifyLowWithNoAlloc True sigOf denyAll indirectCallFn)
+  expectFail "indirectTailFn" "block 0: NOALLOC forbids indirect tail call" (V.verifyLowWithNoAlloc True sigOf denyAll indirectTailFn)
+  expectFail "selfThenBadFn" "block 0: NOALLOC forbids allocating or unverified call to mlf_double" (V.verifyLowWithNoAlloc True sigOf denyAll selfThenBadFn)
+  expectFail "longBlockBad" "block 0: NOALLOC forbids allocating or unverified call to mlf_double" (V.verifyNoAlloc denyAll longBlockBad)
+  expectFail "unapprovedUserCall" "block 0: NOALLOC forbids allocating or unverified call to ordinary_worker" (V.verifyLowWithNoAlloc True sigOf denyAll (callUserFn "ordinary_worker"))
+  expectFail "unapprovedUserTail" "block 0: NOALLOC forbids allocating or unverified tail call to ordinary_worker" (V.verifyLowWithNoAlloc True sigOf denyAll (tailUserFn "ordinary_worker"))
+  expectFail "callerBoxFpFn" "block 0: NOALLOC forbids allocating or unverified call to mlf_double" (V.verifyLowWithNoAlloc True sigOf denyAll callerBoxFpFn)
+  expectFail "malformedSsaFn" "undefined register %99" (V.verifyLowWithNoAlloc True sigOf denyAll malformedSsaFn)
+  -- P2-1: empty, embedded-NUL, and non-symbol/non-reg targets rejected even under allowAll
+  expectFail "emptyBlocks" "no entry block" (V.verifyNoAlloc allowAll (LowFunction "empty_fn" False [] [] []))
+  expectFail "emptyFnName" "invalid function symbol" (V.verifyNoAlloc allowAll (LowFunction "" False [] [] [LowBlock 0 [] [] (LRet [])]))
+  expectFail "nulFnName" "invalid function symbol" (V.verifyNoAlloc allowAll (LowFunction "bad\0fn" False [] [] [LowBlock 0 [] [] (LRet [])]))
+  expectFail "nonEmptyCallerEmptyCall" "block 0: NOALLOC forbids invalid call symbol" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [LCall [] (LSymbol "") []] (LRet [])]))
+  expectFail "nonEmptyCallerEmptyTail" "block 0: NOALLOC forbids invalid tail call symbol" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [] (LTail (LSymbol "") [])]))
+  expectFail "nonEmptyCallerNulCall" "block 0: NOALLOC forbids invalid call symbol" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [LCall [] (LSymbol "bad\0sym") []] (LRet [])]))
+  expectFail "nonEmptyCallerNulTail" "block 0: NOALLOC forbids invalid tail call symbol" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [] (LTail (LSymbol "bad\0sym") [])]))
+  expectFail "invalidImmCallTarget" "block 0: NOALLOC forbids invalid call target" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [LCall [] (LImm 0) []] (LRet [])]))
+  expectFail "invalidImmTailTarget" "block 0: NOALLOC forbids invalid tail call target" (V.verifyNoAlloc allowAll (LowFunction "valid_caller" False [] [] [LowBlock 0 [] [] (LTail (LImm 0) [])]))
+  -- P2-2: all 59 forbidden runtime/helper/v11 symbols validated as legal LowIR first, then rejected on exact call/tail diagnostic
+  forM_ forbiddenSymbols $ \sym -> do
+    let nm = HBase.unpack sym
+    unless (not (V.isNonAllocatingRuntimeSymbol sym)) $
+      fail ("isNonAllocatingRuntimeSymbol unexpectedly accepted " ++ nm)
+    (callFn, tailFn) <- buildSignedFns sym
+    expectPass ("valid LowIR call " ++ nm) (V.verifyLowWithPolicy True sigOf callFn)
+    expectPass ("valid LowIR tail " ++ nm) (V.verifyLowWithPolicy True sigOf tailFn)
+    expectFail ("call verifyLowWithNoAlloc " ++ nm) ("block 0: NOALLOC forbids allocating or unverified call to " ++ nm) (V.verifyLowWithNoAlloc True sigOf denyAll callFn)
+    expectFail ("tail verifyLowWithNoAlloc " ++ nm) ("block 0: NOALLOC forbids allocating or unverified tail call to " ++ nm) (V.verifyLowWithNoAlloc True sigOf denyAll tailFn)
+    expectFail ("call verifyNoAlloc " ++ nm) ("block 0: NOALLOC forbids allocating or unverified call to " ++ nm) (V.verifyNoAlloc denyAll callFn)
+    expectFail ("tail verifyNoAlloc " ++ nm) ("block 0: NOALLOC forbids allocating or unverified tail call to " ++ nm) (V.verifyNoAlloc denyAll tailFn)

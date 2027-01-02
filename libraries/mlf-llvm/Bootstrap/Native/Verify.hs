@@ -500,3 +500,151 @@ verifyLowWithPolicy strictReturns signature (LowFunction name public args rets b
 
 verifyLow :: (String -> Maybe Signature) -> LowFunction -> Either String ()
 verifyLow = verifyLowWithPolicy False
+
+-- Fail-closed allowlist of C runtime, libc and native helper symbols
+-- statically audited in runtime/mlf_runtime_core.c and
+-- Bootstrap/Native/Helpers.hs to neither allocate on the MLF managed heap
+-- nor invoke force_fast()/mlf_force(). Forcing or allocating helpers such
+-- as mlf_tag, mlf_field, mlf_byte, mlf_truth, mlf_int_to_double,
+-- mlf.unbox.int64 (calls mlf.force.deferred at Helpers.hs:1479) and
+-- mlf.box.int64 (tail-calls mlf_box_int64 at Helpers.hs:1496) are excluded.
+-- Contract boundary: NOALLOC guarantees no MLF managed-heap allocation or
+-- thunk forcing; mlf_wb_slot_slow may grow its C remembered-set buffer via
+-- libc realloc, and failure traps terminate the process. Soundness assumes
+-- callers do not pass mlf_nursery_fast through opaque pointer parameters
+-- and that every symbol approved by calleeAllowed itself satisfies NOALLOC.
+nonAllocatingRuntimeSymbols :: [String]
+nonAllocatingRuntimeSymbols =
+  [ "mlf_bounds_failure",
+    "mlf_match_failure",
+    "mlf_peek",
+    "mlf_wb_slot_slow",
+    "mlf.wb.slot",
+    "memcpy",
+    "memmove",
+    "memcmp",
+    "memset"
+  ]
+
+isNonAllocatingRuntimeSymbol :: String -> Bool
+isNonAllocatingRuntimeSymbol name = L.elem eqString name nonAllocatingRuntimeSymbols
+
+validNoAllocSymbol :: String -> Bool
+validNoAllocSymbol name =
+  let end = stringLength name
+      scan i = if i == end then True else stringCodeAt name i /= 0 && scan (i + 1)
+   in end > 0 && scan 0
+
+noAllocValue :: LowValue -> Either String ()
+noAllocValue val = case val of
+  LSymbol sym ->
+    if eqString sym "mlf_nursery_fast"
+      then Left "NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)"
+      else Right ()
+  _ -> Right ()
+
+noAllocValues :: [LowValue] -> Either String ()
+noAllocValues xs = case xs of
+  [] -> Right ()
+  v : rest -> case noAllocValue v of
+    Left err -> Left err
+    Right () -> noAllocValues rest
+
+noAllocCallArgs :: [(LowType, LowValue)] -> Either String ()
+noAllocCallArgs xs = case xs of
+  [] -> Right ()
+  (_, v) : rest -> case noAllocValue v of
+    Left err -> Left err
+    Right () -> noAllocCallArgs rest
+
+noAllocSwitchArms :: [(Int, LowEdge)] -> Either String ()
+noAllocSwitchArms arms = case arms of
+  [] -> Right ()
+  (_, LowEdge _ args) : rest -> case noAllocValues args of
+    Left err -> Left err
+    Right () -> noAllocSwitchArms rest
+
+noAllocTarget :: String -> (String -> Bool) -> String -> LowValue -> Either String ()
+noAllocTarget self calleeAllowed kind target = case target of
+  LSymbol sym ->
+    if L.not (validNoAllocSymbol sym)
+      then Left ("NOALLOC forbids invalid " ++ kind ++ " symbol")
+      else
+        if eqString sym "mlf_nursery_fast"
+          then Left "NOALLOC forbids direct nursery allocator state access (mlf_nursery_fast)"
+          else
+            if eqString sym self || isNonAllocatingRuntimeSymbol sym || calleeAllowed sym
+              then Right ()
+              else Left ("NOALLOC forbids allocating or unverified " ++ kind ++ " to " ++ sym)
+  LReg _ -> Left ("NOALLOC forbids indirect " ++ kind)
+  _ -> Left ("NOALLOC forbids invalid " ++ kind ++ " target")
+
+noAllocInst :: String -> (String -> Bool) -> LowInst -> Either String ()
+noAllocInst self calleeAllowed op = case op of
+  LCopy _ _ x -> noAllocValue x
+  LBin _ _ _ x y -> noAllocValues [x, y]
+  LCmp _ _ _ x y -> noAllocValues [x, y]
+  LSelect _ _ c x y -> noAllocValues [c, x, y]
+  LUnary _ _ _ x -> noAllocValue x
+  LOverflow _ _ _ x y -> noAllocValues [x, y]
+  LLoad _ _ base _ -> noAllocValue base
+  LStore _ x base _ -> noAllocValues [x, base]
+  LAlloca _ _ _ -> Right ()
+  LCall _ target args -> case noAllocTarget self calleeAllowed "call" target of
+    Left err -> Left err
+    Right () -> noAllocCallArgs args
+
+noAllocTerm :: String -> (String -> Bool) -> LowTerm -> Either String ()
+noAllocTerm self calleeAllowed term = case term of
+  LTryBump _ _ _ _ -> Left "NOALLOC forbids nursery bump allocation (LTryBump)"
+  LTail target args -> case noAllocTarget self calleeAllowed "tail call" target of
+    Left err -> Left err
+    Right () -> noAllocCallArgs args
+  LRet xs -> noAllocValues xs
+  LJump (LowEdge _ xs) -> noAllocValues xs
+  LBranch c (LowEdge _ ys) (LowEdge _ ns) -> case noAllocValue c of
+    Left err -> Left err
+    Right () -> case noAllocValues ys of
+      Left err -> Left err
+      Right () -> noAllocValues ns
+  LSwitch _ v arms (LowEdge _ fb) -> case noAllocValue v of
+    Left err -> Left err
+    Right () -> case noAllocSwitchArms arms of
+      Left err -> Left err
+      Right () -> noAllocValues fb
+  LTrap -> Right ()
+
+noAllocBlock :: String -> (String -> Bool) -> LowBlock -> Either String ()
+noAllocBlock self calleeAllowed (LowBlock i _ code term) =
+  let checkInst rest = case rest of
+        [] -> noAllocTerm self calleeAllowed term
+        op : ops -> case noAllocInst self calleeAllowed op of
+          Left err -> Left err
+          Right () -> checkInst ops
+   in case checkInst code of
+        Left err -> Left ("block " ++ showInt i ++ ": " ++ err)
+        Right () -> Right ()
+
+-- Enforce the static NOALLOC audit contract across every block of a
+-- LowFunction: forbid LTryBump terminators, direct references to
+-- mlf_nursery_fast in any operand position, invalid symbol names, and
+-- indirect calls/tail calls; require every direct call/tail call target
+-- to be either the function itself, an audited non-allocating runtime or
+-- helper symbol, or explicitly approved by calleeAllowed.
+verifyNoAlloc :: (String -> Bool) -> LowFunction -> Either String ()
+verifyNoAlloc calleeAllowed (LowFunction name _ _ _ blocks) =
+  let walk rest = case rest of
+        [] -> Right ()
+        blk : more -> case noAllocBlock name calleeAllowed blk of
+          Left err -> Left (name ++ ": " ++ err)
+          Right () -> walk more
+   in if L.not (validNoAllocSymbol name)
+        then Left (name ++ ": invalid function symbol")
+        else case blocks of
+          [] -> Left (name ++ ": no entry block")
+          _ -> walk blocks
+
+verifyLowWithNoAlloc :: Bool -> (String -> Maybe Signature) -> (String -> Bool) -> LowFunction -> Either String ()
+verifyLowWithNoAlloc strictReturns signature calleeAllowed fn = do
+  verifyLowWithPolicy strictReturns signature fn
+  verifyNoAlloc calleeAllowed fn
